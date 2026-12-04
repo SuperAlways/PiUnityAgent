@@ -1829,6 +1829,35 @@ public class AnthropicMessagesTests
     }
 
     [Fact]
+    public async Task Thread_Skipped_When_Continuation_Is_Disabled()
+    {
+        var fetch = new MockFetch();
+        fetch.EnqueueText(Reply("msg_1"), headers: SseHeaders());
+        fetch.EnqueueText(Reply("msg_warm"), headers: SseHeaders());
+        fetch.EnqueueText(Reply("msg_2"), headers: SseHeaders());
+        var model = ThreadModel();
+        var options = CreateOptions(fetch) with { SessionId = ThreadSessionId() };
+
+        var reply = await SendTurnAsync(model, options, SystemMsg("Be brief."), UserMsg("hi"));
+
+        // 预热 replay（Task 7）：不带 thread —— 既不续接也不记录 —— 但 threads beta 照发。
+        _ = await SendTurnAsync(
+            model,
+            options with { DisableContinuation = true },
+            SystemMsg("Be brief."), UserMsg("hi"));
+        var replay = Body(fetch, 1);
+        Assert.Null(replay["thread"]);
+        Assert.Contains("message-threads-2026-08-12", fetch.Requests[1].Headers["anthropic-beta"]);
+
+        // 随后的真实请求仍从 msg_1 续接：预热没有改动对话的 thread 状态。
+        _ = await SendTurnAsync(
+            model, options, SystemMsg("Be brief."), UserMsg("hi"), reply, UserMsg("again"));
+        var body = Body(fetch, 2);
+        Assert.Equal("continue", body["thread"]!["type"]!.GetValue<string>());
+        Assert.Equal("msg_1", body["thread"]!["previous_message_id"]!.GetValue<string>());
+    }
+
+    [Fact]
     public async Task Thread_Not_Continued_When_ResponseId_Is_Missing()
     {
         var fetch = new MockFetch();

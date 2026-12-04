@@ -33,6 +33,13 @@ public record StreamOptions
     public int? WebsocketConnectTimeoutMs { get; init; }
     public TelemetrySpan? Telemetry { get; init; }
 
+    /// <summary>
+    /// pi <c>disableContinuation</c>：本次请求不替换对话的 provider 侧续接状态（不续接、也不记录）。
+    /// 缓存预热是「重放上一次请求」，必须带上它，否则预热会改掉真实对话的 thread 状态。
+    /// 三态：null = 未指定，只有显式 <c>true</c> 才关（消费者一律写 <c>!= true</c>）。
+    /// </summary>
+    public bool? DisableContinuation { get; init; }
+
     /// <summary>pi transformHeaders：请求头出请求头的变换；在进 provider 前执行（provider 不感知）。</summary>
     public Func<IReadOnlyDictionary<string, string?>, Task<IReadOnlyDictionary<string, string?>>>? TransformHeaders { get; init; }
 

@@ -284,11 +284,13 @@ public static class AnthropicMessages
                     },
                     lifetime.Token);
 
-                // 上游 1.5.1（#11545）：唯一的线程决策点。Task 7 的 DisableContinuation 只需在这里加
-                // `&& options?.DisableContinuation != true`（仍会发 threads beta，但不续接）。
+                // 上游 1.5.1（#11545）：唯一的线程决策点。`DisableContinuation` 只关「续接」这一件事：
+                // 仍会发 threads beta（`threadSessionId` 不变，见上面 BuildParamsForRequest 的 messageThreads），
+                // 于是这次请求既不读也不写服务端 thread 状态——预热重放不会污染真实对话。
                 // 顺序要求：必须在 BuildRequest 之后（它剥掉 payload 的 betas，见 BuildRequest 里的承重契约注释）。
                 var threadPayload = payload as JsonObject;
                 var prepared = threadSessionId is not null && threadPayload is not null
+                    && options?.DisableContinuation != true
                     ? AnthropicMessageThreads.PrepareThreadRequest(model, threadSessionId, threadPayload)
                     : null;
                 try
