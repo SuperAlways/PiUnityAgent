@@ -859,4 +859,103 @@ public class OpenAiCompletionsTests
         Assert.Null(events.OfType<AssistantMessageEvent.Error>().FirstOrDefault());
         Assert.Equal(StopReason.Stop, Assert.IsType<AssistantMessageEvent.Done>(events[^1]).Reason);
     }
+
+    // ------------------------------------------------------------------
+    // reasoning_details：signature-only 增量与 index 分组（v1.8 对齐）
+    // ------------------------------------------------------------------
+
+    /// <summary>取 Done 消息里首个 thinking 块的 reasoning_details 数组（ThinkingSignature 即其序列化）。</summary>
+    private static JsonArray ReasoningDetailReplay(AssistantMessageEvent doneEvent)
+    {
+        var done = Assert.IsType<AssistantMessageEvent.Done>(doneEvent);
+        var thinking = Assert.IsType<ThinkingContent>(done.Message.Content[0]);
+        Assert.False(string.IsNullOrEmpty(thinking.ThinkingSignature));
+        return JsonNode.Parse(thinking.ThinkingSignature!)!.AsArray();
+    }
+
+    [Fact]
+    public async Task OpenAiCompletions_Keeps_Signature_Only_Reasoning_Text_Delta()
+    {
+        // 上游 parseOpenAIReasoningDetail：只有 signature、没有 text 的 reasoning.text 增量归一为 text: ""，
+        // 否则纯签名增量会被丢弃，回放时 thinking 块缺签名。
+        var fetch = new MockFetch();
+        fetch.EnqueueText(
+            Sse(
+                ChoiceChunk(
+                    "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"ponder\",\"index\":0}]}"),
+                ChoiceChunk(
+                    "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"signature\":\"sig-1\",\"index\":0}]}"),
+                ChoiceChunk("{}", finishReason: "stop")),
+            headers: SseHeaders());
+
+        var events = await CollectAsync(OpenAiCompletions.Stream(
+            CreateModel(), CreateContext(), CreateOptions(fetch)));
+
+        var detail = Assert.Single(ReasoningDetailReplay(events[^1]))!;
+        Assert.Equal("reasoning.text", detail["type"]!.GetValue<string>());
+        Assert.Equal("sig-1", detail["signature"]!.GetValue<string>());
+        // 归一后的空 text 参与拼接，不改变既有积累文本。
+        Assert.Equal("ponder", detail["text"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task OpenAiCompletions_Does_Not_Collapse_Reasoning_Details_With_Different_Index()
+    {
+        // 不同 index 的相邻 reasoning.text 是两条逻辑条目（上游按 index 分组，不合并）。
+        var fetch = new MockFetch();
+        fetch.EnqueueText(
+            Sse(
+                ChoiceChunk(
+                    "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"first\",\"index\":0}]}"),
+                ChoiceChunk(
+                    "{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"second\",\"index\":1}]}"),
+                ChoiceChunk("{}", finishReason: "stop")),
+            headers: SseHeaders());
+
+        var events = await CollectAsync(OpenAiCompletions.Stream(
+            CreateModel(), CreateContext(), CreateOptions(fetch)));
+
+        var details = ReasoningDetailReplay(events[^1]);
+        Assert.Equal(2, details.Count);
+        Assert.Equal("first", details[0]!["text"]!.GetValue<string>());
+        Assert.Equal(0, details[0]!["index"]!.GetValue<int>());
+        Assert.Equal("second", details[1]!["text"]!.GetValue<string>());
+        Assert.Equal(1, details[1]!["index"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public async Task OnResponse_Fires_For_Error_Responses_And_Retries()
+    {
+        // 上游 #12502：onResponse 对非 2xx 也触发，且每次重试尝试都触发（不只成功那次）。
+        var fetch = new MockFetch();
+        fetch.EnqueueText(
+            "{\"error\":{\"message\":\"rate limited\"}}",
+            status: 429,
+            headers: new Dictionary<string, string?> { ["retry-after-ms"] = "1" });
+        fetch.EnqueueText(
+            Sse(ChoiceChunk("{\"content\":\"recovered\"}"), ChoiceChunk("{}", finishReason: "stop")),
+            headers: SseHeaders());
+
+        var responses = new List<ProviderResponse>();
+        var options = CreateOptions(fetch, new OpenAiCompletionsOptions
+        {
+            OnResponse = (response, _) =>
+            {
+                responses.Add(response);
+                return Task.CompletedTask;
+            },
+        }) with { MaxRetries = 1 };
+
+        var events = await CollectAsync(OpenAiCompletions.Stream(
+            CreateModel(), CreateContext(), options));
+
+        Assert.Equal(2, fetch.Requests.Count);
+        Assert.Equal(2, responses.Count);
+        Assert.Equal(429, responses[0].Status);
+        Assert.Equal("1", responses[0].Headers["retry-after-ms"]);
+        Assert.Equal(200, responses[1].Status);
+        Assert.Equal(
+            "recovered",
+            Assert.IsType<TextContent>(Assert.IsType<AssistantMessageEvent.Done>(events[^1]).Message.Content[0]).Text);
+    }
 }

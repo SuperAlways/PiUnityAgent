@@ -1225,6 +1225,38 @@ public class GoogleGenerativeAiTests
         Assert.Equal(StopReason.Stop, Assert.IsType<AssistantMessageEvent.Done>(events[^1]).Reason);
     }
 
+    [Fact]
+    public async Task Google_Thought_Signature_Survives_UrlSafe_Base64_Replay()
+    {
+        // 上游 v1.8 google-shared.ts：proto3 JSON 的 bytes 映射同时接受标准与 URL-safe base64，
+        // 部分 Gemini 兼容宿主返回 URL-safe 签名。校验正则必须同样放宽，否则回放时签名被丢弃。
+        const string urlSafeSignature = "QUJD-_dGVzdA";
+        var fetch = new MockFetch();
+        fetch.EnqueueText(
+            Sse(
+                Chunk(Parts(ThoughtPart("ponder", urlSafeSignature))),
+                Chunk(Parts(), finishReason: "STOP")),
+            headers: SseHeaders());
+        fetch.EnqueueText(
+            Sse(Chunk(Parts(TextPart("ok")), finishReason: "STOP")),
+            headers: SseHeaders());
+
+        var model = CreateBudgetModel();
+        var first = await CollectAsync(GoogleGenerativeAi.Stream(
+            model, Context(UserMsg("hi")), CreateOptions(fetch)));
+        var assistant = Assert.IsType<AssistantMessageEvent.Done>(first[^1]).Message;
+        // 流内保留的是原始签名（未经过 base64 校验），丢弃发生在 replay 的 ResolveThoughtSignature。
+        Assert.Equal(urlSafeSignature, Assert.IsType<ThinkingContent>(assistant.Content[0]).ThinkingSignature);
+
+        _ = await CollectAsync(GoogleGenerativeAi.Stream(
+            model, Context(assistant, UserMsg("again")), CreateOptions(fetch)));
+
+        var modelTurn = Body(fetch, 1)["contents"]!.AsArray()[0]!;
+        Assert.Equal("model", modelTurn["role"]!.GetValue<string>());
+        var parts = modelTurn["parts"]!.AsArray();
+        Assert.Equal(urlSafeSignature, parts[0]!["thoughtSignature"]!.GetValue<string>());
+    }
+
     // ------------------------------------------------------------------
     // 测试替身（与 AnthropicMessagesTests 同款）
     // ------------------------------------------------------------------

@@ -45,8 +45,12 @@ public static class GoogleGenerativeAi
     private static readonly Regex Gemma4Regex = new(@"gemma-?4", RegexOptions.Compiled);
     private static readonly Regex GeminiMajorVersionRegex = new(@"^gemini(?:-live)?-(\d+)", RegexOptions.Compiled);
 
-    /// <summary>thought 签名必须是 base64（TYPE_BYTES）。</summary>
-    private static readonly Regex Base64SignaturePattern = new("^[A-Za-z0-9+/]+={0,2}$", RegexOptions.Compiled);
+    /// <summary>
+    /// thought 签名必须是 base64（TYPE_BYTES）。经 proto3 JSON 映射时，
+    /// <c>bytes</c> 同时接受标准与 URL-safe base64——部分 Gemini 兼容宿主返回 URL-safe 签名，
+    /// 正则须同样放宽（<c>_</c>/<c>-</c>），否则回放时签名被丢弃（上游 v1.8 google-shared.ts）。
+    /// </summary>
+    private static readonly Regex Base64SignaturePattern = new("^[A-Za-z0-9+/_-]+={0,2}$", RegexOptions.Compiled);
 
     private static int _toolCallCounter;
 

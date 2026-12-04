@@ -43,6 +43,20 @@ public class RetryTests
         => Assert.Equal(expected, Retry.IsRetryableAssistantError(Error(message)));
 
     [Fact]
+    public void Retry_Includes_Upstream_Sse_Stream_Failed()
+    {
+        // 上游 retry.ts:83-84 的原样正则；与既有的 upstream.?request.?failed 是两条不同报文。
+        Assert.True(Retry.IsRetryableAssistantError(Error("upstream_error: upstream SSE stream failed")));
+    }
+
+    [Fact]
+    public void Retry_Includes_Google_Malformed_Response()
+    {
+        // 上游 retry.ts:138：Gemini 原生适配器把瞬时 MALFORMED_RESPONSE stop 格式化为这条文案。
+        Assert.True(Retry.IsRetryableAssistantError(Error("provider stopped with: malformed_response")));
+    }
+
+    [Fact]
     public void Non_Error_And_Empty_Message_Are_Not_Retryable()
     {
         Assert.False(Retry.IsRetryableAssistantError(Stop()));

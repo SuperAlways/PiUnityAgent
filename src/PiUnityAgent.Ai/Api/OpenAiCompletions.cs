@@ -237,6 +237,24 @@ public static class OpenAiCompletions
                 async requestToken =>
                 {
                     var attempt = await fetch(request, fetchOptions, requestToken).ConfigureAwait(false);
+                    // 上游 #12502：onResponse 是「收到响应」的观察点，不是「请求成功」的观察点——
+                    // 非 2xx 也要回调（带状态码/头），且每次重试尝试各回调一次。
+                    if (options?.OnResponse is { } onResponse)
+                    {
+                        try
+                        {
+                            await onResponse(
+                                new ProviderResponse(attempt.StatusCode, HeadersToRecord(attempt.Headers)),
+                                model).ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            // hook 抛出时不进入调用方的 await using 作用域，由这里负责释放响应。
+                            await attempt.DisposeAsync().ConfigureAwait(false);
+                            throw;
+                        }
+                    }
+
                     if (attempt.StatusCode is < 200 or >= 300)
                     {
                         // pi：SDK 在 retryProviderRequest 内对非 2xx 抛错，因此 408/409/429/5xx 会被重试。
@@ -273,12 +291,6 @@ public static class OpenAiCompletions
                 lifetime.Token).ConfigureAwait(false);
 
             await using var responseScope = response;
-            if (options?.OnResponse is { } onResponse)
-            {
-                await onResponse(
-                    new ProviderResponse(response.StatusCode, HeadersToRecord(response.Headers)),
-                    model).ConfigureAwait(false);
-            }
 
             stream.Push(new AssistantMessageEvent.Start(output.Snapshot(blocks)));
 
@@ -547,7 +559,8 @@ public static class OpenAiCompletions
                 {
                     foreach (var detail in reasoningDetails)
                     {
-                        if (detail is not JsonObject reasoningDetail || !IsOpenAIReasoningDetail(reasoningDetail))
+                        if (detail is not JsonObject rawDetail
+                            || ParseOpenAIReasoningDetail(rawDetail) is not { } reasoningDetail)
                         {
                             continue;
                         }
@@ -2399,6 +2412,21 @@ public static class OpenAiCompletions
 
     private static bool IsOpenAIReasoningDetail(JsonObject detail)
     {
+        if (!HasValidCommonReasoningDetailFields(detail)) return false;
+
+        return JsonStr(detail, "type") switch
+        {
+            "reasoning.summary" => JsonStr(detail, "summary") is not null,
+            "reasoning.encrypted" => JsonStr(detail, "data") is not null,
+            "reasoning.text" => JsonStr(detail, "text") is not null
+                && (detail["signature"] is null || JsonStr(detail, "signature") is not null),
+            _ => false,
+        };
+    }
+
+    /// <summary>reasoning_details 条目的公共字段校验（id/format/index 形状）。</summary>
+    private static bool HasValidCommonReasoningDetailFields(JsonObject detail)
+    {
         if (detail.TryGetPropertyValue("id", out var id)
             && id is not null && id is not JsonValue)
         {
@@ -2424,14 +2452,27 @@ public static class OpenAiCompletions
             return false;
         }
 
-        return JsonStr(detail, "type") switch
+        return true;
+    }
+
+    /// <summary>
+    /// 校验流式 reasoning_details 增量：只有 signature、没有 text 的 reasoning.text 增量把 text 归一为 ""。
+    /// 不做这一步，纯签名增量会被丢弃，回放时 thinking 块缺签名（上游 <c>parseOpenAIReasoningDetail</c>）。
+    /// </summary>
+    private static JsonObject? ParseOpenAIReasoningDetail(JsonObject detail)
+    {
+        if (IsOpenAIReasoningDetail(detail)) return detail;
+        if (JsonStr(detail, "type") == "reasoning.text"
+            && detail["text"] is null
+            && JsonStr(detail, "signature") is { Length: > 0 }
+            && HasValidCommonReasoningDetailFields(detail))
         {
-            "reasoning.summary" => JsonStr(detail, "summary") is not null,
-            "reasoning.encrypted" => JsonStr(detail, "data") is not null,
-            "reasoning.text" => JsonStr(detail, "text") is not null
-                && (detail["signature"] is null || JsonStr(detail, "signature") is not null),
-            _ => false,
-        };
+            var copy = (JsonObject)detail.DeepClone();
+            copy["text"] = "";
+            return copy;
+        }
+
+        return null;
     }
 
     private static List<JsonObject>? ParseOpenAIReasoningDetails(string? signature)
@@ -2487,7 +2528,14 @@ public static class OpenAiCompletions
     {
         var last = details.Count > 0 ? details[^1] : null;
         var detailType = JsonStr(detail, "type");
-        if (detailType == "reasoning.text" && last is not null && JsonStr(last, "type") == "reasoning.text")
+        // 同一 index 的增量才是同一逻辑条目；不同 index 的相邻条目各自独立（上游按 index 分组）。
+        // index 缺失的相邻条目沿用旧的合并行为。
+        var sameIndex = last is not null
+            && (detail["index"] is null
+                || last["index"] is null
+                || detail["index"]!.ToJsonString() == last["index"]!.ToJsonString());
+        if (detailType == "reasoning.text" && last is not null && sameIndex
+            && JsonStr(last, "type") == "reasoning.text")
         {
             last["text"] = (JsonStr(last, "text") ?? "") + (JsonStr(detail, "text") ?? "");
             if (string.IsNullOrEmpty(JsonStr(last, "signature")) && JsonStr(detail, "signature") is { } signature)
@@ -2499,7 +2547,8 @@ public static class OpenAiCompletions
             return;
         }
 
-        if (detailType == "reasoning.summary" && last is not null && JsonStr(last, "type") == "reasoning.summary")
+        if (detailType == "reasoning.summary" && last is not null && sameIndex
+            && JsonStr(last, "type") == "reasoning.summary")
         {
             last["summary"] = (JsonStr(last, "summary") ?? "") + (JsonStr(detail, "summary") ?? "");
             FillMissingReasoningDetailFields(last, detail);

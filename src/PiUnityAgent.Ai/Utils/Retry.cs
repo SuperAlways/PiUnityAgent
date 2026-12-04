@@ -65,6 +65,8 @@ public static class Retry
         "exceeded request buffer limit while retrying upstream",
         "unable to forward upstream",
         "upstream.?request.?failed",
+        // pi retry.ts:83-84：upstream_error: upstream SSE stream failed（与上一条不同报文）。
+        "upstream.?sse.?stream.?failed",
         "upstream_stream_read_error",
         "stream was interrupted",
         "http/?2 stream failed",
@@ -98,6 +100,8 @@ public static class Retry
         "try your request again",
         "please retry your request",
         "ResourceExhausted",
+        // pi retry.ts:138：Gemini 原生适配器把瞬时的 MALFORMED_RESPONSE stop 格式化成这条文案。
+        "provider stopped with: malformed_response",
         "subscription_sharing_usage_unavailable",
         "subscription_sharing_user_unavailable",
     };
