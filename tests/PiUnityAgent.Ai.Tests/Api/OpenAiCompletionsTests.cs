@@ -655,6 +655,97 @@ public class OpenAiCompletionsTests
         Assert.Contains("bad request", error.Message.ErrorMessage, StringComparison.Ordinal);
     }
 
+    /// <summary>
+    /// 探针工具：参数是可编译成 strict 子集的闭包 schema，并显式声明 JSON-schema 约束采样（Prefer），
+    /// 使 <c>strict</c> 决策解析为 true —— 只有这样 "strict": true 才会真正进入请求体。
+    /// </summary>
+    private static Tool StrictProbeTool()
+        => new()
+        {
+            Name = "get_weather",
+            Description = "Get weather",
+            Parameters = new JsonObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JsonObject
+                {
+                    ["city"] = new JsonObject { ["type"] = "string" },
+                },
+                ["required"] = new JsonArray("city"),
+                ["additionalProperties"] = false,
+            },
+            ConstrainedSampling = new ConstrainedSampling.Config(
+                new ConstrainedSamplingConfig.JsonSchema(StrictMode.Prefer)),
+        };
+
+    /// <summary>跑一次最小 Stream，返回请求体 <c>tools[0].function</c> 的原始节点（断言序列化结果，不看 compat）。</summary>
+    private static async Task<JsonObject> CaptureFirstFunctionAsync(Model model)
+    {
+        var fetch = new MockFetch();
+        fetch.EnqueueText(Sse(ChoiceChunk("{}", finishReason: "stop")), headers: SseHeaders());
+
+        var context = new TranscriptContext
+        {
+            Messages = new Message[]
+            {
+                new SystemMessage
+                {
+                    Timestamp = 0,
+                    Content = MessageContent.From("You are helpful."),
+                    ToolsAdded = new[] { StrictProbeTool() },
+                },
+                new UserMessage { Timestamp = 1, Content = MessageContent.From("hi") },
+            },
+        };
+
+        await CollectAsync(OpenAiCompletions.Stream(model, context, CreateOptions(fetch)));
+
+        var body = Assert.IsType<JsonObject>(
+            JsonNode.Parse(Encoding.UTF8.GetString(Assert.Single(fetch.Requests).Body.Span)));
+        var tools = body["tools"]?.AsArray() ?? throw new Xunit.Sdk.XunitException("tools missing");
+        Assert.Single(tools);
+        return Assert.IsType<JsonObject>(tools[0]?["function"]);
+    }
+
+    [Fact]
+    public async Task Groq_Models_Do_Not_Send_Strict_Tool_Schema()
+    {
+        // 语义来自真实目录：groq.json 的 7 个模型。Groq 会以 "400 missing properties"
+        // 拒绝未给全 optional 属性的 strict schema，所以模型目录不得再声称支持 strict
+        // （缺省即 false；即使有人把字段删了也不会回退成发 strict）。
+        var models = ModelCatalog.GetChatModels("groq");
+        Assert.Equal(7, models.Count);
+
+        foreach (var model in models)
+        {
+            var function = await CaptureFirstFunctionAsync(model);
+
+            // 显式 false 的记录方式：字段可以存在（"strict":false），但绝不能序列化成 true；
+            // 删字段同样通过 —— 两种写法都不触发 Groq 的 400。
+            Assert.DoesNotContain(
+                "\"strict\":true",
+                function.ToJsonString(),
+                StringComparison.Ordinal);
+        }
+    }
+
+    [Theory]
+    // fireworks.json 的 10 个 openai-completions 模型都显式 supportsStrictMode=true，取其中两个代表。
+    [InlineData("fireworks", "accounts/fireworks/models/kimi-k3")]
+    [InlineData("fireworks", "accounts/fireworks/routers/glm-latest")]
+    // openai.json 的 strict 模型全在 openai-responses 组；这里借用目录条目走 completions 序列化，
+    // 校验的是"compat 为 true 时仍发 strict"这条共享发射路径没被 Groq 的改动带偏。
+    [InlineData("openai", "gpt-5-nano")]
+    public async Task Other_Providers_Keep_Strict_Behaviour(string providerId, string modelId)
+    {
+        var model = ModelCatalog.GetChatModels(providerId).Single(candidate => candidate.Id == modelId);
+        Assert.True(model.Compat?["supportsStrictMode"]?.GetValue<bool>());
+
+        var function = await CaptureFirstFunctionAsync(model);
+
+        Assert.True(function["strict"]?.GetValue<bool>(), $"{modelId} 仍应携带 strict=true");
+    }
+
     [Fact]
     public async Task StreamSimple_Forwards_Hooks()
     {
