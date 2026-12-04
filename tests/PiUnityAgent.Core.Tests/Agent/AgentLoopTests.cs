@@ -549,9 +549,11 @@ public class AgentLoopTests
         var events = await CollectAsync(stream);
         var result = await stream.WaitForResultAsync();
 
-        // 第一个调用中止后不再执行后续调用（b 没有 start 事件）。
+        // 第一个调用中止后 b 的工具本体不再执行，但仍要走一遍预检：发出 start/end 事件对并产出
+        // "Operation aborted" 结果——每个 tool_call 都必须有对应的 tool_result（#9986）。
         Assert.Equal(new[] { "a" }, executions);
-        Assert.Equal(0, events.Count(e => e is AgentEvent.ToolExecutionStart { ToolCallId: "call-b" }));
+        Assert.Equal(1, events.Count(e => e is AgentEvent.ToolExecutionStart { ToolCallId: "call-b" }));
+        Assert.Equal(1, events.Count(e => e is AgentEvent.ToolExecutionEnd { ToolCallId: "call-b" }));
 
         // 带着中止令牌的下一请求由 faux 产出 aborted 终态：硬退出（turn_end + agent_end）。
         var final = Assert.IsType<AssistantMessage>(result[^1]);

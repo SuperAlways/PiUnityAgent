@@ -12,7 +12,8 @@ namespace PiUnityAgent.Core.Agent;
 /// <para>语义要点：预检（参数处理 + 校验 + beforeToolCall）始终顺序执行，期间被阻断/中止的
 /// 调用立即发出 <c>tool_execution_end</c>；并行模式允许通过预检的工具并发执行——
 /// <c>tool_execution_end</c> 按完成序发出，而 tool-result 消息事件按助手消息中的源顺序发出；
-/// 每个调用处理完后检查取消（顺序批跳过后续调用，并行预检停止排队）；批提前终止仅在
+/// 每个调用处理完后检查取消，被中止而未启动的调用仍产出 <c>IsError</c> 的 "Operation aborted"
+/// 结果（每个 <c>tool_call</c> 都有对应的 <c>tool_result</c>，#9986）；批提前终止仅在
 /// 批内全部终结结果的 <c>Terminate</c> 均为 true 时生效。</para>
 /// </summary>
 public static partial class ToolExecution
@@ -126,8 +127,8 @@ public static partial class ToolExecution
             await emit(new AgentEvent.MessageStart(message)).ConfigureAwait(false);
             await emit(new AgentEvent.MessageEnd(message)).ConfigureAwait(false);
             messages.Add(message);
-            // 已取消则不再执行后续调用（TS 585-587）。
-            if (signal.IsCancellationRequested) break;
+            // 已取消不跳过后续调用：它们仍要走一遍管线，由预检入口的中止探测产出
+            // "Operation aborted" 结果——每个 tool_call 都必须有对应的 tool_result（#9986）。
         }
         return new ExecutedToolCallBatch(messages, ShouldTerminateBatch(finalized));
     }
@@ -191,8 +192,8 @@ public static partial class ToolExecution
             {
                 slots.Add(ParallelSlot.Pending((PreparedCall.Ready)prepared));
             }
-            // 已取消则不再排队后续调用（TS 623-625）；被跳过的调用整条丢弃（无消息产出）。
-            if (signal.IsCancellationRequested) break;
+            // 已取消不停止排队：后续调用在预检入口即被中止探测拦下，作为 immediate 槽位
+            // 入槽并内联发出 end——每个 tool_call 都必须有对应的 tool_result（#9986）。
         }
 
         // 阶段二：并发执行 ready 槽位；thunk 入口先查取消——中止则不执行工具，
@@ -269,10 +270,10 @@ public static partial class ToolExecution
         => new(toolCall, AgentToolResult.FromError("Operation aborted"), false);
 
     /// <summary>
-    /// 预检：在 <paramref name="tools"/> 中查找工具 → prepareArguments 垫片 → Schema 校验 →
+    /// 预检：取消探测 → 在 <paramref name="tools"/> 中查找工具 → prepareArguments 垫片 → Schema 校验 →
     /// beforeToolCall（可阻断）→ 取消探测。对应 TS prepareToolCall（agent-loop.ts:727-787）：
-    /// 垫片/校验/钩子抛错一律立即以原始错误消息终结（不执行）；钩子返回后与返回 ready 前
-    /// 各探测一次取消，中止产出 "Operation aborted"（不执行）。
+    /// 垫片/校验/钩子抛错一律立即以原始错误消息终结（不执行）；入口（批次已中止）、钩子返回后
+    /// 与返回 ready 前各探测一次取消，中止产出 "Operation aborted"（不执行）。
     /// </summary>
     private static async Task<PreparedCall> PrepareToolCall(
         IReadOnlyList<AgentTool> tools,
@@ -282,6 +283,11 @@ public static partial class ToolExecution
         AgentLoopConfig config,
         CancellationToken signal)
     {
+        // 批次中途 abort 后，剩余的调用不再预检、也不询问 beforeToolCall；调用方仍会为每个
+        // 调用记录一条 "Operation aborted" 错误结果，避免会话里留下没有结果的工具调用（#9986）。
+        if (signal.IsCancellationRequested)
+            return AbortedCall(toolCall);
+
         var tool = tools.FirstOrDefault(t => t.Name == toolCall.Name);
         if (tool is null)
             return new PreparedCall.Blocked(toolCall, AgentToolResult.FromError($"Tool {toolCall.Name} not found"), false);

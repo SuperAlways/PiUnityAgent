@@ -130,7 +130,7 @@ public class ToolExecutionBatchTests
     // ---------- 取消 ----------
 
     [Fact]
-    public async Task Sequential_Abort_Stops_Subsequent_Calls()
+    public async Task Sequential_Abort_Yields_Aborted_Result_For_Unstarted_Calls()
     {
         var (events, sink) = Recorder();
         var cts = new CancellationTokenSource();
@@ -142,10 +142,87 @@ public class ToolExecutionBatchTests
             Context(a, b), Assistant(Call("a", "1"), Call("b", "2")),
             Config(ToolExecutionMode.Sequential), cts.Token, sink);
 
-        Assert.Equal(new[] { "a" }, executions);
-        Assert.Single(batch.Messages);
+        Assert.Equal(new[] { "a" }, executions);          // b 仍不执行（正确）
+        Assert.Equal(2, batch.Messages.Count);             // 但 b 必须有结果（修复后）
         Assert.Equal("a", batch.Messages[0].ToolName);
-        Assert.Equal(0, events.Count(e => e is AgentEvent.ToolExecutionStart { ToolName: "b" }));
+        Assert.True(batch.Messages[1].IsError);
+        Assert.Equal("Operation aborted", FirstText(batch.Messages[1]));
+        // start 事件在预检前发出，abort 后仍成对（start/end 各 1）；工具本体未跑见 executions。
+        Assert.Equal(1, events.Count(e => e is AgentEvent.ToolExecutionStart { ToolName: "b" }));
+        Assert.Equal(1, events.Count(e => e is AgentEvent.ToolExecutionEnd { ToolName: "b" }));
+    }
+
+    [Fact]
+    public async Task Sequential_Three_Calls_Abort_At_First_Yields_Three_Results()
+    {
+        var (events, sink) = Recorder();
+        var cts = new CancellationTokenSource();
+        var executions = new List<string>();
+        var a = Tool("a", name => { executions.Add(name); cts.Cancel(); return Task.FromResult(new AgentToolResult()); });
+        var b = Tool("b", name => { executions.Add(name); return Task.FromResult(new AgentToolResult()); });
+        var c = Tool("c", name => { executions.Add(name); return Task.FromResult(new AgentToolResult()); });
+
+        var batch = await ToolExecution.ExecuteToolCalls(
+            Context(a, b, c), Assistant(Call("a", "1"), Call("b", "2"), Call("c", "3")),
+            Config(ToolExecutionMode.Sequential), cts.Token, sink);
+
+        Assert.Equal(new[] { "a" }, executions);
+        // 每个 tool_call 都有对应 tool_result（#9986）：a 成功，b/c 中止。
+        Assert.Equal(new[] { "a", "b", "c" }, batch.Messages.Select(m => m.ToolName).ToArray());
+        Assert.False(batch.Messages[0].IsError);
+        Assert.All(batch.Messages.Skip(1), m =>
+        {
+            Assert.True(m.IsError);
+            Assert.Equal("Operation aborted", FirstText(m));
+        });
+        // 事件与结果成对：3 个 start、3 个 end，按源顺序。
+        Assert.Equal(
+            new[] { "a", "b", "c" },
+            events.OfType<AgentEvent.ToolExecutionStart>().Select(e => e.ToolName).ToArray());
+        Assert.Equal(
+            new[] { "a", "b", "c" },
+            events.OfType<AgentEvent.ToolExecutionEnd>().Select(e => e.ToolName).ToArray());
+    }
+
+    [Fact]
+    public async Task Parallel_Three_Calls_Abort_During_Preflight_Yields_Three_Results()
+    {
+        // a 的 beforeToolCall 取消令牌：a 在预检的返回前探测即被中止，b/c 在预检入口即被中止。
+        var (events, sink) = Recorder();
+        var cts = new CancellationTokenSource();
+        var executions = new List<string>();
+        var a = Tool("a", name => { executions.Add(name); return Task.FromResult(new AgentToolResult()); });
+        var b = Tool("b", name => { executions.Add(name); return Task.FromResult(new AgentToolResult()); });
+        var c = Tool("c", name => { executions.Add(name); return Task.FromResult(new AgentToolResult()); });
+        var config = Config() with
+        {
+            BeforeToolCall = (context, _) =>
+            {
+                if (context.ToolCall.Name == "a") cts.Cancel();
+                return Task.FromResult<BeforeToolCallResult?>(null);
+            },
+        };
+
+        var batch = await ToolExecution.ExecuteToolCalls(
+            Context(a, b, c), Assistant(Call("a", "1"), Call("b", "2"), Call("c", "3")),
+            config, cts.Token, sink);
+
+        Assert.Empty(executions);
+        // 每个 tool_call 都有对应 tool_result（#9986），顺序同源顺序。
+        Assert.Equal(new[] { "a", "b", "c" }, batch.Messages.Select(m => m.ToolName).ToArray());
+        Assert.All(batch.Messages, m =>
+        {
+            Assert.True(m.IsError);
+            Assert.Equal("Operation aborted", FirstText(m));
+        });
+        // 三者在预检即终结（预检内联发 end），事件成对且按源顺序。
+        Assert.Equal(
+            new[] { "a", "b", "c" },
+            events.OfType<AgentEvent.ToolExecutionStart>().Select(e => e.ToolName).ToArray());
+        Assert.Equal(
+            new[] { "a", "b", "c" },
+            events.OfType<AgentEvent.ToolExecutionEnd>().Select(e => e.ToolName).ToArray());
+        Assert.Equal(0, events.Count(e => e is AgentEvent.ToolExecutionUpdate));
     }
 
     [Fact]
