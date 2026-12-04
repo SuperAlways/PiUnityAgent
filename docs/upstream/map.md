@@ -3,7 +3,7 @@
 > **用途**：巡检时把"pi 哪个文件变了"翻译成"我们哪个模块要动"。
 > **维护**：新增模块时补一行；映射不到的文件按前缀归入"其他"。
 > **基线**：见 [`baseline.json`](baseline.json)（pi `v1.8.0` / `867444a`）。
-> **读法（v1.8 起，**多对一**）**：上游把大文件拆成了模块（`openai-completions` + `-reasoning`、`openai-responses` + `-shared`、`google-generative-ai` + `google-shared`、`anthropic-messages` 抽出 Thread 续接），又新增了 `json-request` / `openai-completions-reasoning` / `sse` / `cache-warming` 等独立文件；我们这边常常是**一个 C# 文件吃下上游 N 个模块**。所以"pi 路径"一列给的是**全集**——其中任何一个变了，都要看这一行，不要按文件名一对一找。
+> **读法（v1.8 起，多对一）**：上游把大文件拆成了模块（`openai-completions` + `-reasoning`、`openai-responses` + `-shared`、`google-generative-ai` + `google-shared`、`anthropic-messages` 抽出 Thread 续接），又新增了 `json-request` / `openai-completions-reasoning` / `sse` / `cache-warming` 等独立文件；我们这边常常是**一个 C# 文件吃下上游 N 个模块**。所以"pi 路径"一列给的是**全集**——其中任何一个变了，都要看这一行，不要按文件名一对一找。
 > **不只在 `Api/` 里**：`utils/text.ts`、`utils/estimate.ts` 这类上游工具函数在本仓是**内联**进各适配器的私有静态方法（没有 `Ai/Utils/Text*.cs`）。改上游这两个文件要改 4 个适配器，不是改一个工具类。
 
 ## 一、主映射
