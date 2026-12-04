@@ -36,6 +36,8 @@ internal sealed record AnthropicMessagesCompat
     public bool ForceAdaptiveThinking { get; init; }
     /// <summary>服务端 fallback 列表（原始 JSON，逐项读 model 字段）；pi 直读 compat.allowedFallbackModels。</summary>
     public JsonArray? AllowedFallbackModels { get; init; }
+    /// <summary>服务端消息线程（thread create/continue）；pi compat.supportsMessageThreads，默认按端点判断。</summary>
+    public bool SupportsMessageThreads { get; init; }
 }
 
 /// <summary>
@@ -189,6 +191,13 @@ public static class AnthropicMessages
             var cacheRetention = ResolveCacheRetention(options?.CacheRetention, options?.Env);
             var currentTools = GetCurrentTools(normalizedContext.Messages);
 
+            // 上游 1.5.1（#11545）：仅当启用消息线程、有 sessionId 且 cacheRetention 非 none 时启用服务端续接。
+            var cacheSessionId = cacheRetention == CacheRetention.None ? null : options?.SessionId;
+            var threadSessionId = compat.SupportsMessageThreads && cacheSessionId is not null
+                ? cacheSessionId
+                : null;
+            AnthropicMessageThreads.PreparedThreadRequest? usedThread = null;
+
             var fetch = options?.Fetch;
             if (fetch is null)
             {
@@ -204,12 +213,14 @@ public static class AnthropicMessages
             // 只跟 strict 有关：先按原样发一次，命中后关掉 prefer 工具的 strict 再发一次（require
             // 不在此列）；流一旦建立绝不重发——只降级「被拒绝的请求」。
             var disablePreferredStrictTools = false;
+            JsonNode payload;
             IFetchResponse response;
             while (true)
             {
                 signal.ThrowIfCancellationRequested();
                 var built = BuildParamsForRequest(
-                    model, normalizedContext, isOAuth, options, compat, disablePreferredStrictTools);
+                    model, normalizedContext, isOAuth, options, compat, disablePreferredStrictTools,
+                    messageThreads: threadSessionId is not null);
                 // pi anthropic-messages.ts:654：effort-message 模式的当前 effort 记到回复快照，
                 // 下一回合 ConvertMessagesCore 靠它重放历史 effort 标记。只在有值时覆盖（pi truthy），
                 // 无 effort 模式不得把已有值抹成空。
@@ -217,7 +228,7 @@ public static class AnthropicMessages
                 {
                     output.ProviderThinkingLevel = built.ProviderThinkingLevel;
                 }
-                JsonNode payload = built.Params;
+                payload = built.Params;
                 if (options?.OnPayload is { } onPayload)
                 {
                     var next = await onPayload(payload, model).ConfigureAwait(false);
@@ -229,47 +240,76 @@ public static class AnthropicMessages
                     payload["stream"] = true;
                 }
 
+                // 线程续接只换 body：头（含 anthropic-beta）沿用按完整请求构建的那一份。
                 var request = BuildRequest(
                     model, options, payload, apiKey, isOAuth, compat, cacheRetention);
-                try
-                {
-                    response = await ProviderRetry.RunAsync(
-                        async requestToken =>
-                        {
-                            var attempt = await fetch(request, fetchOptions, requestToken).ConfigureAwait(false);
-                            if (attempt.StatusCode is < 200 or >= 300)
-                            {
-                                // 非 2xx 抛携带 status/headers/body 的 FetchException（408/409/429/5xx 可重试）。
-                                string errorBody;
-                                try
-                                {
-                                    errorBody = await ReadBodyAsync(attempt.Body, requestToken).ConfigureAwait(false);
-                                }
-                                finally
-                                {
-                                    await attempt.DisposeAsync().ConfigureAwait(false);
-                                }
+                FetchRequest WithBody(JsonNode body) =>
+                    request with { Body = Encoding.UTF8.GetBytes(body.ToJsonString()) };
 
-                                throw new FetchException(
-                                    FetchErrorKind.Protocol,
-                                    errorBody.Trim().Length > 0
-                                        ? $"{attempt.StatusCode}: {errorBody}"
-                                        : $"HTTP {attempt.StatusCode} (no body)")
-                                {
-                                    StatusCode = attempt.StatusCode,
-                                    Headers = attempt.Headers,
-                                    ErrorBody = errorBody,
-                                };
+                Task<IFetchResponse> SendRequest(FetchRequest transport) => ProviderRetry.RunAsync(
+                    async requestToken =>
+                    {
+                        var attempt = await fetch(transport, fetchOptions, requestToken).ConfigureAwait(false);
+                        if (attempt.StatusCode is < 200 or >= 300)
+                        {
+                            // 非 2xx 抛携带 status/headers/body 的 FetchException（408/409/429/5xx 可重试）。
+                            string errorBody;
+                            try
+                            {
+                                errorBody = await ReadBodyAsync(attempt.Body, requestToken).ConfigureAwait(false);
+                            }
+                            finally
+                            {
+                                await attempt.DisposeAsync().ConfigureAwait(false);
                             }
 
-                            return attempt;
-                        },
-                        new ProviderRetryOptions
-                        {
-                            MaxRetries = options?.MaxRetries ?? 0,
-                            MaxRetryDelayMs = options?.MaxRetryDelayMs ?? ProviderRetry.DefaultMaxRetryDelayMs,
-                        },
-                        lifetime.Token).ConfigureAwait(false);
+                            throw new FetchException(
+                                FetchErrorKind.Protocol,
+                                errorBody.Trim().Length > 0
+                                    ? $"{attempt.StatusCode}: {errorBody}"
+                                    : $"HTTP {attempt.StatusCode} (no body)")
+                            {
+                                StatusCode = attempt.StatusCode,
+                                Headers = attempt.Headers,
+                                ErrorBody = errorBody,
+                            };
+                        }
+
+                        return attempt;
+                    },
+                    new ProviderRetryOptions
+                    {
+                        MaxRetries = options?.MaxRetries ?? 0,
+                        MaxRetryDelayMs = options?.MaxRetryDelayMs ?? ProviderRetry.DefaultMaxRetryDelayMs,
+                    },
+                    lifetime.Token);
+
+                // 上游 1.5.1（#11545）：唯一的线程决策点。Task 7 的 DisableContinuation 只需在这里加
+                // `&& options?.DisableContinuation != true`（仍会发 threads beta，但不续接）。
+                var threadPayload = payload as JsonObject;
+                var prepared = threadSessionId is not null && threadPayload is not null
+                    ? AnthropicMessageThreads.PrepareThreadRequest(model, threadSessionId, threadPayload)
+                    : null;
+                try
+                {
+                    if (prepared is not null)
+                    {
+                        var sent = await AnthropicMessageThreads.SendThreadRequestAsync(
+                                prepared,
+                                threadPayload!,
+                                body => SendRequest(WithBody(body)),
+                                diagnostic => output.Diagnostics.Add(diagnostic),
+                                lifetime.Token)
+                            .ConfigureAwait(false);
+                        response = sent.Response;
+                        usedThread = sent.Thread;
+                    }
+                    else
+                    {
+                        response = await SendRequest(request).ConfigureAwait(false);
+                        usedThread = null;
+                    }
+
                     break;
                 }
                 catch (FetchException error) when (
@@ -322,6 +362,14 @@ public static class AnthropicMessages
             if (inputTransformations is { Count: > 0 })
             {
                 output.Diagnostics.Add(BuildInputTransformationsDiagnostic(inputTransformations));
+            }
+
+            // 上游 1.5.1（#11545）：成功后记录下一次可续接的位置（fallback 模型回答不记录，见 RecordThreadReply）。
+            if (usedThread is not null && payload is JsonObject threadParameters)
+            {
+                AnthropicMessageThreads.RecordThreadReply(
+                    model, usedThread, threadParameters, output.Snapshot(blocks), isOAuth,
+                    compat.AllowEmptySignature);
             }
 
             var final = output.Snapshot(blocks);
@@ -1121,7 +1169,8 @@ public static class AnthropicMessages
         bool isOAuthToken,
         AnthropicOptions? options,
         AnthropicMessagesCompat compat,
-        bool disablePreferredStrictTools = false)
+        bool disablePreferredStrictTools = false,
+        bool messageThreads = false)
     {
         var cacheControl = GetCacheControl(model, options?.CacheRetention, options?.Env, compat);
         var initialSystemMessage = GetInitialSystemMessage(context.Messages);
@@ -1185,7 +1234,8 @@ public static class AnthropicMessages
             ["stream"] = true,
         };
 
-        var betaFeatures = GetBetaFeatures(model, context, isOAuthToken, nativeToolChanges, options, compat);
+        var betaFeatures = GetBetaFeatures(
+            model, context, isOAuthToken, nativeToolChanges, options, compat, messageThreads);
         // SDK 把 betas 参数转成 anthropic-beta 头（BuildRequest 里出体转头）；OnPayload 也能看到它。
         if (betaFeatures.Count > 0)
         {
@@ -1406,6 +1456,8 @@ public static class AnthropicMessages
             SupportsMidConvoToolChanges = Opt("supportsMidConvoToolChanges", false),
             SupportsMidConvoEffort = Opt("supportsMidConvoEffort", false),
             ForceAdaptiveThinking = Opt("forceAdaptiveThinking", false),
+            SupportsMessageThreads = Opt(
+                "supportsMessageThreads", AnthropicMessageThreads.IsEnabledByDefault(model)),
             AllowedFallbackModels = fallbacks,
         };
     }
@@ -1416,7 +1468,8 @@ public static class AnthropicMessages
         bool isOAuthToken,
         bool nativeToolChanges,
         AnthropicOptions? options,
-        AnthropicMessagesCompat compat)
+        AnthropicMessagesCompat compat,
+        bool messageThreads = false)
     {
         // model.headers / options.headers 显式配置的 anthropic-beta 最权威：null 清空，值精确采用。
         string? configuredFeatures = null;
@@ -1489,6 +1542,8 @@ public static class AnthropicMessages
         }
 
         if (nativeToolChanges) features.Add(InlineToolsBeta);
+        // 上游 1.5.1（#11545）：线程请求必须带 threads beta；重放/预热只抑制续接，beta 仍随请求发出。
+        if (messageThreads) features.Add(AnthropicMessageThreads.Beta);
         return features.Distinct(StringComparer.Ordinal).ToList();
     }
 
@@ -1591,6 +1646,31 @@ public static class AnthropicMessages
     // ---------------------------------------------------------------------
 
     private sealed record ConvertedMessages(JsonArray Messages, Dictionary<int, string> AssistantLevels);
+
+    /// <summary>
+    /// 把一条已完成的 assistant 回复转换成「下一次请求会用的形状」（消息线程前缀用）。
+    /// 对应 TS <c>recordThreadReply</c> 的
+    /// <c>convertMessages(transformMessages([output], ...)).messages.filter(role === "assistant")</c>。
+    /// </summary>
+    internal static JsonArray ConvertReplyForThread(
+        AssistantMessage output,
+        Model model,
+        bool isOAuthToken,
+        bool allowEmptySignature)
+    {
+        var transformed = TransformMessages(new Message[] { output }, model, NormalizeToolCallId);
+        var converted = ConvertMessagesCore(transformed, isOAuthToken, null, allowEmptySignature, null, null);
+        var result = new JsonArray();
+        foreach (var message in converted.Messages)
+        {
+            if (message is JsonObject obj && JsonStr(obj, "role") == "assistant")
+            {
+                result.Add(obj.DeepClone());
+            }
+        }
+
+        return result;
+    }
 
     private static ConvertedMessages ConvertMessagesCore(
         IReadOnlyList<Message> transformedMessages,

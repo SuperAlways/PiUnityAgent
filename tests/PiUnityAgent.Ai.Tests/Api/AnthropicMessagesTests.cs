@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -1742,6 +1742,160 @@ public class AnthropicMessagesTests
         Assert.Equal("resolved-key", fetch.Requests[0].Headers["x-api-key"]);
         Assert.Null(events.OfType<AssistantMessageEvent.Error>().FirstOrDefault());
         Assert.Equal(StopReason.Stop, Assert.IsType<AssistantMessageEvent.Done>(events[^1]).Reason);
+    }
+
+    // ------------------------------------------------------------------
+    // 消息线程（上游 1.5.1 #11545）：thread create / continue 的请求形状
+    // ------------------------------------------------------------------
+
+    /// <summary>线程默认只在 api.anthropic.com 启用；测试端点显式打开 compat.supportsMessageThreads。</summary>
+    private static Model ThreadModel()
+        => CreateModel(compat: new JsonObject { ["supportsMessageThreads"] = true });
+
+    /// <summary>线程状态按 sessionId 进程内共享，每个用例用唯一 id 防止互相污染。</summary>
+    private static string ThreadSessionId() => "sess-" + Guid.NewGuid().ToString("N");
+
+    /// <summary>
+    /// 一条最小的文本回复；<paramref name="responseId"/> 为 null 时 message_start 不带 id，
+    /// <paramref name="responseModel"/> 非空时模拟服务端 fallback 模型接手。
+    /// </summary>
+    private static string Reply(string? responseId = "msg_1", string? responseModel = null)
+    {
+        var message = new JsonObject
+        {
+            ["type"] = "message",
+            ["role"] = "assistant",
+            ["model"] = responseModel ?? "claude-test",
+            ["usage"] = new JsonObject { ["input_tokens"] = 4, ["output_tokens"] = 1 },
+        };
+        if (responseId is not null) message["id"] = responseId;
+        return AnthropicSse(
+            SseNamed("message_start", new JsonObject { ["type"] = "message_start", ["message"] = message }),
+            ContentBlockStart(0, new JsonObject { ["type"] = "text", ["text"] = "" }),
+            TextDelta(0, "hello"),
+            ContentBlockStop(0),
+            MessageDelta("end_turn"),
+            MessageStop());
+    }
+
+    private static async Task<AssistantMessage> SendTurnAsync(
+        Model model, AnthropicOptions options, params Message[] messages)
+    {
+        var events = await CollectAsync(AnthropicMessages.Stream(model, Context(messages), options));
+        return Assert.IsType<AssistantMessageEvent.Done>(events[^1]).Message;
+    }
+
+    [Fact]
+    public async Task Thread_First_Request_Sends_Create()
+    {
+        var fetch = new MockFetch();
+        fetch.EnqueueText(Reply(), headers: SseHeaders());
+        var model = ThreadModel();
+
+        _ = await SendTurnAsync(
+            model,
+            CreateOptions(fetch) with { SessionId = ThreadSessionId() },
+            SystemMsg("Be brief."), UserMsg("hi"));
+
+        var body = Body(fetch);
+        Assert.Equal("create", body["thread"]!["type"]!.GetValue<string>());
+        Assert.NotNull(body["messages"]);
+        // threads beta 走 anthropic-beta 头，不进 body。
+        Assert.Contains("message-threads-2026-08-12", fetch.Requests[0].Headers["anthropic-beta"]);
+        Assert.Null(body["betas"]);
+    }
+
+    [Fact]
+    public async Task Thread_Subsequent_Request_Continues()
+    {
+        var fetch = new MockFetch();
+        fetch.EnqueueText(Reply("msg_1"), headers: SseHeaders());
+        fetch.EnqueueText(Reply("msg_2"), headers: SseHeaders());
+        var model = ThreadModel();
+        var options = CreateOptions(fetch) with { SessionId = ThreadSessionId() };
+
+        var reply = await SendTurnAsync(model, options, SystemMsg("Be brief."), UserMsg("hi"));
+        _ = await SendTurnAsync(model, options, SystemMsg("Be brief."), UserMsg("hi"), reply, UserMsg("again"));
+
+        var body = Body(fetch, 1);
+        Assert.Equal("continue", body["thread"]!["type"]!.GetValue<string>());
+        Assert.Equal("msg_1", body["thread"]!["previous_message_id"]!.GetValue<string>());
+        // 前缀（user hi + assistant）已被服务端持有：只发新增消息，system/tools 不再重发。
+        var messages = body["messages"]!.AsArray();
+        Assert.Single(messages);
+        Assert.Equal("user", messages[0]!["role"]!.GetValue<string>());
+        Assert.Equal("again", messages[0]!["content"]!.AsArray()[0]!["text"]!.GetValue<string>());
+        Assert.Null(body["system"]);
+    }
+
+    [Fact]
+    public async Task Thread_Not_Continued_When_ResponseId_Is_Missing()
+    {
+        var fetch = new MockFetch();
+        fetch.EnqueueText(Reply(responseId: null), headers: SseHeaders());
+        fetch.EnqueueText(Reply("msg_2"), headers: SseHeaders());
+        var model = ThreadModel();
+        var options = CreateOptions(fetch) with { SessionId = ThreadSessionId() };
+
+        var reply = await SendTurnAsync(model, options, SystemMsg("Be brief."), UserMsg("hi"));
+        Assert.Null(reply.ResponseId);
+
+        _ = await SendTurnAsync(model, options, SystemMsg("Be brief."), UserMsg("hi"), reply, UserMsg("again"));
+
+        var body = Body(fetch, 1);
+        Assert.Equal("create", body["thread"]!["type"]!.GetValue<string>());
+        // 没有记录可续接：整段会话重新发送。
+        Assert.Equal(3, body["messages"]!.AsArray().Count);
+        Assert.NotNull(body["system"]);
+    }
+
+    [Fact]
+    public async Task Thread_Not_Continued_When_ResponseModel_Is_Set()
+    {
+        var fetch = new MockFetch();
+        fetch.EnqueueText(Reply("msg_1", "claude-fallback"), headers: SseHeaders());
+        fetch.EnqueueText(Reply("msg_2"), headers: SseHeaders());
+        var model = ThreadModel();
+        var options = CreateOptions(fetch) with { SessionId = ThreadSessionId() };
+
+        var reply = await SendTurnAsync(model, options, SystemMsg("Be brief."), UserMsg("hi"));
+        Assert.Equal("msg_1", reply.ResponseId);
+        Assert.Equal("claude-fallback", reply.ResponseModel);
+
+        _ = await SendTurnAsync(model, options, SystemMsg("Be brief."), UserMsg("hi"), reply, UserMsg("again"));
+
+        var body = Body(fetch, 1);
+        Assert.Equal("create", body["thread"]!["type"]!.GetValue<string>());
+        Assert.Equal(3, body["messages"]!.AsArray().Count);
+        Assert.NotNull(body["system"]);
+    }
+
+    /// <summary>端点拒绝 thread 字段后，该会话不再尝试续接（"off" 哨兵持久生效）。</summary>
+    [Fact]
+    public async Task Thread_Off_After_Unsupported_Stays_Off()
+    {
+        var fetch = new MockFetch();
+        fetch.EnqueueText(
+            "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"unknown field: thread\"}}",
+            status: 400,
+            headers: SseHeaders());
+        fetch.EnqueueText(Reply("msg_1"), headers: SseHeaders());
+        fetch.EnqueueText(Reply("msg_2"), headers: SseHeaders());
+        var model = ThreadModel();
+        var options = CreateOptions(fetch) with { SessionId = ThreadSessionId() };
+
+        var reply = await SendTurnAsync(model, options, SystemMsg("Be brief."), UserMsg("hi"));
+        Assert.Equal("msg_1", reply.ResponseId);
+        // 被拒后同一次请求退回不带 thread 的普通请求。
+        Assert.Null(Body(fetch, 1)["thread"]);
+
+        _ = await SendTurnAsync(
+            model, options, SystemMsg("Be brief."), UserMsg("hi"), reply, UserMsg("again"));
+
+        Assert.Equal(3, fetch.Requests.Count);
+        var body = Body(fetch, 2);
+        Assert.Null(body["thread"]);
+        Assert.Equal(3, body["messages"]!.AsArray().Count);
     }
 
     /// <summary>自建 IFetchResponse：给协议测试一个可替换 Body 的响应替身。</summary>
