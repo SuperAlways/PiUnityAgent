@@ -923,6 +923,85 @@ public class OpenAiCompletionsTests
         Assert.Equal(1, details[1]!["index"]!.GetValue<int>());
     }
 
+    /// <summary>中段 prompt 更新场景：首条 system + 一轮对话 + 一条 section 更新的 system 消息。</summary>
+    private static TranscriptContext PromptUpdateContext()
+        => new()
+        {
+            Messages = new Message[]
+            {
+                new SystemMessage { Timestamp = 1, Content = MessageContent.From("You are helpful.") },
+                new UserMessage { Timestamp = 2, Content = MessageContent.From("hi") },
+                new AssistantMessage
+                {
+                    Content = new ContentBlock[] { new TextContent { Text = "hello" } },
+                    Api = "openai-completions",
+                    Provider = "deepseek",
+                    Model = "deepseek-flash",
+                    Usage = new Usage(),
+                    StopReason = StopReason.Stop,
+                    Timestamp = 3,
+                },
+                new SystemMessage
+                {
+                    Timestamp = 4,
+                    Content = MessageContent.From(string.Empty),
+                    Sections = new Dictionary<string, string?> { ["plan_mode"] = "Plan only." },
+                },
+                new UserMessage { Timestamp = 5, Content = MessageContent.From("continue") },
+            },
+        };
+
+    private static async Task<JsonArray> CaptureMessagesAsync(Model model, TranscriptContext context)
+    {
+        var fetch = new MockFetch();
+        fetch.EnqueueText(
+            Sse(ChoiceChunk("{\"content\":\"ok\"}"), ChoiceChunk("{}", finishReason: "stop")),
+            headers: SseHeaders());
+        _ = await CollectAsync(OpenAiCompletions.Stream(model, context, CreateOptions(fetch)));
+        var body = Assert.IsType<JsonObject>(
+            JsonNode.Parse(Encoding.UTF8.GetString(Assert.Single(fetch.Requests).Body.Span)));
+        return body["messages"]?.AsArray() ?? throw new Xunit.Sdk.XunitException("messages missing");
+    }
+
+    [Fact]
+    public async Task DeepSeek_Flash_Keeps_Prompt_Updates_In_Place()
+    {
+        // 上游 v1.8 #12658：deepseek-flash（system_prompt_update "in-history"）接受中段 system 消息，
+        // 原地发送才能保住已缓存前缀——更新落在 assistant 之后、而不是合并进首条 prompt。
+        var model = ModelCatalog.GetChatModels("deepseek").Single(candidate => candidate.Id == "deepseek-flash");
+        var messages = await CaptureMessagesAsync(model, PromptUpdateContext());
+
+        Assert.Equal(5, messages.Count);
+        Assert.Equal("system", messages[0]?["role"]?.GetValue<string>());
+        Assert.Equal("You are helpful.", messages[0]?["content"]?.GetValue<string>());
+        Assert.Equal("assistant", messages[2]?["role"]?.GetValue<string>());
+        Assert.Equal("system", messages[3]?["role"]?.GetValue<string>());
+        var update = messages[3]?["content"]?.GetValue<string>() ?? throw new Xunit.Sdk.XunitException("no update");
+        Assert.Contains("Updated system prompt section \"plan_mode\"", update, StringComparison.Ordinal);
+        Assert.Contains("Plan only.", update, StringComparison.Ordinal);
+        Assert.Equal("user", messages[4]?["role"]?.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task DeepSeek_V4Pro_Merges_Leading_Prompt()
+    {
+        // 上游 v1.8 #12658：deepseek-v4-pro（"leading-only"）自己就会把后段 system 消息搬进首条 prompt，
+        // 原位发送既拿不到缓存收益又会重复历史 section 版本——所以我们先折叠成一条合并前置 prompt。
+        var model = ModelCatalog.GetChatModels("deepseek").Single(candidate => candidate.Id == "deepseek-v4-pro");
+        var messages = await CaptureMessagesAsync(model, PromptUpdateContext());
+
+        Assert.Equal(4, messages.Count);
+        Assert.Equal("system", messages[0]?["role"]?.GetValue<string>());
+        var head = messages[0]?["content"]?.GetValue<string>() ?? throw new Xunit.Sdk.XunitException("no head");
+        Assert.Contains("You are helpful.", head, StringComparison.Ordinal);
+        Assert.Contains("Plan only.", head, StringComparison.Ordinal);
+        // 后段 system 消息被丢弃（不重复发声、也不重复历史版本）：只剩首条。
+        Assert.Single(messages, entry => entry?["role"]?.GetValue<string>() == "system");
+        Assert.Equal(new[] { "system", "user", "assistant", "user" }, messages
+            .Select(entry => entry?["role"]?.GetValue<string>())
+            .ToArray());
+    }
+
     [Fact]
     public async Task OnResponse_Fires_For_Error_Responses_And_Retries()
     {

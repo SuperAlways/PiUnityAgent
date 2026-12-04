@@ -55,13 +55,27 @@ public static class Retry
         "servers are currently busy",
         "currently experiencing high demand",
         "model is at capacity",
+        // sference 队列超时："waited 73.4s in queue, reaching this model's admission ceiling of 60s"。
+        "admission ceiling",
         "rate.?limit",
         "too many requests",
-        "(?<![a-z0-9])(?:429|500|502|503|504|520|524)(?![a-z0-9])",
+        // formatBedrockError 给 ThrottlingException 用的前缀。
+        "^throttling error:",
+        // OpenAI 429 slow_down（Codex）与阿里 Qwen 的限流措辞。
+        "rate increased too quickly",
+        // 520/524/525 是 Cloudflare 的：未知错误、超时、以及边缘到源站 TLS 握手失败
+        // （通常发生在源站重启期间，重试可成功）。状态码不得是更长单词/数字的一部分。
+        "(?<![a-z0-9])(?:429|500|502|503|504|520|524|525)(?![a-z0-9])",
         "service.?(?:is.?)?(?:temporarily.?)?unavailable",
+        // 网关措辞："The provider is temporarily unavailable. Retry shortly."；
+        // "temporarily" 是必需的——光秃秃的 "provider unavailable" 往往是长期路由错误。
+        "provider.?(?:is.?)?temporarily.?unavailable",
         "server.?error",
         "internal.?error",
         "provider.?returned.?(?:an.?)?error",
+        // Anthropic 内部错误：流前以 500、流中以无状态事件发出，形如
+        // {"type":"error","error":{"type":"api_error",...}}；复制该格式的网关也用它报上游失败。
+        "\"type\"\\s*:\\s*\"api_error\"",
         "exceeded request buffer limit while retrying upstream",
         "unable to forward upstream",
         "upstream.?request.?failed",
@@ -74,10 +88,16 @@ public static class Retry
         "connection.?error",
         "connection.?refused",
         "connection.?lost",
+        // 网关的流中断："Connection closed."。
+        "connection.?closed",
         "other side closed",
         "fetch failed",
         "request to \\S+ failed, reason:",
         "getaddrinfo",
+        // 裸 Node socket 错误码："read ECONNRESET"、"write EPIPE"、"connect ETIMEDOUT 1.2.3.4:443"。
+        // 错误码不得是更长标识符的一部分。
+        "(?<![a-z0-9_])(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE)(?![a-z0-9_])",
+        "connection reset by peer",
         "ENOTFOUND",
         "EAI_AGAIN",
         "upstream.?connect",
@@ -89,19 +109,38 @@ public static class Retry
         "terminated",
         "websocket.?closed",
         "websocket.?error",
+        // Codex 60 分钟 WebSocket 寿命上限：code websocket_connection_limit_reached 或
+        // "Responses websocket connection limit reached"；重试会开新连接。
+        "websocket.?connection.?limit.?reached",
         "ended without",
         "stream ended before message_stop",
         "stream ended before a terminal response event",
         "http2 request did not get a response",
+        // OpenAI 兼容流以 finish_reason "error" 结束（OpenRouter 在上游失败时如此）。
+        "provider finish_reason: error",
+        // Mistral 对瞬时服务器故障发的 finish_reason "error"。
+        "provider stopped with: error",
+        // pi retry.ts:138：Gemini 原生适配器把瞬时的 MALFORMED_RESPONSE stop 格式化成这条文案。
+        "provider stopped with: malformed_response",
+        // OpenRouter："Provider returned an empty response"，以及上游放弃时的包装措辞
+        // "Upstream error from Relace: The model stopped before completing the response."。
+        "returned an empty response",
+        "stopped before completing the response",
         "stream disconnected before completion",
+        // Magpie 网关转发的 Anthropic 流中断："… stream from Anthropic was cut short after the reply had begun"。
+        "cut short after the reply had begun",
+        // 网关以无状态 SSE event: error 帧转发的流中失败。
+        "ended the response before it was complete",
+        "connection to the provider was reset",
+        "reported a failure while generating the response",
         "pending stream has been canceled",
         "retry delay",
         "you can retry your request",
         "try your request again",
         "please retry your request",
+        // recursive："Unable to process request. Repeat the request later."
+        "repeat the request later",
         "ResourceExhausted",
-        // pi retry.ts:138：Gemini 原生适配器把瞬时的 MALFORMED_RESPONSE stop 格式化成这条文案。
-        "provider stopped with: malformed_response",
         "subscription_sharing_usage_unavailable",
         "subscription_sharing_user_unavailable",
     };

@@ -1439,8 +1439,8 @@ public static class GoogleGenerativeAi
         };
 
     /// <summary>
-    /// 解析模型档位映射为标准 Google 档位（minimal/low/medium/high）；
-    /// 映射到其它值（含 off/xhigh/max）按 pi 抛 Unsupported（终态 Error）。
+    /// 解析模型档位映射为标准 Google 档位（minimal/low/medium/high/xhigh）；
+    /// 映射到其它值（含 off/max）按 pi 抛 Unsupported（终态 Error）。
     /// </summary>
     private static string ResolveGoogleThinkingLevel(Model model, ModelThinkingLevel level)
     {
@@ -1448,13 +1448,14 @@ public static class GoogleGenerativeAi
             ? value
             : null;
         var resolved = mapped is not null ? mapped.ToLowerInvariant() : WireLevelName(level);
-        return resolved is "minimal" or "low" or "medium" or "high"
+        return resolved is "minimal" or "low" or "medium" or "high" or "xhigh"
             ? resolved
             : throw new InvalidOperationException(
                 $"Unsupported Google thinking level mapping for {model.Provider}/{model.Id}: "
                 + $"{WireLevelName(level)} -> {mapped ?? "null"}");
     }
 
+    /// <summary>pi 档位 → Google 离散档位；xhigh 是 Google 的新档位，max 仍无 wire 值。</summary>
     private static ThinkingLevel ParseGoogleLevel(string level)
         => level switch
         {
@@ -1462,10 +1463,11 @@ public static class GoogleGenerativeAi
             "low" => ThinkingLevel.Low,
             "medium" => ThinkingLevel.Medium,
             "high" => ThinkingLevel.High,
+            "xhigh" => ThinkingLevel.XHigh,
             _ => throw new InvalidOperationException($"unknown level: {level}"),
         };
 
-    /// <summary>pi 档位 → Google wire 档位（大写）；xhigh/max 无 Google wire 值，按 Unsupported 终态。</summary>
+    /// <summary>pi 档位 → Google wire 档位（大写）；max 无 Google wire 值，按 Unsupported 终态。</summary>
     private static string ToGoogleSdkThinkingLevel(ThinkingLevel level)
         => level switch
         {
@@ -1473,6 +1475,7 @@ public static class GoogleGenerativeAi
             ThinkingLevel.Low => "LOW",
             ThinkingLevel.Medium => "MEDIUM",
             ThinkingLevel.High => "HIGH",
+            ThinkingLevel.XHigh => "XHIGH",
             _ => throw new InvalidOperationException($"Unsupported Google thinking level: {level}"),
         };
 
@@ -1497,9 +1500,14 @@ public static class GoogleGenerativeAi
         };
     }
 
-    /// <summary>token 预算表（2.5-pro / 2.5-flash-lite / 2.5-flash；其余 -1 动态）。pi getGoogleBudget。</summary>
+    /// <summary>
+    /// token 预算表（2.5-pro / 2.5-flash-lite / 2.5-flash；其余 -1 动态）。pi getGoogleBudget。
+    /// 预算只到 high，所以 xhigh 用 high 的预算（自定义预算同样按 high 取值）。
+    /// </summary>
     internal static int GetGoogleBudget(Model model, string level, ThinkingBudgets? customBudgets = null)
     {
+        if (level == "xhigh") level = "high";
+
         var custom = level switch
         {
             "minimal" => customBudgets?.Minimal,

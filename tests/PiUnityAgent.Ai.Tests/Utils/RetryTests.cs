@@ -57,6 +57,61 @@ public class RetryTests
     }
 
     [Fact]
+    public void Retry_Includes_Cloudflare_525_And_Api_Error()
+    {
+        // 525 = Cloudflare 边缘到源站的 TLS 握手失败，通常是源站在重启，重试可成功（上游 retry.ts:53-56）。
+        Assert.True(Retry.IsRetryableAssistantError(Error("Cloudflare API error 525: SSL handshake failed")));
+        // Anthropic 内部错误（流前 500 / 流中无状态事件）；兼容网关也用它报上游失败（retry.ts:71-74）。
+        Assert.True(Retry.IsRetryableAssistantError(Error(
+            "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Unable to complete this request right now. Please try again.\"}}")));
+
+        // 不可重试表先行：永久错误即使带 api_error 形状也不得重试。
+        Assert.False(Retry.IsRetryableAssistantError(Error(
+            "{\"type\":\"error\",\"error\":{\"type\":\"api_error\"},\"message\":\"insufficient_quota\"}")));
+        // 非 api_error 的 400 类错误保持永久失败。
+        Assert.False(Retry.IsRetryableAssistantError(Error(
+            "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"bad field\"}}")));
+    }
+
+    [Theory]
+    // v1.5.0 → v1.8.0 新增的每一条（Task 9 两条除外），文案取自上游 retry.ts 注释里的真实报文。
+    [InlineData("waited 73.4s in queue, reaching this model's admission ceiling of 60s; retry after the hinted delay")]
+    [InlineData("Throttling error: Rate exceeded for project 123")]
+    [InlineData("Rate increased too quickly; slow down and retry")]
+    [InlineData("The provider is temporarily unavailable. Retry shortly.")]
+    [InlineData("Connection closed.")]
+    [InlineData("read ECONNRESET")]
+    [InlineData("connect ETIMEDOUT 1.2.3.4:443")]
+    [InlineData("connection reset by peer")]
+    [InlineData("Responses websocket connection limit reached")]
+    [InlineData("provider finish_reason: error")]
+    [InlineData("provider stopped with: error")]
+    [InlineData("Provider returned an empty response")]
+    [InlineData("Upstream error from Relace: The model stopped before completing the response.")]
+    [InlineData("Claude Code's stream from Anthropic was cut short after the reply had begun")]
+    [InlineData("The provider ended the response before it was complete.")]
+    [InlineData("connection to the provider was reset")]
+    [InlineData("provider reported a failure while generating the response")]
+    [InlineData("Unable to process request. Repeat the request later.")]
+    public void Retry_Includes_V18_Transient_Texts(string message)
+        => Assert.True(Retry.IsRetryableAssistantError(Error(message)), message);
+
+    [Fact]
+    public void Retry_Bare_Socket_Code_Does_Not_Match_Longer_Identifiers()
+    {
+        // 上游用 (?<![a-z0-9_])…(?![a-z0-9_]) 限定裸 socket 错误码，避免把 XECONNRESET9 之类当成命中。
+        Assert.False(Retry.IsRetryableAssistantError(Error("XECONNRESET9")));
+        Assert.False(Retry.IsRetryableAssistantError(Error("ETIMEDOUT_EXTENDED")));
+    }
+
+    [Fact]
+    public void Retry_Throttling_Prefix_Is_Anchored_To_Start()
+    {
+        // ^throttling error: 是 formatBedrockError 的前缀约定，出现在报文中间不算。
+        Assert.False(Retry.IsRetryableAssistantError(Error("wrapped: throttling error: nope")));
+    }
+
+    [Fact]
     public void Non_Error_And_Empty_Message_Are_Not_Retryable()
     {
         Assert.False(Retry.IsRetryableAssistantError(Stop()));

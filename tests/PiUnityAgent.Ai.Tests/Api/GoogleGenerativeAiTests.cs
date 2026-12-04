@@ -1150,6 +1150,66 @@ public class GoogleGenerativeAiTests
     }
 
     [Fact]
+    public async Task Google_XHigh_Thinking_Maps_To_XHigh()
+    {
+        // 上游 v1.8：xhigh 不再抛 Unsupported——level 型模型发 thinkingLevel "XHIGH"，
+        // budget 型模型退回 high 预算（getGoogleBudget 先折叠 xhigh→high）。
+
+        // 1) level 型：模型显式支持 xhigh（映射 "xhigh"），StreamSimple(XHigh) 原样发到线上。
+        var levelFetch = new MockFetch();
+        levelFetch.EnqueueText(Sse(Chunk(finishReason: "STOP")), headers: SseHeaders());
+        var xhighLevelModel = CreateLevelModel() with
+        {
+            ThinkingLevelMap = new Dictionary<ModelThinkingLevel, string?>
+            {
+                [ModelThinkingLevel.Off] = null,
+                [ModelThinkingLevel.Minimal] = "minimal",
+                [ModelThinkingLevel.Low] = "low",
+                [ModelThinkingLevel.Medium] = "medium",
+                [ModelThinkingLevel.High] = "high",
+                [ModelThinkingLevel.XHigh] = "xhigh",
+                [ModelThinkingLevel.Max] = null,
+            },
+        };
+        _ = await CollectAsync(GoogleGenerativeAi.StreamSimple(
+            xhighLevelModel, Context(UserMsg("hi")), new SimpleStreamOptions
+            {
+                ApiKey = "k",
+                Fetch = levelFetch.Fetch,
+                Reasoning = ThinkingLevel.XHigh,
+            }));
+        Assert.Equal(
+            "XHIGH",
+            Body(levelFetch)["generationConfig"]!["thinkingConfig"]!["thinkingLevel"]!.GetValue<string>());
+
+        // 2) budget 型：xhigh 用 high 的 token 预算（自定义 high 预算同样适用）。
+        var budgetFetch = new MockFetch();
+        budgetFetch.EnqueueText(Sse(Chunk(finishReason: "STOP")), headers: SseHeaders());
+        var xhighBudgetModel = CreateBudgetModel("gemini-2.5-pro") with
+        {
+            ThinkingLevelMap = new Dictionary<ModelThinkingLevel, string?>
+            {
+                [ModelThinkingLevel.XHigh] = "xhigh",
+            },
+        };
+        _ = await CollectAsync(GoogleGenerativeAi.StreamSimple(
+            xhighBudgetModel, Context(UserMsg("hi")), new SimpleStreamOptions
+            {
+                ApiKey = "k",
+                Fetch = budgetFetch.Fetch,
+                Reasoning = ThinkingLevel.XHigh,
+            }));
+        var budgetConfig = Body(budgetFetch)["generationConfig"]!["thinkingConfig"]!;
+        Assert.Null(budgetConfig["thinkingLevel"]);
+        Assert.Equal(32768, budgetConfig["thinkingBudget"]!.GetValue<int>());
+
+        Assert.Equal(
+            77,
+            GoogleGenerativeAi.GetGoogleBudget(
+                xhighBudgetModel, "xhigh", new ThinkingBudgets { High = 77 }));
+    }
+
+    [Fact]
     public async Task StreamSimple_Passes_ToolChoice_And_Hooks()
     {
         var fetch = new MockFetch();
