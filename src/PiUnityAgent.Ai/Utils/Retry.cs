@@ -42,6 +42,9 @@ public static class Retry
         "subscription_sharing_usage_limit_exceeded",
         "subscription_sharing_workplace_individual_usage_limit_exceeded",
         "\"code\"\\s*:\\s*\"?1308(?![0-9])",
+        // 上下文溢出（见 Utils/Overflow.cs）是永久错误。OpenCode Go 的超窗报文里带
+        // "Upstream request failed"，会命中重试表；此处按具体溢出短语先行排除。
+        "decoded body exceeds \\d+ bytes",
     };
 
     // pi retry.ts:37-125：瞬态 provider/传输错误。
