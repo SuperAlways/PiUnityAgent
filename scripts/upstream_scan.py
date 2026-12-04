@@ -125,6 +125,39 @@ def scan_source(
         )
         return "\n".join(out)
 
+    base_full, _ = git(repo, "rev-parse", "--verify", f"{base}^{{commit}}")
+    head_label = f"本地 HEAD（`--head {head_ref}`）" if head_ref else "本地 HEAD"
+    out.append(f"## {sid}\n")
+    out.append("| 项 | 值 |")
+    out.append("|---|---|")
+    out.append(f"| 基线 | `{source['tag']}` / `{base[:7]}` / {source['committedAt']} |")
+    out.append(
+        f"| {head_label} | `{head[:7]}` / {head_date or '?'} / {head_subject or '?'} |"
+    )
+    out.append(f"| 最新 tag（本地） | `{latest_tag}` |")
+
+    # 当 head 是基线（或其更新提交）的祖先时，`base..head` 是反向区间：
+    # 直接 diff 会给出「0 个提交，N 个文件」的假漂移（diff 是反着算的）。
+    # 这不是漂移，只是本地参考仓库比基线旧；如实说明并给出处理建议，不退出非零。
+    reversed_range = False
+    if base_full and head != base_full:
+        # merge-base --is-ancestor 返回码 0 表示 head 是 base_full 的祖先。
+        is_ancestor, _ = git(repo, "merge-base", "--is-ancestor", head, base_full)
+        reversed_range = is_ancestor is not None
+
+    if reversed_range:
+        out.append("")
+        out.append(
+            f"> **区间反向**：参考仓库 HEAD `{head[:7]}` 比基线 `{base_full[:7]}` 更旧"
+            f"（HEAD 是基线的祖先），`{base[:7]}..{head[:7]}` 的 diff 是反着算的，"
+            "无法据此判断漂移——这不是「0 个提交」的漂移，请勿据此判定。\n"
+        )
+        out.append(
+            "> 请确认参考仓库已 checkout 到基线或更新版本后重跑，例如："
+            f"`git -C {source['localPath']} fetch --tags && git checkout {source['tag']}`。\n"
+        )
+        return "\n".join(out)
+
     commits, _ = git(repo, "log", "--oneline", f"{base}..{head}", *path_args)
     stat, _ = git(repo, "diff", "--stat=120", f"{base}..{head}", *path_args)
     names, _ = git(repo, "diff", "--name-only", f"{base}..{head}", *path_args)
@@ -132,15 +165,6 @@ def scan_source(
     commit_list = commits.splitlines() if commits else []
     file_list = [line for line in (names or "").splitlines() if line.strip()]
 
-    out.append(f"## {sid}\n")
-    out.append("| 项 | 值 |")
-    out.append("|---|---|")
-    out.append(f"| 基线 | `{source['tag']}` / `{base[:7]}` / {source['committedAt']} |")
-    head_label = f"本地 HEAD（`--head {head_ref}`）" if head_ref else "本地 HEAD"
-    out.append(
-        f"| {head_label} | `{head[:7]}` / {head_date or '?'} / {head_subject or '?'} |"
-    )
-    out.append(f"| 最新 tag（本地） | `{latest_tag}` |")
     out.append(f"| 提交差 | {len(commit_list)} 个提交，{len(file_list)} 个文件 |")
     out.append("")
 

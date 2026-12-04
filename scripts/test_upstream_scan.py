@@ -13,7 +13,6 @@ from __future__ import annotations
 import contextlib
 import functools
 import io
-import json
 import re
 import subprocess
 import sys
@@ -28,6 +27,12 @@ SCRIPT = Path(__file__).resolve().parent / "upstream_scan.py"
 PI_REPO = (upstream_scan.ROOT / "../pi-study/pi").resolve()
 PI_NET_REPO = (upstream_scan.ROOT / "../pi-study/pi.net").resolve()
 BOGUS_REF = "no-such-ref-deadbeef"
+
+# pi 的扫描区间固定在本地已有的两个真实 commit（v1.5.0 → v1.8.0），
+# 与 pi.net 一样用 --since/--head 显式钉死，避免测试随 baseline.json 或
+# 兄弟仓库的 checkout 状态漂移。
+PI_BASE = "f9a2636"  # v1.5.0
+PI_HEAD = "867444a"  # v1.8.0
 
 # pi.net 的扫描区间固定在本地已有的两个 commit，避免测试随基线漂移。
 PINET_BASE = "2d6757b"
@@ -145,9 +150,9 @@ def pinet_report() -> str:
 @unittest.skipUnless(PI_REPO.exists(), f"参考仓库不存在：{PI_REPO}")
 class HeadOptionTests(unittest.TestCase):
     def test_head_absent_uses_repo_head(self) -> None:
-        """不带 --head：区间终点是参考仓库 HEAD（= 基线 → 无漂移）。"""
-        report, _ = run_main(["--source", "pi"])
+        """不带 --head：区间终点是参考仓库 HEAD（--since 钉到 HEAD → 无漂移）。"""
         head = git(PI_REPO, "rev-parse", "HEAD")
+        report, _ = run_main(["--source", "pi", "--since", head])
 
         rows = table_rows(report)
         self.assertIn("本地 HEAD", rows, f"报告缺少「本地 HEAD」行：\n{report}")
@@ -159,7 +164,7 @@ class HeadOptionTests(unittest.TestCase):
 
     def test_head_given_uses_that_ref(self) -> None:
         """带 --head v1.8.0：区间终点是该 tag 指向的 commit，且不再是「无漂移」。"""
-        report, _ = run_main(["--source", "pi", "--head", "v1.8.0"])
+        report, _ = run_main(["--source", "pi", "--since", PI_BASE, "--head", "v1.8.0"])
         tag_sha = git(PI_REPO, "rev-parse", "v1.8.0^{commit}")
 
         rows = table_rows(report)
@@ -173,6 +178,20 @@ class HeadOptionTests(unittest.TestCase):
         self.assertIn("v1.8.0", report)
         self.assertNotIn("**无漂移**", report)
         self.assertNotRegex(report, r"\|\s*提交差\s*\|\s*0 个提交")
+
+    def test_reversed_range_is_reported_honestly(self) -> None:
+        """head 是基线的祖先（--since 指向比 head 更新的 commit）：如实报「区间反向」。
+
+        不得打印「0 个提交，N 个文件」的假漂移，也不得以非零退出（run_main 会断言 rc==0）。
+        """
+        report, _ = run_main(
+            ["--source", "pi", "--since", PI_HEAD, "--head", PI_BASE]
+        )
+        self.assertIn("**区间反向**", report)
+        self.assertNotIn("**无漂移**", report)
+        # 不应再出现「0 个提交，N 个文件」这种像真漂移的统计行，也不该列出提交清单
+        self.assertNotIn("0 个提交，", report)
+        self.assertNotIn("### 提交清单", report)
 
     def test_head_nonexistent_ref_exits_with_error(self) -> None:
         """--head 指向不存在的 ref：退出码 2 + 明确报错，不能静默产出「无漂移」。"""
@@ -236,18 +255,13 @@ class PublicSurfaceTests(unittest.TestCase):
 
     def test_ts_public_surface_still_extracted(self) -> None:
         """回归：.ts 仍走原正则，逐行结果与 Task 2 之前的算法完全一致。"""
-        report, _ = run_main(["--source", "pi", "--head", "v1.8.0"])
+        report, _ = run_main(["--source", "pi", "--since", PI_BASE, "--head", "v1.8.0"])
         blocks = public_blocks(section(report, "公共面变化"))
         ts_files = [name for name in blocks if name.endswith(".ts")]
         self.assertTrue(ts_files, f"pi 报告里没有 .ts 公共面：{sorted(blocks)[:10]}")
 
-        base = next(
-            s["commit"]
-            for s in json.loads(
-                upstream_scan.BASELINE_PATH.read_text(encoding="utf-8")
-            )["sources"]
-            if s["id"] == "pi"
-        )
+        # 区间已用 --since/--head 钉死，基线不再参与计算
+        base = PI_BASE
         head = git(PI_REPO, "rev-parse", "v1.8.0^{commit}")
         for name in ts_files:
             diff = git(PI_REPO, "diff", "-U0", f"{base}..{head}", "--", name)
