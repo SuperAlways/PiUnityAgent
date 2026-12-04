@@ -64,6 +64,9 @@ public class RetryTests
         // Anthropic 内部错误（流前 500 / 流中无状态事件）；兼容网关也用它报上游失败（retry.ts:71-74）。
         Assert.True(Retry.IsRetryableAssistantError(Error(
             "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Unable to complete this request right now. Please try again.\"}}")));
+        // 允许 JSON 里冒号两侧有空白（\\s* 不能写成字面反斜杠）。
+        Assert.True(Retry.IsRetryableAssistantError(Error(
+            "{ \"type\": \"error\", \"error\": { \"type\": \"api_error\" } }")));
 
         // 不可重试表先行：永久错误即使带 api_error 形状也不得重试。
         Assert.False(Retry.IsRetryableAssistantError(Error(
