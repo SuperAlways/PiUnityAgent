@@ -11,6 +11,7 @@ using PiUnityAgent.Ai.Events;
 using PiUnityAgent.Ai.Providers;
 using PiUnityAgent.Ai.Tests.Fakes;
 using PiUnityAgent.Ai.Types;
+using PiUnityAgent.Ai.Utils;
 using Xunit;
 
 namespace PiUnityAgent.Ai.Tests.Api;
@@ -853,6 +854,58 @@ public class GoogleGenerativeAiTests
         // 未知 finishReason → Unhandled（pi mapStopReason default 抛错）。
         var unknown = Assert.IsType<AssistantMessageEvent.Error>(await LastEventFor("SOMETHING_NEW"));
         Assert.Contains("Unhandled stop reason", unknown.Message.ErrorMessage, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Google_Malformed_Response_Stop_Is_Retryable_Error()
+    {
+        // 上游 #12622：Gemini 3+ 的瞬时 MALFORMED_RESPONSE stop 必须映射为 Error，且错误文案命中
+        // Utils/Retry.cs 的重试表（"provider stopped with: <reason>"）。此处走适配器端到端，
+        // 只断言映射表/正则会漏掉「适配器根本没产出这条文案」的缺口。
+        async Task<AssistantMessageEvent.Error> ErrorFor(string finishReason)
+        {
+            var fetch = new MockFetch();
+            fetch.EnqueueText(
+                Sse(Chunk(Parts(TextPart("x")), finishReason: finishReason)),
+                headers: SseHeaders());
+            var events = await CollectAsync(GoogleGenerativeAi.Stream(
+                CreateBudgetModel(), Context(UserMsg("hi")), CreateOptions(fetch)));
+            return Assert.IsType<AssistantMessageEvent.Error>(events[^1]);
+        }
+
+        var malformed = await ErrorFor("MALFORMED_RESPONSE");
+        Assert.Equal(StopReason.Error, malformed.Reason);
+        Assert.Equal("MALFORMED_RESPONSE", malformed.Message.RawStopReason);
+        Assert.Equal("Provider stopped with: MALFORMED_RESPONSE", malformed.Message.ErrorMessage);
+        Assert.True(Retry.IsRetryableAssistantError(malformed.Message));
+
+        // 上游 v1.8 新增的其余四条错误 finishReason：同属 Error（不重试，但不得落到 Unhandled）。
+        foreach (var reason in new[]
+                 {
+                     "MISSING_THOUGHT_SIGNATURE", "ESCALATION", "PUP_LIMITED_DISABLED", "MODEL_ARMOR",
+                 })
+        {
+            var mapped = await ErrorFor(reason);
+            Assert.Equal(StopReason.Error, mapped.Reason);
+            Assert.Equal($"Provider stopped with: {reason}", mapped.Message.ErrorMessage);
+        }
+    }
+
+    [Fact]
+    public async Task Google_Continuation_Finish_Reason_Maps_To_Length()
+    {
+        // 上游：CONTINUATION 表示单次请求 token 上限、生成尚未完成（pi 不用 continuation token 续写）→ length。
+        var fetch = new MockFetch();
+        fetch.EnqueueText(
+            Sse(Chunk(Parts(TextPart("x")), finishReason: "CONTINUATION")),
+            headers: SseHeaders());
+
+        var events = await CollectAsync(GoogleGenerativeAi.Stream(
+            CreateBudgetModel(), Context(UserMsg("hi")), CreateOptions(fetch)));
+
+        var done = Assert.IsType<AssistantMessageEvent.Done>(events[^1]);
+        Assert.Equal(StopReason.Length, done.Reason);
+        Assert.Equal("CONTINUATION", done.Message.RawStopReason);
     }
 
     [Fact]

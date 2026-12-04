@@ -1588,6 +1588,9 @@ public static class GoogleGenerativeAi
         "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "SAFETY", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT",
         "IMAGE_RECITATION", "IMAGE_OTHER", "RECITATION", "FINISH_REASON_UNSPECIFIED", "OTHER", "LANGUAGE",
         "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "TOO_MANY_TOOL_CALLS", "NO_IMAGE",
+        // 上游 v1.8 google-shared.ts 新增：MALFORMED_RESPONSE 是瞬时故障（上游 #12622 为此加可重试文案），
+        // 其余四条同为 provider 侧错误 stop。
+        "MISSING_THOUGHT_SIGNATURE", "MALFORMED_RESPONSE", "ESCALATION", "PUP_LIMITED_DISABLED", "MODEL_ARMOR",
     };
 
     /// <summary>Gemini finishReason → StopReason；未知值抛 Unhandled（终态 Error，pi 同）。</summary>
@@ -1596,6 +1599,8 @@ public static class GoogleGenerativeAi
         {
             "STOP" => StopReason.Stop,
             "MAX_TOKENS" => StopReason.Length,
+            // 单次请求的 token 上限、生成尚未完成（pi 不用 continuation token 续写）→ length（上游 v1.8）。
+            "CONTINUATION" => StopReason.Length,
             _ when reason is not null && ErrorFinishReasons.Contains(reason) => StopReason.Error,
             _ => throw new InvalidOperationException($"Unhandled stop reason: {reason ?? "null"}"),
         };
