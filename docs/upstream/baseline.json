@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "note": "上游巡检基线。只记录『已经对齐到哪个 commit』，不记录代码。改这里必须同时写一份 docs/upstream/<date>-report.md。",
+  "sources": [
+    {
+      "id": "pi",
+      "repo": "earendil-works/pi",
+      "localPath": "../pi-study/pi",
+      "tag": "v1.5.0",
+      "commit": "f9a26365568127461c47a07a37dcb42c140a3ac5",
+      "commitShort": "f9a2636",
+      "committedAt": "2026-11-02",
+      "alignedAt": "2026-11-13",
+      "alignedBy": "S1–S8 结构级对齐审计",
+      "watchedPaths": [
+        "packages/ai/src",
+        "packages/agent/src",
+        "packages/coding-agent/src/core"
+      ],
+      "knownGaps": [
+        {
+          "id": "D24",
+          "what": "compat 缺 openRouterRouting / vercelGatewayRouting 两个路由字段",
+          "severity": "minor",
+          "registeredAt": "2026-11-13"
+        }
+      ]
+    },
+    {
+      "id": "pi.net",
+      "repo": "AIDotNet/pi.net",
+      "localPath": "../pi-study/pi.net",
+      "tag": "v1.4.5",
+      "commit": "2d6757b",
+      "committedAt": "2026-11-05",
+      "alignedAt": "2026-11-09",
+      "alignedBy": "S1–S5 审计参考",
+      "watchedPaths": [
+        "src/Pi.Ai",
+        "src/Pi.Agent",
+        "src/Pi.CodingAgent/Core"
+      ],
+      "knownGaps": []
+    }
+  ]
+}

@@ -34,12 +34,33 @@ PREFIX_MAP = [
     ("packages/ai/src/", "Ai 其他"),
     ("packages/agent/src/", "Core/Agent"),
     ("packages/coding-agent/src/core/", "S9–S12 参考"),
+    # pi.net（C# 移植源）：src/ 与 packages/ 不重叠，按最具体前缀在前排列
+    ("src/Pi.CodingAgent/Core/", "Pi.CodingAgent/Core"),
+    ("src/Pi.Agent/", "Pi.Agent"),
+    ("src/Pi.Ai/", "Pi.Ai"),
 ]
 
 # 只保留「公共面」变化：导出、类型声明、接口字段
 PUBLIC_LINE = re.compile(
     r"^[+-]\s*(export\b|interface\b|type\s+\w+\s*=|enum\b|class\b|function\b|readonly\b|\w+\??\s*[:(])"
 )
+
+# C# 公共面：public/internal 类型声明 + public/protected 成员签名（不解析方法体）
+PUBLIC_CS_LINE = re.compile(
+    r"^[+-][ \t]*(?:"
+    r"(?:public|protected)\b.*"
+    r"|internal\b[^;{}]*\b(?:class|record|struct|interface|enum)\s+[A-Za-z_]"
+    r")"
+)
+
+
+def public_line_matcher(path: str) -> re.Pattern[str] | None:
+    """按扩展名选「公共面」判定正则；不支持的类型返回 None。"""
+    if path.endswith((".ts", ".json")):
+        return PUBLIC_LINE
+    if path.endswith(".cs"):
+        return PUBLIC_CS_LINE
+    return None
 
 
 def git(repo: Path, *args: str) -> tuple[str | None, str | None]:
@@ -156,7 +177,10 @@ def scan_source(
         if budget <= 0:
             out.append("> 已达输出上限，其余文件请手动 `git diff` 查看。\n")
             break
-        if not name.endswith((".ts", ".json")):
+        if not name.endswith((".ts", ".json", ".cs")):
+            continue
+        matcher = public_line_matcher(name)
+        if matcher is None:
             continue
         diff, err = git(repo, "diff", "-U0", f"{base}..{head}", "--", name)
         if err or not diff:
@@ -165,7 +189,7 @@ def scan_source(
         for line in diff.splitlines():
             if line.startswith(("+++", "---", "@@")):
                 continue
-            if PUBLIC_LINE.match(line):
+            if matcher.match(line):
                 picked.append(line)
         if not picked:
             continue
