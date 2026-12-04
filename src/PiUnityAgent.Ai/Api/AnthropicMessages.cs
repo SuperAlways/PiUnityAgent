@@ -286,6 +286,7 @@ public static class AnthropicMessages
 
                 // 上游 1.5.1（#11545）：唯一的线程决策点。Task 7 的 DisableContinuation 只需在这里加
                 // `&& options?.DisableContinuation != true`（仍会发 threads beta，但不续接）。
+                // 顺序要求：必须在 BuildRequest 之后（它剥掉 payload 的 betas，见 BuildRequest 里的承重契约注释）。
                 var threadPayload = payload as JsonObject;
                 var prepared = threadSessionId is not null && threadPayload is not null
                     ? AnthropicMessageThreads.PrepareThreadRequest(model, threadSessionId, threadPayload)
@@ -365,11 +366,14 @@ public static class AnthropicMessages
             }
 
             // 上游 1.5.1（#11545）：成功后记录下一次可续接的位置（fallback 模型回答不记录，见 RecordThreadReply）。
+            // payload 与 prepare 侧是同一份（BuildRequest 已剥掉 betas，哈希两侧同形，见 BuildRequest 的注释）；
+            // managedProvider 也必须与请求侧同源（ResolveEffortMessages），否则 effort 模式下前缀永远对不上。
             if (usedThread is not null && payload is JsonObject threadParameters)
             {
                 AnthropicMessageThreads.RecordThreadReply(
                     model, usedThread, threadParameters, output.Snapshot(blocks), isOAuth,
-                    compat.AllowEmptySignature);
+                    compat.AllowEmptySignature,
+                    ResolveEffortMessages(model, options, compat) ? model.Provider : null);
             }
 
             var final = output.Snapshot(blocks);
@@ -1088,6 +1092,10 @@ public static class AnthropicMessages
         }
 
         // SDK 把 params.betas 转成 anthropic-beta 头（不进 body）。
+        // 承重契约：这里会**就地**从 payload 摘掉 betas，而消息线程的前缀哈希包含 betas 字段——
+        // 因此 PrepareThreadRequest / RecordThreadReply 看到的必须是剥离之后的 payload：
+        // 调用顺序只能是 BuildRequest → PrepareThreadRequest（RunCoreAsync 里的线程决策点），记录也复用同一份
+        // payload。若把 prepare 提到 BuildRequest 之前，record 与 prepare 的哈希形状不同，续接会静默失效。
         if (payload["betas"] is JsonArray betas && payload is JsonObject payloadObject)
         {
             payloadObject.Remove("betas");
@@ -1163,6 +1171,22 @@ public static class AnthropicMessages
         public string? ProviderThinkingLevel { get; init; }
     }
 
+    /// <summary>thinking 被显式关闭（且模型没有 off 映射）时，请求不发任何 effort 标记。</summary>
+    private static bool IsThinkingDisabled(Model model, AnthropicOptions? options)
+        => model.Reasoning
+           && options?.ThinkingEnabled == false
+           && !(model.ThinkingLevelMap is { } levelMap
+               && levelMap.TryGetValue(ModelThinkingLevel.Off, out var offMapping)
+               && offMapping is null);
+
+    /// <summary>
+    /// 请求（以及消息线程的前缀记录）是否走「中段 effort 标记」模式。两处必须同源：
+    /// 请求侧用它决定 <c>ConvertMessagesCore</c> 的 managedProvider，记录侧用同一个值转换回复，
+    /// 否则记录的前缀和下一轮请求的形状不同，线程永远续不上。
+    /// </summary>
+    private static bool ResolveEffortMessages(Model model, AnthropicOptions? options, AnthropicMessagesCompat compat)
+        => compat.SupportsMidConvoEffort && !IsThinkingDisabled(model, options);
+
     internal static BuiltParams BuildParamsForRequest(
         Model model,
         TranscriptContext context,
@@ -1206,13 +1230,9 @@ public static class AnthropicMessages
             return definitions;
         }
 
-        var thinkingDisabled = model.Reasoning
-            && options?.ThinkingEnabled == false
-            && !(model.ThinkingLevelMap is { } levelMap
-                && levelMap.TryGetValue(ModelThinkingLevel.Off, out var offMapping)
-                && offMapping is null);
+        var thinkingDisabled = IsThinkingDisabled(model, options);
         // Effort cannot change between messages while thinking is disabled, so "off" sends no effort markers.
-        var effortMessages = compat.SupportsMidConvoEffort && !thinkingDisabled;
+        var effortMessages = ResolveEffortMessages(model, options, compat);
         var converted = ConvertMessagesCore(
             conversationMessages,
             isOAuthToken,
@@ -1651,15 +1671,19 @@ public static class AnthropicMessages
     /// 把一条已完成的 assistant 回复转换成「下一次请求会用的形状」（消息线程前缀用）。
     /// 对应 TS <c>recordThreadReply</c> 的
     /// <c>convertMessages(transformMessages([output], ...)).messages.filter(role === "assistant")</c>。
+    /// <paramref name="managedProvider"/> 必须与请求侧 <c>BuildParamsForRequest</c> 传的值一致
+    /// （effort 模式为 <see cref="Model.Provider"/>），否则记录的前缀与下一轮请求形状不符。
     /// </summary>
     internal static JsonArray ConvertReplyForThread(
         AssistantMessage output,
         Model model,
         bool isOAuthToken,
-        bool allowEmptySignature)
+        bool allowEmptySignature,
+        string? managedProvider)
     {
         var transformed = TransformMessages(new Message[] { output }, model, NormalizeToolCallId);
-        var converted = ConvertMessagesCore(transformed, isOAuthToken, null, allowEmptySignature, null, null);
+        var converted = ConvertMessagesCore(
+            transformed, isOAuthToken, null, allowEmptySignature, managedProvider, null);
         var result = new JsonArray();
         foreach (var message in converted.Messages)
         {

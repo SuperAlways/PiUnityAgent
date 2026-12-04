@@ -45,14 +45,22 @@ internal static class AnthropicMessageThreads
     private static readonly LinkedList<string> Order = new();
     private static readonly Dictionary<string, LinkedListNode<string>> Nodes = new(StringComparer.Ordinal);
 
-    private static ThreadEntry? Get(string sessionId)
+    /// <summary>
+    /// 原子地取出并消费一个会话状态：取值与删除在同一个锁内完成，同 session 的并发请求只有一路能拿到续接资格
+    /// （「每条回复只能续接一次」——JS 单线程里的删除是隐式原子的，这里必须显式合成一步）。
+    /// 返回 false 表示该会话没有记录，调用方应从头 create；返回 true 且 <paramref name="state"/> 为 null 表示
+    /// 会话已被端点标记 "off"，调用方必须走不带 thread 的普通请求（哨兵保留，后续调用依旧关闭）。
+    /// </summary>
+    private static bool TryConsume(string sessionId, out ThreadEntry? state)
     {
-        lock (Gate) return States.TryGetValue(sessionId, out var entry) ? entry : null;
-    }
-
-    private static bool Contains(string sessionId)
-    {
-        lock (Gate) return States.ContainsKey(sessionId);
+        lock (Gate)
+        {
+            if (!States.TryGetValue(sessionId, out state)) return false;
+            if (state is null) return true; // "off"：不消费哨兵，保持关闭
+            if (Nodes.Remove(sessionId, out var node)) Order.Remove(node);
+            States.Remove(sessionId);
+            return true;
+        }
     }
 
     private static void Set(string sessionId, ThreadEntry? value)
@@ -71,15 +79,6 @@ internal static class AnthropicMessageThreads
                 Nodes.Remove(oldest.Value);
                 States.Remove(oldest.Value);
             }
-        }
-    }
-
-    private static void Delete(string sessionId)
-    {
-        lock (Gate)
-        {
-            if (Nodes.Remove(sessionId, out var node)) Order.Remove(node);
-            States.Remove(sessionId);
         }
     }
 
@@ -166,30 +165,32 @@ internal static class AnthropicMessageThreads
 
     /// <summary>
     /// 准备线程请求：会话被端点拒绝过（"off"）返回 null；前缀未变且消息变多时改成 continue 并裁掉前缀，
-    /// 否则从头 create。每条回复只能续接一次，命中即删除状态避免并发请求重复续接。对应 TS <c>prepareThreadRequest</c>。
+    /// 否则从头 create。每条回复只能续接一次：状态在 <see cref="TryConsume"/> 里「取值 + 删除」一次加锁完成，
+    /// 同 session 的并发请求只可能有一路发出 continue，另一路退回 create。对应 TS <c>prepareThreadRequest</c>。
     /// </summary>
     public static PreparedThreadRequest? PrepareThreadRequest(Model model, string sessionId, JsonObject parameters)
     {
-        if (Contains(sessionId) && Get(sessionId) is null) return null; // "off"
-        var state = Get(sessionId);
-        var messages = parameters["messages"] as JsonArray;
-        if (state is not null && messages is not null && messages.Count > state.PrefixCount)
+        if (TryConsume(sessionId, out var state))
         {
-            var prefix = new JsonArray(messages.Take(state.PrefixCount).Select(m => m?.DeepClone()).ToArray());
-            if (HashThreadPrefix(model, parameters, prefix) == state.PrefixHash)
+            if (state is null) return null; // "off"：哨兵保留，该会话永远不再走 thread
+            var messages = parameters["messages"] as JsonArray;
+            if (messages is not null && messages.Count > state.PrefixCount)
             {
-                Delete(sessionId);
-                var body = (JsonObject)parameters.DeepClone();
-                body.Remove("system");
-                body.Remove("tools");
-                body["messages"] = new JsonArray(
-                    messages.Skip(state.PrefixCount).Select(m => m?.DeepClone()).ToArray());
-                body["thread"] = new JsonObject
+                var prefix = new JsonArray(messages.Take(state.PrefixCount).Select(m => m?.DeepClone()).ToArray());
+                if (HashThreadPrefix(model, parameters, prefix) == state.PrefixHash)
                 {
-                    ["type"] = "continue",
-                    ["previous_message_id"] = state.ReplyId,
-                };
-                return new PreparedThreadRequest(sessionId, body);
+                    var body = (JsonObject)parameters.DeepClone();
+                    body.Remove("system");
+                    body.Remove("tools");
+                    body["messages"] = new JsonArray(
+                        messages.Skip(state.PrefixCount).Select(m => m?.DeepClone()).ToArray());
+                    body["thread"] = new JsonObject
+                    {
+                        ["type"] = "continue",
+                        ["previous_message_id"] = state.ReplyId,
+                    };
+                    return new PreparedThreadRequest(sessionId, body);
+                }
             }
         }
 
@@ -280,10 +281,12 @@ internal static class AnthropicMessageThreads
         JsonObject parameters,
         AssistantMessage output,
         bool isOAuth,
-        bool allowEmptySignature)
+        bool allowEmptySignature,
+        string? managedProvider)
     {
         if (output.ResponseId is null || output.ResponseModel is not null) return;
-        var reply = AnthropicMessages.ConvertReplyForThread(output, model, isOAuth, allowEmptySignature);
+        var reply = AnthropicMessages.ConvertReplyForThread(
+            output, model, isOAuth, allowEmptySignature, managedProvider);
         if (parameters["messages"] is not JsonArray original) return;
         var prefix = new JsonArray(original.Select(m => m?.DeepClone()).ToArray());
         foreach (var message in reply) prefix.Add(message?.DeepClone());
