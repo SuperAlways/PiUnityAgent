@@ -1,0 +1,373 @@
+# 26 · mod 作者指南：五级阶梯
+
+> **状态**：**v0.3（2026-12-04）**。面向 **mod 作者**，不是框架开发者。它回答一个问题：**拿到这份源码之后，我该从哪里下手，什么时候该往下走一层。**
+> **v0.3 改动**：L0 的构造示例从对象初始化器改成 **`new AgentSessionOptions(key, prompt, tools)` 位置参数**（`required` 是 C# 11，mod 在 Unity 的 C# 9 里编，见 `18` §三）。
+> **v0.2 改动**：① 开头钉死一件事——**L0–L4 是"动作顺序"，不是"架构层"**（架构位置见 `27`）。之前这两个概念被混成一根阶梯，导致"第 4/5 层到底是不是层"答不上来。② L2 示例代码改名 `AgentEventKind → AgentSessionEventKind`（`21` v1.4 / `27` §8.2）。
+> **上游**：`18`（装配与扩展）、`23` 附一（工具实现面）、`25`（示例扩展与脚手架）、`27`（分层与引入）、`PRINCIPLES` §2.3（给能力不给决定）。
+> **下游**：S13（示例集）按本文的 L3 形态交付；`24` 回填文中标注"签名待定"的成员。
+
+---
+
+## 〇、先分清两件事：动作顺序 vs 架构层
+
+**本文的 L0–L4 是"你该按什么顺序下手"，不是"框架分了几层"。**
+
+| | 说的是什么 | 在哪 |
+|---|---|---|
+| **L0–L4（本文）** | 作者的**动作**：配置 → 工具 → 扩展 → 抄示例 → 改源码 | `26` |
+| **Ai / Core / R1 / R2 / R3** | 框架的**能力层**：东西放在哪、能不能改 | `27` |
+
+两者是**正交**的：L2"写扩展"这个动作，落点是框架的 **R3 装配层**（挂点）＋作者区（实现）。**L3、L4 尤其不是层**——L3 是复制一份作者代码，L4 是改框架源码。
+
+**最容易混的一句**："第 4 层是脚手架"——脚手架不是层，它是**作者区 + 几个默认值**。框架在那一层的产出只有注册面和样例。
+
+---
+
+## 一、一句话
+
+> **框架给原语，示例给形状，`new` 给事实，源码给兜底。**
+
+**源码交付 ≠ 必须改源码。** 源码给你的两样东西是"**能看懂**"和"**能改**"，不是"必须动"。99% 的 mod 停在 L0–L2。
+
+---
+
+## 二、五级阶梯
+
+| 级 | 写法 | 解决什么 | 典型场景 | 代价 |
+|---|---|---|---|---|
+| **L0 配置** | `new AgentSessionOptions(key, prompt, tools)` | 这个服务是谁、会什么、用哪个模型 | 任何 mod 都从这里开始 | 零 |
+| **L1 工具** | 一个类实现 `ITool` | 模型要能**做一件新事** | 查百晓册、给 NPC 送礼 | 一个类 |
+| **L2 扩展** | 一个类实现 `IExtension` + `Register(api)` | 模型做事时我要**拦 / 改 / 加料** | 送礼前检查关系、注入世界状态 | 一个类 + 钩子 |
+| **L3 示例** | **复制** `samples/<Name>/` 整个目录 | 我要的功能**有人写好了** | worldstate、subagent、事件日志 | 编译期依赖；删了要改一行注册 |
+| **L4 源码** | 直接改 `src/` | **框架的机制本身**不对 | 换压缩算法、改投影规则 | 与上游断开 |
+
+**判断顺序是自上而下**：先问"配置能不能表达"，不能才写工具，再不能才写扩展，再不能才找示例，最后才动源码。
+
+### 2.5 五级不是均等的：频率与身份
+
+**L0–L3 是同一身份下的四种写法；L4 是换了身份。**
+
+| | 你的身份 | 谁调谁 | 频率 |
+|---|---|---|---|
+| **L0 配置** | 插件作者 | 框架调你（你在填 options） | **绝大多数** |
+| **L1 工具** | 插件作者 | 框架调你的 `ExecuteAsync` | **大多数** |
+| **L2 扩展** | 插件作者 | 框架调你的 `Register(api)` | 常见 |
+| **L3 示例** | 插件作者 | 框架调你复制出来的那些类 | 常见 |
+| **L4 源码** | **框架维护者** | 你改的代码会被框架自己调用 | **少数** |
+
+**L4 不是"第五层"，是"越过注册面"。** L0–L3 都站在 IoC 的那一侧（框架调你）；到了 L4，你改的是框架本身，从此**你不再是插件作者，而是这份 fork 的维护者**——上游修 bug 你要手动合并。
+
+所以"五级阶梯"这个比喻有一处不准确：**前四级是往上走，第五级是跳到对面去。** 详见 `27` §1.2。
+
+---
+
+## 三、逐级展开
+
+### L0 配置：一个服务怎么起
+
+```csharp
+var options = new AgentSessionOptions(
+        "yaolao/chat",                                     // SessionKey
+        File.ReadAllText("persona/yaolao.md"),             // SystemPrompt
+        new ITool[] { new QueryEncyclopedia() })           // Tools
+{
+    Model = new ModelOptions { Default = ModelRef.Parse("deepseek/chat") },
+};
+
+var session = await host.GetOrCreateSessionAsync("yaolao/chat", options, ct);
+await session.RunAsync(new UserTrigger("我最近该做什么？"), ct);
+```
+
+> 前三个是**位置参数**（编译器检查必填），后七个是 `init` 属性（有默认）。这个写法不是随便定的：`required` 是 C# 11，而 mod 的代码在 Unity（C# 9）里编。见 `18` §三。
+
+**这就是一个能跑的 AI 服务。** 十个字段全是**事实**（这个会话是什么），没有策略。
+
+**为什么不是建造者模式**：事实用 `record` + `init` 最直白；`Builder().WithX().WithY()` 会把"哪些必填"藏进运行时，而 `required` 让编译器报错。
+
+**这一步不需要理解 loop、投影、压缩。** 想进一步，才往下走。
+
+### L1 工具：给模型加一只手
+
+```csharp
+public sealed class QueryEncyclopedia : ITool
+{
+    public string    Name        => "query_encyclopedia";
+    public string    Description => "查百晓册：按人名或物品名检索";
+    public JsonSchema Parameters => /* name: string */;
+    public ToolExecutionMode Mode => ToolExecutionMode.Sequential;   // 域 A：只读文件
+
+    public async ValueTask<ToolResult> ExecuteAsync(
+        IToolContext ctx, JsonNode args, CancellationToken ct)
+    {
+        var name = args["name"]!.GetValue<string>();
+        var text = await File.ReadAllTextAsync(Path.Combine(_root, "baixiao", $"{name}.md"), ct);
+        return ToolResult.Text(text);
+    }
+}
+```
+
+放进 `options.Tools` 就完事。**作者只需要知道三件事**：叫什么、参数是什么、怎么执行。
+
+**一个必须知道的区分**（`PRINCIPLES` 六条必改第 4 条）：
+
+| 域 | 例子 | 执行位置 |
+|---|---|---|
+| **域 A** 只读 | 读文件、查数据库 | 后台线程，随便跑 |
+| **域 B** 改世界 | 给 NPC 送礼、加好感 | **必须回主线程**，且要过 Guard + 对账 |
+
+选错域的代价不是性能，是**存档被写坏**。
+
+### L2 扩展：拦、改、加料
+
+```csharp
+public sealed class RelationshipGuard : IExtension
+{
+    public void Register(IExtensionApi api)
+    {
+        api.RegisterTool(new GiveGift(), defaultActive: true);              // ① 加能力
+        api.On(AgentSessionEventKind.ToolStarted, OnToolStarted);           // ② 挂钩子
+        api.RegisterContextSection(new RelationshipSection());              // ③ 换组装
+    }
+
+    private ValueTask<ToolDecision> OnToolStarted(ToolStarted e, CancellationToken ct)
+        => e.ToolName.StartsWith("give_")
+            ? _ledger.CheckAsync(e.Call, ct)                          // 决策：拦或放
+            : ValueTask.FromResult(ToolDecision.Allow);
+}
+```
+
+**装配侧只有两步**：`new` 出来放进 `options.Extensions`，框架在装配第 ⑤ 步替你调 `Register(api)`。
+
+**作者永远不 `new AgentSession`，也不调 `api.Register*` 之外的框架内部方法。**
+
+#### 扩展能做的四件事
+
+`Register(api)` 之后，扩展手上就这四个动作。**没有第五个**——想不出该用哪个，说明这事不该由扩展做。
+
+| 动作 | 原语 | 典型用法 |
+|---|---|---|
+| **做** | `RegisterTool` | 给模型加一个工具 |
+| **拦** | `On(决策型事件, ...)` 返回决策 | 送礼前检查、压缩前否决 |
+| **存** | `AppendEntry(customType, data)` | 记住"上次观测到张三好感 40"（**不进上下文**） |
+| **说** | `InjectMessage(...)` | 往对话里插一句（**进上下文，转 user**） |
+
+**"存"和"说"的区别是这块最容易混的一对**：
+
+| | `AppendEntry` | `InjectMessage` |
+|---|---|---|
+| 落成 | `custom` entry | `custom_message` entry |
+| 模型看得见 | ❌ 永不 | ✅ 下一轮就看到 |
+| 谁读 | 扩展自己在 `SessionStarted` 扫 | 模型 + UI |
+| 用途 | 我自己的记忆 | 我要让模型知道的事 |
+
+> **判据：你写的这句话，模型需要看见吗？** 需要 → `InjectMessage`；不需要（只是自己下次要用）→ `AppendEntry`。
+
+### L3 示例：复制一个 starter
+
+`samples/` 下的每个目录都是**一件成品**，不是一个库。
+
+```bash
+cp -r samples/WorldObserver MyMod/Extensions/WorldObserver
+```
+
+然后在 `Bootstrap` 里加一行：
+
+```csharp
+Extensions = new IExtension[] { new WorldObserverExtension(worldReadTool), ... }
+```
+
+**三条规矩**（`25` §三，不守就删不干净）：
+
+1. **接口跟着示例走**：`IWorldObserver` 定义在 `samples/WorldObserver/` 里，不在 Core。删示例时一起删，mod 业务里 `using Samples.WorldObserver` 的地方立刻编译不过——**让编译器当清理检查器**。
+2. **示例之间只认数据**：两个示例只能通过 `customType` 字符串交流，不 `using` 对方类型。
+3. **零静态状态**：不许 `static` 字段、单例、`[RuntimeInitializeOnLoad]`。否则"删干净"无法验证。
+
+**L3 不是"依赖"，是"复制粘贴"。** 像 Arduino 的示例库：打开 → 复制 → 改。复制走之后就是你的代码，框架不管你的版本。
+
+### L4 源码：最后手段
+
+只有一种情况该动 `src/`：**框架的机制判断错了**。
+
+| 该动 | 不该动 |
+|---|---|
+| 投影规则漏了一种 entry | 想加一个字段"方便一点" |
+| 压缩切点算法有 bug | 想换一个默认值（那是 L0 的配置） |
+| 队列策略不符合你的场景（**且现有策略都表达不了**） | 想让日志更好看（改你的 UI） |
+
+动了之后，你就和上游断开了。**这不是灾难**（源码交付本来允许），但要知道代价：下次框架修 bug，你得手动合并。
+
+**而且你换了一个身份**：从“插件作者”变成“这份 fork 的维护者”。L0–L3 时框架对你负责；L4 之后，你对自己负责。这不是劝退，是让你在动手前知道自己在换什么。
+
+---
+
+## 四、三个真实功能拆给你看
+
+### 4.1 纯对话（只到 L0）
+
+药老的日常对话：人设 + 10 个工具 + 一个模型。**L0 就够了，一个扩展都不用写。**
+
+### 4.2 worldstate（L1 + L2 + L3）
+
+| 零件 | 层 | 内容 |
+|---|---|---|
+| `world_read` 工具 | **L1** | 返回**全量**状态（`{张三: {好感:40, 状态:受伤}}`） |
+| diff + 注入 | **L2** | 监听 `ToolEnded`，与上次快照比，**只注入变化的字段** |
+| 基线持久化 | **L2** | `AppendEntry("yaolao.state-baseline", now)` |
+| 压缩后恢复 | **L2** | 监听 `CompactionEnded`，见 §六 |
+| 打包 | **L3** | `samples/WorldObserver/`，暴露 `IWorldObserver` |
+
+**为什么工具返回全量、注入只给 delta**：全量进上下文 = token 爆炸 + 一堆"没变的东西"。真正有价值的是"这次查询里，好感从 40 变成 25"。
+
+```csharp
+// 启动 / 切分支时读回基线——不是内存变量，否则重启就丢
+private void LoadBaseline()
+{
+    var last = ctx.GetCustomEntries("yaolao.state-baseline", 1).LastOrDefault();
+    _baseline = last?.Data?.Deserialize<WorldState>() ?? new WorldState();
+}
+
+private async ValueTask OnToolEnded(ToolEnded e, CancellationToken ct)
+{
+    if (e.ToolName != "world_read") return;
+
+    var now   = Parse(e.Result);
+    var delta = Diff(_baseline, now);
+    if (delta.Count == 0) return;                    // 没变就什么都不做
+
+    await ctx.InjectMessage(new InjectedMessage(
+        Text:         Format(delta),                 // "张三好感 40 → 25（触怒）"
+        CustomType:   "yaolao.state-delta",
+        Summarizable: false,                         // 进上下文，但不进摘要
+        Display:      false),                        // 模型看，玩家不看
+        ct);
+
+    ctx.AppendEntry("yaolao.state-baseline", now);   // 真源：写进抽屉
+    _baseline = now;                                 // 缓存：省一次反序列化
+}
+```
+
+**注意两处的分工**：`_baseline` 只是**内存缓存**，真源是那条 `custom` entry。`LoadBaseline()` 在 `SessionStarted` 和 `Navigated` 之后都要跑一次——切分支后当前分支的基线可能不同。
+
+**`Summarizable: false` 是这块的关键开关**（pi 没有，因为 pi 没有"状态快照"这种东西）：
+
+- `true`（默认）= 这句话会被压缩摘要转述 → "好感 40" 变成 "关系不错" → **失真**
+- `false` = 进上下文（模型看得见），但摘要模型看不见它 → 压缩后由扩展重新注入**精确值**
+
+### 4.3 有 UI 的场景（L0 + L3）
+
+**框架不给 UI 类型**——`ChatItem` 只是 `samples/UiProjector` 里的一个类型。想用就复制，想改就改。
+
+| 场景 | 引哪个示例 | 它替你做 |
+|---|---|---|
+| 纯聊天（药老日常） | `UiProjector` | entry → 气泡的投影 + 稳定的列表键 |
+| 把 loop 暴露给玩家（思考 / 工具 / 花费 / 上下文） | `AgentMonitor` | 三样原料怎么拼成监视器 |
+
+**一样都不引也是完整路径**：`await session.RunAsync(...)` → `RunResult.FinalText`。过月批处理就这么跑。
+
+### 4.4 subagent（L1 + L3，没有 L2）
+
+| 零件 | 层 | 内容 |
+|---|---|---|
+| `spawn_subagent` 工具 | **L1** | 在工具里 `GetOrCreateSessionAsync` + `RunAsync` + 汇总 |
+| 打包 | **L3** | `samples/Subagent/` |
+
+**为什么不需要 L2**：subagent 的全部逻辑就是"起一个会话、跑完、拿结果"，没有要拦的东西。
+
+**扩展能不能起子 session**：能，但**框架不为此加原语**——mod 的 `Bootstrap` 本来就持有 `host`，`new` 工具时把 `host` 传进去就行。
+
+### 四者对比
+
+| | L0 | L1 | L2 | L3 |
+|---|---|---|---|---|
+| 纯对话 | ✅ | — | — | — |
+| worldstate | ✅ | ✅ | ✅ | ✅ |
+| 有 UI | ✅ | — | — | ✅ |
+| subagent | ✅ | ✅ | — | ✅ |
+
+**层级不是"成熟度"，是"需求形状"。** 一个功能用得对，可能只到 L1；用了 L2 却没解决任何"拦/改/加料"，就是过度设计。
+
+---
+
+## 五、两条判据
+
+### 5.1 什么时候往下一层走
+
+| 你现在的困境 | 往哪走 |
+|---|---|
+| 配置表达不了"这个角色会什么" | → L1：写工具 |
+| 模型做事时我要**看一眼、改一下、拦一下** | → L2：写扩展 |
+| 我要的功能 **`samples/` 里有** | → L3：复制它 |
+| `samples/` 里没有，但**原语够** | → 自己写 L2，然后考虑**回馈成示例** |
+| 原语不够（要在框架的流程中间改状态） | → 先记 `ANTI-PATTERNS`，再谈 L4 |
+
+### 5.2 什么东西必须由框架给
+
+> **判据：这件事会不会改变框架维护的不变量？**
+
+| 想做的事 | 会改不变量吗 | 归谁 |
+|---|---|---|
+| 往对话里插一句 | ✅ 改 entries / messages | **框架必须给** `InjectMessage` |
+| 注册一个工具 | ✅ 改可执行集 | **框架必须给** `RegisterTool` |
+| 存自己的状态 | ✅ 写 JSONL | **框架必须给** `AppendEntry` |
+| 起一个子 session | ❌ 不影响当前 session | **mod 自己解决**（它有 `host`） |
+| 调游戏 API 查数据 | ❌ 在框架之外 | **mod 自己写**（工具实现） |
+| 画 UI | ❌ | **mod 自己写**（prefab） |
+
+**这条判据的价值是挡住"每想到一个功能就想加一个原语"的冲动。** 框架只为自己维护的不变量负责。
+
+---
+
+## 六、常驻规则怎么写（不变量）
+
+worldstate 有一条规则："**压缩完必须恢复一次最新状态**"。它不是某一层的东西，是**三段拼出来的**：
+
+| 段 | 谁提供 | 具体 |
+|---|---|---|
+| **什么时候该检查** | 框架 | `CompactionEnded` 事件（`21` 已有） |
+| **怎么恢复** | 示例 | ① 从最近一条 `custom` entry 读回（快、可能旧）② 调 `world_read` 重查（准、要等） |
+| **失败怎么办** | 示例 | 注入一条"状态未知，请重新确认"，**不静默** |
+
+**框架为什么不能替你保证**：它不知道你的"状态"是什么形状、从哪来、过期没。它只能给**信号**和**失败可见性**。
+
+**但框架有一条义务**（`PRINCIPLES` §2.4）：对"玩家看到的东西是否正确"负全责。所以这条规则**不能只写在示例注释里**，得写成验收标准：
+
+> **`WorldObserver` 验收第 3 条**：压缩后立刻发一句话，模型必须能说出当前世界状态的关键字段。
+
+`25` 那条纪律——**外置必须配示例 + 验收标准**——就是为这种事准备的。
+
+---
+
+## 七、和 Spring 对照
+
+| Spring | 我们 | 说明 |
+|---|---|---|
+| `application.yml` | **L0** `AgentSessionOptions` | 事实配置 |
+| `@Component` / `BeanPostProcessor` | **L2** `IExtension` | 改行为 |
+| **`spring-boot-starter-*`** | **L3** `samples/*` | 一站式 |
+| 改 Spring 源码 | **L4** | 最后手段 |
+
+**我们缺的正是"starter"这一层的心智模型。** Spring 里没人会为了用 Redis 去写 `BeanPostProcessor`——他引 starter。同理，mod 作者不该为了用状态观测去实现 `IExtension`，他该复制 `WorldObserver` 目录。
+
+**差别在交付形态**：Spring 的 starter 是 jar（你改不了），我们的 starter 是源码目录（**你必须能改**）——因为"多久重取一次""哪些字段算关键"是 mod 的业务。
+
+---
+
+## 八、本文暴露的缺口（已全部补上）
+
+写作本文时发现三处“文档说有、接口没有”，当天补完：
+
+| # | 缺口 | 补在哪 | 状态 |
+|---|---|---|---|
+| 1 | `InjectMessage` 不在任何 ctx 上 → **L2 无法"说"** | `18` §三之二·补二（四个 ctx 的成员对照）+ `23` 附一（`IToolContext`） | ✅ 已补 |
+| 2 | `InjectedMessage` 缺 `Summarizable` / `Display` / `TriggerTurn` | `19` A.4e（3 字段 → 7 字段） | ✅ 已补 |
+| 3 | `IExtensionApi` 无完整定义 | `18` §三之二·补二（`做 / 拦 / 存 / 说` 的完整接口） | ✅ 已补 |
+
+**共同形状**：和当初 `AppendEntry` 那次一样（`ANTI-PATTERNS` A-4）——**能力在文档里被反复引用，却没有任何一个 ctx 提供它**。判据：写完一个示例，把它的每一行代码对着接口表核一遍，缺的立刻补。
+
+> §4.2 的 worldstate 那段代码，现在可以逐行编译通过了。
+
+---
+
+## 九、一句话
+
+> **先问配置够不够，再问工具缺不缺，再问要不要拦；这三样都不行，去找示例；示例也没有，才动源码。**
