@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using PiUnityAgent.Ai.Types;
 using PiUnityAgent.Ai.Utils;
 
@@ -119,6 +120,40 @@ public class RetryTests
     {
         Assert.False(Retry.IsRetryableAssistantError(Stop()));
         Assert.False(Retry.IsRetryableAssistantError(Error(string.Empty)));
+    }
+
+    [Fact]
+    public void MatchTimeout_Is_One_Second_Not_Infinite()
+    {
+        Assert.Equal(TimeSpan.FromSeconds(1), Retry.MatchTimeout);
+        Assert.NotEqual(Regex.InfiniteMatchTimeout, Retry.MatchTimeout);
+    }
+
+    [Fact]
+    public void Retryable_Patterns_Use_That_Timeout()
+    {
+        Assert.Equal(Retry.MatchTimeout, Retry.Build(Retry.RetryablePatterns).MatchTimeout);
+        Assert.Equal(Retry.MatchTimeout, Retry.Build(Retry.NonRetryablePatterns).MatchTimeout);
+    }
+
+    [Fact]
+    public void Timeout_Returns_False_Not_Throw()
+    {
+        // 注入一个必然超时的正则（灾难性回溯），验证 catch 分支
+        var pristine = Retry.Build(Retry.RetryablePatterns, TimeSpan.FromMilliseconds(1));
+        var pathological = new Regex("(a+)+b", RegexOptions.None, TimeSpan.FromMilliseconds(1));
+        var message = Error(new string('a', 100_000));   // 无 'b' → 指数回溯
+
+        Assert.False(Retry.IsRetryableAssistantError(message, pathological, pristine));
+        Assert.False(Retry.IsRetryableAssistantError(message, pristine, pathological));
+    }
+
+    [Fact]
+    public void Long_Normal_Message_Is_Still_Classified()
+    {
+        // Review Focus 1：4KB 的正常可重试消息在 1 秒内必须判得出来
+        var message = Error("connection reset by peer " + new string('x', 4096));
+        Assert.True(Retry.IsRetryableAssistantError(message));
     }
 
     [Fact]

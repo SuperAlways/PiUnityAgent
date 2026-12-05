@@ -28,8 +28,11 @@ public static class Retry
 {
     public const int DefaultMaxAgentRetryDelayMs = 60_000;
 
+    // 与 Utils/Overflow.cs 一致：灾难性回溯的报文不能把判定卡死，超时按「不重试」处理。
+    internal static readonly TimeSpan MatchTimeout = TimeSpan.FromSeconds(1);
+
     // pi retry.ts:7-35：配额/计费/订阅限制——重试也不会成功，必须快速失败。
-    private static readonly string[] NonRetryablePatterns =
+    internal static readonly string[] NonRetryablePatterns =
     {
         "GoUsageLimitError",
         "FreeUsageLimitError",
@@ -48,7 +51,7 @@ public static class Retry
     };
 
     // pi retry.ts:37-125：瞬态 provider/传输错误。
-    private static readonly string[] RetryablePatterns =
+    internal static readonly string[] RetryablePatterns =
     {
         "overloaded",
         "server_busy",
@@ -165,6 +168,10 @@ public static class Retry
         => RetryDelayMs(policy.BaseDelayMs, policy.MaxAgentDelayMs, attempt);
 
     public static bool IsRetryableAssistantError(AssistantMessage message)
+        => IsRetryableAssistantError(message, NonRetryablePattern, RetryablePattern);
+
+    internal static bool IsRetryableAssistantError(
+        AssistantMessage message, Regex nonRetryable, Regex retryable)
     {
         if (message.StopReason != StopReason.Error
             || string.IsNullOrEmpty(message.ErrorMessage))
@@ -172,8 +179,16 @@ public static class Retry
             return false;
         }
 
-        if (NonRetryablePattern.IsMatch(message.ErrorMessage)) return false;
-        return RetryablePattern.IsMatch(message.ErrorMessage);
+        try
+        {
+            if (nonRetryable.IsMatch(message.ErrorMessage)) return false;
+            return retryable.IsMatch(message.ErrorMessage);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            // 判不出来 → 不重试（安全的一侧）。
+            return false;
+        }
     }
 
     public static async Task<AssistantMessage> RetryAssistantCall(
@@ -266,8 +281,9 @@ public static class Retry
         }
     }
 
-    private static Regex Build(IReadOnlyList<string> patterns)
+    internal static Regex Build(IReadOnlyList<string> patterns, TimeSpan? timeout = null)
         => new Regex(
             string.Join("|", patterns),
-            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
+            timeout ?? MatchTimeout);
 }
