@@ -40,7 +40,7 @@
 | `packages/ai/src/utils/estimate.ts` | `src/PiUnityAgent.Ai/Tokens/Estimate.cs` | ⬜ | **未建**：`Tokens/Estimate.cs` 不存在，`grep -rn "EstimateTokens\|class Estimate" src` 零命中；粗略 token 估算仍待做 |
 | `packages/ai/src/utils/abort.ts` | `src/PiUnityAgent.Ai/Reliability/Abort.cs` | ⬜ | **未建**：`Reliability/Abort.cs` 不存在，全仓无 Abort 类型（仅 `OAuthHttp.cs:19` 注释提及 `AbortSignal.timeout`）；以 `CancellationToken` 替代 |
 | `packages/ai/src/types.ts`（`fetch?`） | `src/PiUnityAgent.Ai/Types/Fetch.cs` | ✅ | S3 返工 v2：自有 `FetchFunction` 端口（B 方案）；Host 适配器在 S13/S4 |
-| `packages/ai/src/api/openai-completions.ts` | `src/PiUnityAgent.Ai/Api/OpenAiCompletions.cs` | ✅ | `OpenAiCompletions.cs` 3520 行（上游 v1.5.0 1728 行）：`Stream`/`StreamSimple`/`Streams`，reasoning 三字段 + 流式工具调用 + repair；v1.8 收口见 `51d304d` |
+| `packages/ai/src/api/openai-completions.ts` | `src/PiUnityAgent.Ai/Api/OpenAiCompletions.cs` | ✅ | `OpenAiCompletions.cs` 3520 行（上游 v1.5.0 1728 行）：`Stream`/`StreamSimple`/`Streams`，reasoning 三字段 + 流式工具调用；repair 落在 `Api/ToolCallArguments.cs`；v1.8 收口见 `51d304d` |
 | `packages/ai/src/api/anthropic-messages.ts` | `src/PiUnityAgent.Ai/Api/AnthropicMessages.cs` | ✅ | `AnthropicMessages.cs` 3265 行 + `AnthropicMessageThreads.cs` 336 行（上游 1686 行）：`cache_control` 8 处、thinking/redacted_thinking、adaptive thinking beta 均落地 |
 | `packages/ai/src/providers/faux.ts` | `src/PiUnityAgent.Ai/Providers/Faux/*` | ✅ | S3 Faux：脚本队列/确定性分块；Deferred 行为 S8/D3 已完成（见 3C） |
 | `packages/ai/src/models.ts` | `src/PiUnityAgent.Ai/Providers/Models.cs` | ✅ | S3 v3：门面形状补齐（ModelsError/FilterAllModels/transformHeaders/observer 挂点/CreateModelsOptions）+ API Key 认证/可用性路径；刷新 D2（S4）与 Deferred D3（S8）已完成；图片 D4、分类 D5 后置（C） |
