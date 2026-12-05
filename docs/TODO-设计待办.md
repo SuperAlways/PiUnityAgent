@@ -2,7 +2,7 @@
 
 > **用途**：把“这次不讨论”的东西挂起来，并指明**归属文档**。没有归属的，写“待定”，不许沉默。
 > **规则**：每完成一份文档，回来把对应行的状态改掉；新增待办必须同时填“归属”。
-> **状态**：v2.2（2026-12-05 收尾）。v2.0 那版 10 条挂账里 **6 条早已完成但没划**（`20` §6/§7/§8 定稿、删除入口已由 `ISessionHost.DeleteAsync` 解决、`24` 已建、四项类型名字已给），本版一并清掉；新增 3 条来自 2026-12-04 的上游对齐。
+> **状态**：v2.3（2026-12-05 关账 #18/#20）。v2.0 那版 10 条挂账里 **6 条早已完成但没划**（`20` §6/§7/§8 定稿、删除入口已由 `ISessionHost.DeleteAsync` 解决、`24` 已建、四项类型名字已给），本版一并清掉；新增 3 条来自 2026-12-04 的上游对齐。**#18（`Retry` 正则超时）与 #20（`PORTING.md` 状态列核实）已关账，转入 §1.2。**
 
 ---
 
@@ -18,11 +18,10 @@
 | **15** | **`24-b` DTO 细节**：24 事件 payload + 11 种 entry 字段 + ~20 只读 DTO + ~14 入参 + 8 实现面接口 + 4 窄接口，约 80 个类型 | `24` | ⬜ 未写 |
 | **16** | `18` **四项类型成员**：`ISessionStore` / `IToolGuard` / `IResourceSource` / `IExtension` 只给了名字 | `24-b` | ⬜ 签名留后 |
 | **17** | **`27` §4.4 失效条件**：`Runtime` 写完后回看 R2/R3 这条线有没拦住过真实改动；一次都没有就合并成两层 | `27` / 实现期 | ⬜ 实现期才验 |
-| **18** | **`Retry.Build` 无 `matchTimeout`**（`Utils/Retry.cs:270`）。**Pi.NET 有 1 秒**（`pi.net/src/Pi.Ai/Utils/Retry.cs:59-60` 的 `BuildPattern`），我们照搬 pi 的 TS 版漏了这层 C# 适配。后果：35 条 alternation 在长错误消息上做无刹车匹配。**修法 2 处**：`Build` 加 `TimeSpan.FromSeconds(1)`；`IsRetryableAssistantError` 加 `catch (RegexMatchTimeoutException) => return false`。**⚠️ 触发条件：`Runtime` 第一次调用 `IsRetryableAssistantError` 之前必须修**——现在生产代码 0 个调用点（只有测试），所以风险是潜在的，不是已发生的 | `Ai` / `Retry.cs` | 🟡 **不阻塞当前，阻塞 Runtime 接线** |
 | **19** | **`ErrorMessage` 无上界**（`AnthropicMessages.cs:266` 的 `$"{StatusCode}: {errorBody}"` 全文进消息，无截断）。**已核：目前没有任何 UI 消费方**——`AgentState.ErrorMessage`（`AgentState.cs:135`）被写入，但读它的只有测试；UI 还不存在（Runtime 0 个 `.cs`）。所以"截不截断"**现在没有依据可判**。Pi.NET 的做法：只在 Mistral 处截 4000（`MaxMistralErrorBodyChars`）、遥测截 500。**⚠️ 触发条件：`20` §7 的 UI 投影定稿时一起定**——那时才知道 UI 会不会渲染它、渲染成什么 | `Ai` / `20` §7 | ⬜ **等 UI 投影，不阻塞当前**
-| **20** | **`PORTING.md` 的状态列已严重过期**（`:41` 把 `openai-completions.ts` 标 ⬜，实际 3471 行已对齐 v1.8）。判定时**以代码为准**，不要信状态列 | `PORTING.md` | ⬜ 文档欠账 |
+| **21** | **`PORTING.md` §3 有 3 条既有的假 🟡**（`AgentSession.cs` / `ExtensionLoader.cs` / `PackageManager.cs` 均不存在），不在 Task 3 处理的 18 条 ⬜ 内。同类问题：**状态列与「我们的文件」列都需按代码重核**，不只是 ⬜ 行 | `PORTING.md` | ⬜ 文档欠账 |
 
-### 1.2 已清（原 v2.0 的 10 条）
+### 1.2 已清（原 v2.0 的 10 条 + 关账的 #18/#20）
 
 | # | 原事项 | 现在在哪 |
 |---|---|---|
@@ -34,6 +33,8 @@
 | ~~8~~ | `GetThinkingLevels(ModelRef)` 是否站得住 | ✅ 定为 **`GetAvailableThinkingLevels()`**（Read 面，只依赖模型静态配置，不需要参数） |
 | ~~9~~ | `24` 接口定稿 | ✅ 已建 v0.2（24-a 骨架表 53 行） |
 | ~~10~~ | `18` 四项类型待定 | 🟡 **拆成 #16**——名字已给，成员待 24-b |
+| ~~18~~ | `Retry.Build` 无 `matchTimeout`（`Utils/Retry.cs:284`），35 条 alternation 在长错误消息上无刹车匹配 | ✅ 已修 `commit 7dfc59b`：`Retry.cs` 的 `MatchTimeout`(1s) + `IsRetryableAssistantError` 的 `catch (RegexMatchTimeoutException) => false`；测试 `Timeout_Returns_False_Not_Throw` |
+| ~~20~~ | `PORTING.md` 的状态列已严重过期（`:41` 把 `openai-completions.ts` 标 ⬜，标称 3471 行） | ✅ 已核 `commit 6b6d706`：18 条 ⬜ 全部核实（6 ✅ / 12 ⬜），警告块已加在 `PORTING.md:8`，实测行数 **3520**（brief 的 3471 是 `90422e6` 旧值） |
 
 ### 1.3 参照版本（2026-12-04 对齐结果）
 
@@ -54,7 +55,7 @@
 | `branch-summarization.ts` | 17 行（`targetId: string` → `newLeafId: string \| null`，支持导航到根） | 🟡 增强，未采纳 |
 | `agent-session.ts` | +137 行，30 余处小改 | 🟡 **#13** |
 
-**当前卡点：#15（`24-b` 的 DTO）与 Runtime 的需求界定。** #11 已随 v1.8 对齐修完（commit `5ce0ceb`）；#18 不阻塞当前，但**阻塞 Runtime 接线**。
+**当前卡点：#15（`24-b` 的 DTO）与 Runtime 的需求界定。** #11 已随 v1.8 对齐修完（commit `5ce0ceb`）；#18 已修（commit `7dfc59b`），**不再阻塞 Runtime 接线**。
 
 ### 1.4 #11 的具体改法（已定位到行，将来照此改）
 

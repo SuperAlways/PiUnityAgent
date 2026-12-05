@@ -36,7 +36,7 @@
 | `packages/ai/src/types.ts` | `src/PiUnityAgent.Ai/Types/*.cs` | ✅ | S1 消息/内容类型、S2 事件、S3 Model/选项均已落地；S3 返工 v2 补 `FetchFunction` 端口与形状对齐；v3 补 `StreamOptions.TransformHeaders/OnPayload`、`ClientIdentity`（UserAgentMode/Attribution/Version）、`ImagesOptions`/`ClassifierOptions`，删 `StreamOptions.BaseUrl/StopSequences` |
 | `packages/ai/src/utils/event-stream.ts` | `src/PiUnityAgent.Ai/Events/*` | ✅ | S2 完成：12 事件 + EventStream + AssistantMessageEventStream；单消费者 |
 | `packages/ai/src/utils/transcript.ts` | `src/PiUnityAgent.Ai/Types/TranscriptNormalization.cs` | ✅ | `normalizeContext` 折叠 system prompt/tools；重放辅助 D11 后置 |
-| `packages/ai/src/utils/retry.ts` | `src/PiUnityAgent.Ai/Utils/Retry.cs` | ✅ | S8/D17：助手轮次重试（错误分类/指数退避/回调/取消）；pi 的 agent-core 不消费，调用方 2A |
+| `packages/ai/src/utils/retry.ts` | `src/PiUnityAgent.Ai/Utils/Retry.cs` | ✅ | S8/D17：助手轮次重试（错误分类/指数退避/回调/取消）；pi 的 agent-core 不消费，调用方 2A；C# 侧另加 1s 正则超时（.NET 无内置回溯保护） |
 | `packages/ai/src/utils/estimate.ts` | `src/PiUnityAgent.Ai/Tokens/Estimate.cs` | ⬜ | **未建**：`Tokens/Estimate.cs` 不存在，`grep -rn "EstimateTokens\|class Estimate" src` 零命中；粗略 token 估算仍待做 |
 | `packages/ai/src/utils/abort.ts` | `src/PiUnityAgent.Ai/Reliability/Abort.cs` | ⬜ | **未建**：`Reliability/Abort.cs` 不存在，全仓无 Abort 类型（仅 `OAuthHttp.cs:19` 注释提及 `AbortSignal.timeout`）；以 `CancellationToken` 替代 |
 | `packages/ai/src/types.ts`（`fetch?`） | `src/PiUnityAgent.Ai/Types/Fetch.cs` | ✅ | S3 返工 v2：自有 `FetchFunction` 端口（B 方案）；Host 适配器在 S13/S4 |
