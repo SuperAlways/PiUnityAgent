@@ -20,6 +20,7 @@
 | **17** | **`27` §4.4 失效条件**：`Runtime` 写完后回看 R2/R3 这条线有没拦住过真实改动；一次都没有就合并成两层 | `27` / 实现期 | ⬜ 实现期才验 |
 | **18** | **`Retry.Build` 无 `matchTimeout`**（`Utils/Retry.cs:270`）。**Pi.NET 有 1 秒**（`pi.net/src/Pi.Ai/Utils/Retry.cs:59-60` 的 `BuildPattern`），我们照搬 pi 的 TS 版漏了这层 C# 适配。后果：35 条 alternation 在长错误消息上做无刹车匹配。**修法 2 处**：`Build` 加 `TimeSpan.FromSeconds(1)`；`IsRetryableAssistantError` 加 `catch (RegexMatchTimeoutException) => return false`。**⚠️ 触发条件：`Runtime` 第一次调用 `IsRetryableAssistantError` 之前必须修**——现在生产代码 0 个调用点（只有测试），所以风险是潜在的，不是已发生的 | `Ai` / `Retry.cs` | 🟡 **不阻塞当前，阻塞 Runtime 接线** |
 | **19** | **`ErrorMessage` 无上界**（`AnthropicMessages.cs:266` 的 `$"{StatusCode}: {errorBody}"` 全文进消息，无截断）。三个消费方：`AgentState.ErrorMessage` → **UI 渲染** / `Retry.IsRetryableAssistantError` / 日志。Pi.NET 只在 Mistral 处截 4000（`MaxMistralErrorBodyChars`）、遥测截 500。**Unity 的 Text 组件处理大字符串会卡**，但**先要核 UI 侧真的会渲染它**再决定要不要全局截断——若要做，属"运行时差异"的偏离，需举证 | `Ai` / `19` 读面 | ⬜ 待核 UI 消费方 |
+| **20** | **`PORTING.md` 的状态列已严重过期**（`:41` 把 `openai-completions.ts` 标 ⬜，实际 3471 行已对齐 v1.8）。判定时**以代码为准**，不要信状态列 | `PORTING.md` | ⬜ 文档欠账 |
 
 ### 1.2 已清（原 v2.0 的 10 条）
 
