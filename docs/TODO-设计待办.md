@@ -16,7 +16,7 @@
 | **13** | **`agent-session.ts` 的 351 行改动未逐块审**（4479 → 4616 行，30 余处小改）。已确认**公开成员无增删、事件类型逐字相同**，但内部行为改动未逐条看 | `19` / `21` | 🟡 已核接口，未核行为 |
 | **14** | **`24` §九-3 已判**：`ReloadAsync` 后**不发事件**（pi 没有 `resources_reloaded`；它做的是重发 `session_start`，而我们的 Reload 不动扩展，语义更窄）→ 让 UI 自己重拉 | `24` §九 | ✅ 已判（不发） |
 | **15** | **`24-b` DTO 细节**：24 事件 payload + 11 种 entry 字段 + ~20 只读 DTO + ~14 入参 + 8 实现面接口 + 4 窄接口，约 80 个类型 | `24` | ⬜ 未写 |
-| **16** | `18` **四项类型成员**：`ISessionStore` / `IToolGuard` / `IResourceSource` / `IExtension` 只给了名字 | `24-b` | ⬜ 签名留后 |
+| **16** | `18` **四项类型成员**：`ISessionStore` / `IToolGuard` / `IResourceSource` / `IExtension` 只给了名字。**进展**：`IResourceSource` 的形状已定（[`29` §七](29-上下文装配与按需加载.md)：只有 `IReadOnlyList<ResourceRoot> Roots`，`ResourceRoot(Prefix, Directory)`），待进 `24-b` 定稿；其余三项仍只有名字 | `24-b` | 🟡 1/4 有形状 |
 | **17** | **`27` §4.4 失效条件**：`Runtime` 写完后回看 R2/R3 这条线有没拦住过真实改动；一次都没有就合并成两层 | `27` / 实现期 | ⬜ 实现期才验 |
 | **19** | **`ErrorMessage` 无上界**（`AnthropicMessages.cs:266` 的 `$"{StatusCode}: {errorBody}"` 全文进消息，无截断）。**已核：目前没有任何 UI 消费方**——`AgentState.ErrorMessage`（`AgentState.cs:135`）被写入，但读它的只有测试；UI 还不存在（Runtime 0 个 `.cs`）。所以"截不截断"**现在没有依据可判**。Pi.NET 的做法：只在 Mistral 处截 4000（`MaxMistralErrorBodyChars`）、遥测截 500。**⚠️ 触发条件：`20` §7 的 UI 投影定稿时一起定**——那时才知道 UI 会不会渲染它、渲染成什么 | `Ai` / `20` §7 | ⬜ **等 UI 投影，不阻塞当前**
 | **21** | **`PORTING.md` §3 有 3 条既有的假 🟡**（`AgentSession.cs` / `ExtensionLoader.cs` / `PackageManager.cs` 均不存在），不在 Task 3 处理的 18 条 ⬜ 内。同类问题：**状态列与「我们的文件」列都需按代码重核**，不只是 ⬜ 行 | `PORTING.md` | ⬜ 文档欠账 |
