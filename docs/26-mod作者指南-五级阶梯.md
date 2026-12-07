@@ -259,6 +259,85 @@ Extensions = new IExtension[] { new WorldObserverExtension(worldReadTool), ... }
 
 ---
 
+## 三之三、想做「记忆」？四个扩展点，不用改框架
+
+> **场景**：NPC 会忘记很久以前发生的事（因为对话被压缩了）。
+> **目标**：让 NPC 记住「谁给过我什么、我答应过什么、我恨谁」。
+> **结论**：**四个扩展点就够，框架零改动。**
+
+### 3.1 四个落点
+
+| # | 做什么 | 用哪个扩展点 | 要点 |
+|---|---|---|---|
+| **1** | **存** | mod 自己的文件 | 放你 root 下，框架不管 |
+| **2** | **提炼** | **`ICompactionStrategy.SummarizeAsync`** | 异步方法里可以调 LLM —— **先提炼、再摘要** |
+| **3** | **召回** | `IContextSection.Build()` | 同步够用（本地打分不调模型） |
+| **4** | **巩固** | `RunAsync` 返回后判断 | 成功才 +1，失败/取消不记 |
+
+### 3.2 第 2 个是关键的：为什么是 `SummarizeAsync` 而不是别的
+
+```csharp
+// 框架提供的两步
+CompactionPlan          Plan(CompactionInput input);                              // 纯函数：告诉你"压哪些"
+Task<CompactionResult>  SummarizeAsync(CompactionPlan plan, CancellationToken ct); // 异步：你在这里干活
+```
+
+**`Plan` 是纯函数** → 它告诉你「哪些 entry 要被压掉」（这是你要抢救的内容）。
+
+**`SummarizeAsync` 是异步** → 你可以在里面：
+
+```csharp
+public async Task<CompactionResult> SummarizeAsync(CompactionPlan plan, CancellationToken ct)
+{
+    // ① 先抢救记忆（一次额外的 LLM 调用）
+    var memories = await ExtractMemoriesAsync(plan.EntriesToCompact, ct);
+    await _memoryStore.SaveAsync(memories);
+
+    // ② 再生成摘要（框架原本要的）
+    return await SummarizeAsUsualAsync(plan, ct);
+}
+```
+
+**「压缩前抢救」这个时机，天然就在 `SummarizeAsync` 的开头。**
+
+### 3.3 一句提醒：记忆不是对话的副本
+
+**它是「对话被压缩时抢救出来的条目」**——所以它的字段和对话不一样：
+
+| 对话（`Turn`） | 记忆（`MemoryEntry`） |
+|---|---|
+| 原话 | **第一人称改写**（「他送了我三份药材」） |
+| 时间戳 | 世界日期 |
+| — | **关键词**（供召回） |
+| — | **重要度 1-10** |
+| — | **召回次数 / 跨月数**（供巩固） |
+
+**别把对话整段塞进记忆文件**——那是「没压缩」，不是「记忆」。
+
+### 3.4 一个最省事的打分
+
+如果你不想自己设计，照抄这个（江湖有灵用了两年多）：
+
+```
+Score = 话题相关 × 3.0 + (重要度×0.8 + 新近×2.0 + 频次×1.0 + 巩固×0.8) × 衰减
+```
+
+- **话题相关**：关键词命中 +1.0/个，正文命中 +0.4/个，**不衰减**
+- **频次**：`log(1+召回次数)/log(7)`，**6 次封顶**
+- **巩固**：`跨月数/3`，**跨 3 个月满**
+- **衰减**：`exp(-ln2 × 月龄 / 半年)`，但 **core 记忆免衰减**
+
+**三个反直觉的点**（照抄时别改）：
+1. 频次封顶 6 次——否则一条老八卦能压过所有新事
+2. 巩固看「跨月数」不看「次数」——一天想起 100 次不算巩固
+3. core 免衰减——人设级记忆（誓约/血仇）永不忘
+
+### 3.5 完整参考
+
+`docs/jianghu/17-记忆系统.md`（含真实数据示例、七步提炼流程、四处防翻车提示词）。
+
+---
+
 ## 四、三个真实功能拆给你看
 
 ### 4.1 纯对话（只到 L0）
