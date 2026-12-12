@@ -249,6 +249,11 @@
 | D-194 | **`CompactionPlan.EntriesToCompact` 给完整 `SessionEntry`，不只给 ID；并且声明「保留点」而不是「删除集」。** 理由一：`SummarizeAsync` 本来就要把原文喂给模型，原文已在内存，多一个引用不增加成本；理由二：**它是「压缩前提炼记忆」的唯一入口**（D-184 的落点）；理由三：删除集可能算错（漏删/多删），`FirstKeptEntryId` 是单点 | `24` §8.2.3 / `jianghu/17` | **新增** |
 | D-195 | **`IPromptTemplate` 用 `SourceId`（如 `skills/review.md`）而不是 pi 的 `filePath`。** 理由：我们的资源是多 root（`29` §七），`filePath` 会泄露绝对路径且跨机器不稳定。**同时明确它和 `CommandDefinition` 的分工**：前者「展开文本成一条 user message」（无副作用），后者「执行代码」（可能有副作用） | `24` §8.2.4 / `29` §七 | **新增** |
 
+| D-196 | **`IToolGuard` 的语义收窄为「授权」，不是万能拦截器。** 只判一件事：这次调用该不该放行。**拒绝要回给模型**（`IsError = true` 的 `toolResult`，带理由），不是静默拒绝——这是 `08` #11 三态的应用（「已尝试但被拒绝」是明确状态）。**划出去的**：工作区内外由工具自己的参数校验管；「禁掉某类工具」由 `SetActiveTools` 管；审计由 `toolResult` 管。对应江湖有灵的 `HighRiskActionAuthorization` | `24` §8.3.1 / `jianghu/19` | **新增** |
+| D-197 | **`ICommandContext` = `IToolContext` + `SetActiveTools` + `SetModel`，不给 `exec` / `navigate` / `fork` / `withSession`。** 理由：无 shell（`28`）；导航与分支在 Admin 面，命令不该直接调；群聊是 mod 自己协调的。**`SetActiveTools` 必须给**——`/scene remote` 这类命令要能改工具集 | `24` §8.3.2 | **新增** |
+| D-198 | **`VirtualModelDefinition` 只定形状，实现后置。** 形状照搬 pi 的四个字段（`Reason` / `Previous` / `Failed` / `State`）——它们是「自动降级 / 成本路由 / 能力路由」的基础。**后置理由**：依赖未定的 `model-runtime`，且大部分 mod 不需要。接口留着，将来补实现不改契约 | `24` §8.3.3 | **新增** |
+| D-199 | **`IExtension` 拆成两个接口：`IExtension`（mod 实现，2 个成员）+ `IExtensionHost`（框架提供，注册面）。** 三条理由：① 分离「我要注册什么」和「你往这里注册」——否则 mod 作者会以为要重写 `Register*`；② **框架能控制注册时机**：`InitializeAsync` 返回后 `Register*` 全部抛异常，因为**运行中加工具会改 `tools` 数组 → 缓存失效**；③ 和 pi 一致（`(pi: ExtensionAPI) => { pi.registerTool(...) }`）。**`24` §六 的 8 个 `Register*` 仍是 `AgentSession` 的成员，不变**——`IExtensionHost` 是它们的受限视图（`D-157` 的窄视图） | `24` §8.3.4 / `D-157` | **新增** |
+
 
 ---
 
