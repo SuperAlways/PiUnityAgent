@@ -181,6 +181,10 @@
 | **UI 四条原则**（懒生成 / 立即安排 / 草稿抑制 / 重试清空+思考遮蔽）——**mod 侧，不是框架机制** | D-189 |
 | **跨会话资源调度进框架**（R3）：性质是「防 429 失败」不是「优化」，mod 看不到全局 | D-190 |
 | **UI 投影过滤规则**（R13）：默认只显示 user/assistant 文本，过滤工具消息 | D-191 |
+| **`ITool.ExecuteAsync` 收参数对象 `ToolInvocation`**（含稳定 `InputId`） | D-192 |
+| **`IContextSection` 同步 / 只加不改 / 不碰 Unity API** | D-193 |
+| **`CompactionPlan` 给完整 entries；声明保留点不声明删除集** | D-194 |
+| **`IPromptTemplate` 用 `SourceId` 不用 `filePath`** | D-195 |
 
 ---
 
@@ -194,7 +198,7 @@
 
 | 步 | 做什么 | 产出 | 量 | 完成判据 |
 |---|---|---|---|---|
-| **P4.1** | **12 个接口定形状**（8 实现面 + 4 窄接口） | `24-b` 第一部分 | 40–60 成员 | **mod 只实现一个接口，能不能做成一件事** |
+| **P4.1** | **12 个接口定形状**（8 实现面 + 4 窄接口） | `24-b` 第一部分（**4/12 已定**：`ITool` / `IContextSection` / `ICompactionStrategy` / `IPromptTemplate`，见 `24` §八之二） | 40–60 成员 | **mod 只实现一个接口，能不能做成一件事** |
 | **P4.2** | **已在 Pi.NET、可直接挪** | `24-b` 第二部分 | ~20 类型 | 逐字段对照；**顺带核准 4 个可疑成员**（`ListAvailableModelsAsync` / `SetGenerationParams` / `Credentials` / `ModelCatalogAdmin` 是否其实是转发） |
 | **P4.3** | **差异 + 自造** | `24-b` 第三部分 | ~26 类型 | `08` 三问 + `D-155`（能不能用现有机制表达）；**含 `SideEffectKind` / `tool_pending` / `tool_dispatched`** |
 | **P4.4** | **11 种 entry 字段** | `24-b` 第四部分 | 11 | 逐字核 `20` §4/§5 |

@@ -244,6 +244,11 @@
 | D-190 | **跨会话资源调度进框架（R3）。** 性质不是"优化"是**"防失败"**：60 个 session 同时跑 → 60 个并发请求 → 429 雪崩 → 全部重试 → 再雪崩。**mod 看不到别人的 session 在抢槽**，所以调度必须框架给（`RunAsync(..., priority)` + 框架调度器，可替换）。**我们现状：只有会话内队列，无并发上限，429 靠事后重试** | `jianghu/90` R3 | **新增** |
 | D-191 | **UI 投影要一条过滤规则（R13）。** 江湖有灵的 `Turns` 只有文本，UI 不用过滤；我们的 session 含 `toolCall` / `toolResult`，**不过滤会让玩家看到 JSON**。默认规则：**UI 读面只显示 user/assistant 文本，过滤掉工具消息**；mod 可覆写 | `jianghu/90` R13 | **新增** |
 
+| D-192 | **`ITool.ExecuteAsync` 收一个参数对象 `ToolInvocation`，不收散参数。** 里面四个字段：`ToolCallId`（provider 给）/ **`InputId`（框架给，稳定）** / `Name` / `Arguments`（已净化已校验）。**理由**：加字段不破坏签名——`InputId` 就是这次加进来的（R2 的幂等键，`ToolCallId` 重试时会变所以不能当幂等键）。返回类型直接复用已有的 `Core.Tools.AgentToolResult`（6 字段），不另造 | `24` §8.2.1 / `jianghu/18` | **新增** |
+| D-193 | **`IContextSection.Build` 同步、只加不改、不碰 Unity API。** 三条硬约束：① 同步（装配在后台线程，异步会打乱分段顺序）；② 不能碰 Unity API（要数据从 `ctx` 拿快照）；③ 只加自己一段（改别人的会破坏前缀缓存、顺序不确定、无法审计）。**代价已知并接受**：不能做向量检索召回——关键词打分够用（江湖有灵就是关键词）。与 pi 的 `on("context_with_system")`（能改整个 messages）是**有意收窄**，不是能力缺失 | `24` §8.2.2 / `29` | **新增** |
+| D-194 | **`CompactionPlan.EntriesToCompact` 给完整 `SessionEntry`，不只给 ID；并且声明「保留点」而不是「删除集」。** 理由一：`SummarizeAsync` 本来就要把原文喂给模型，原文已在内存，多一个引用不增加成本；理由二：**它是「压缩前提炼记忆」的唯一入口**（D-184 的落点）；理由三：删除集可能算错（漏删/多删），`FirstKeptEntryId` 是单点 | `24` §8.2.3 / `jianghu/17` | **新增** |
+| D-195 | **`IPromptTemplate` 用 `SourceId`（如 `skills/review.md`）而不是 pi 的 `filePath`。** 理由：我们的资源是多 root（`29` §七），`filePath` 会泄露绝对路径且跨机器不稳定。**同时明确它和 `CommandDefinition` 的分工**：前者「展开文本成一条 user message」（无副作用），后者「执行代码」（可能有副作用） | `24` §8.2.4 / `29` §七 | **新增** |
+
 
 ---
 
