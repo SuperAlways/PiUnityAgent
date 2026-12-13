@@ -82,7 +82,7 @@ public sealed record AgentStatus
     // —— 工具与命令（F 面）——
     /// <summary>当前可用工具名（字符串副本，不含工具对象）。</summary>
     public IReadOnlyList<string> ActiveToolNames { get; init; } = Array.Empty<string>();
-    /// <summary>资源加载失败的条数。24-b 代码块误写 <c>bool</c>——19 B.6.7 已定决策 3 与上下文正文都是 <c>int</c>。</summary>
+    /// <summary>资源加载失败的条数（19 B.6.7 已定决策 3；D-267 定为 int）</summary>
     public int ResourceErrorCount { get; init; }
 
     // —— 健康（I 面）——
