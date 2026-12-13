@@ -104,6 +104,7 @@ public sealed class SessionHost : ISessionHost
             await CloseLiveAsync().ConfigureAwait(false);
 
             // 第 ⑤ 步之后才改档：反了就是"新档的会话还没关、旧档的文件已经换了根"。
+            // ⚠️ 这一行必须在五步之后：提到前面会让旧档的会话在关闭时读到新档（P5.1 无自动断言，spec §9.3 的人工项）
             _worldId = worldId;
         }
         finally
@@ -121,6 +122,12 @@ public sealed class SessionHost : ISessionHost
     /// <para><b><paramref name="options"/> 为 <c>null</c> = 最小配置</b>（spec §4.6）：归一化落在
     /// <see cref="AgentSessionOptions.Minimal"/>，本类不知道"最小"长什么样。归一化在<b>建条目时</b>做，所以同一个 key 的
     /// 后来者不管传什么 options 都拿到第一次那份（同 key 同对象的必然结果）。</para>
+    /// <para><b>装配失败不留条目</b>：<see cref="Lazy{T}"/> 会把工厂抛的异常<b>永久缓存</b>，而
+    /// <see cref="AgentSessionFactory.BuildAsync"/> 又是同步抛（<c>ct.ThrowIfCancellationRequested</c> / P5.1 对非空
+    /// <see cref="AgentSessionOptions.Extensions"/> 的显式拒绝）。条目留在 <c>_live</c> 里就等于这个 key 永久死了：
+    /// 后来者不管传什么 options 都拿到第一次那个异常，<see cref="DeleteAsync"/>（先 <c>await entry.Value</c>）、
+    /// <see cref="CloseAllAsync"/>、<see cref="DisposeAsync"/> 全跟着抛，容器永远到不了 disposed。所以失败即摘条，
+    /// 下一次调用重新装配。异常<b>原样上抛</b>——换一个类型会盖掉"哪一步坏的"。</para>
     /// </remarks>
     /// <exception cref="ObjectDisposedException">容器已销毁（T7）。</exception>
     public async Task<IAgentSession> GetOrCreateSessionAsync(
@@ -142,7 +149,18 @@ public sealed class SessionHost : ISessionHost
                     () => AgentSessionFactory.BuildAsync(k, normalized, _host, _trace, ct),
                     LazyThreadSafetyMode.ExecutionAndPublication));
 
-            return await entry.Value.ConfigureAwait(false);
+            try
+            {
+                return await entry.Value.ConfigureAwait(false);
+            }
+            catch
+            {
+                // 失败要把 _live 里的条目摘掉——Lazy 会把异常永久缓存，
+                // 不摘的话这个 key 就永久死了（删不掉、关不掉、dispose 不掉）。
+                // 门在手：本方法全程持门，_live 的唯一写者就是这里，所以摘的一定是刚失败那一条。
+                _live.TryRemove(key, out _);
+                throw;   // 异常原样上抛：换类型会盖掉"哪一步装配坏了"。
+            }
         }
         finally
         {

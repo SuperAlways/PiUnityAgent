@@ -183,4 +183,25 @@ public sealed class SessionHostTests
         live.TryRemove("k", out _);                                 // 清掉毒条目，让 await using 能干净收尾
         await h.DisposeAsync();
     }
+
+    // 装配失败不能毒化 key：Lazy 会把工厂同步抛的异常**永久缓存**，条目留在 _live 里就等于这个 key 永远死了
+    // （后来者不管传什么 options 都拿到第一次那个异常；Delete / CloseAll / Dispose 全跟着抛）。
+    // 用 P5.1 唯一可达的装配失败造第一次失败（非空 Extensions → NotSupportedException），第二次用 null options 必须成功。
+    [Fact]
+    public async Task Failed_assembly_does_not_poison_the_key()
+    {
+        await using var h = NewHost();
+
+        var bad = new AgentSessionOptions("k", string.Empty, Array.Empty<ITool>())
+        {
+            Extensions = new[] { (IExtension)null! },   // 本阶段对非空 Extensions 显式拒绝（注册归 P5.7）
+        };
+        // 异常原样抛：NotSupportedException 正好，不能是别的东西包了一层。
+        await Assert.ThrowsAsync<NotSupportedException>(() => h.GetOrCreateSessionAsync("k", bad, default));
+        Assert.Equal(0, h.LiveCount);                   // 失败即摘条：不摘，这个 key 就永久死了
+
+        // 同一个 key、换成合法 options：重新装配，拿到非 null。
+        Assert.NotNull(await h.GetOrCreateSessionAsync("k", null, default));
+        Assert.Equal(1, h.LiveCount);
+    }
 }

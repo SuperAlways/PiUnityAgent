@@ -104,7 +104,9 @@ public sealed class MemoryFileStore : IFileStore
     }
 
     /// <inheritdoc />
-    /// <remarks>只列<b>直接子项</b>，返回文件名（相对该目录）；<paramref name="searchPattern"/> 支持 <c>*</c> 后缀匹配（<c>*.jsonl</c> / <c>*</c>）。</remarks>
+    /// <remarks>只列<b>直接子项</b>（不递归），返回<b>相对存档根的路径</b>——与其它 6 个成员的 <c>relativePath</c> 同口径，
+    /// 拿回来可以直接喂回 <see cref="ReadAllTextAsync"/> / <see cref="ReadLinesAsync"/>，不用自己再拼目录。
+    /// <paramref name="searchPattern"/> 支持 <c>*</c> 后缀匹配（<c>*.jsonl</c> / <c>*</c>）。</remarks>
     public Task<IReadOnlyList<string>> ListFilesAsync(string relativeDir, string searchPattern, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
@@ -118,12 +120,14 @@ public sealed class MemoryFileStore : IFileStore
             foreach (var path in _lines.Keys) Collect(path);
             return Task.FromResult<IReadOnlyList<string>>(new List<string>(names));
 
+            // 拼回被枚举那一层的相对路径：dir 已归一（无尾随 /），所以空串（存档根）没有前缀可拼，否则肯定是 dir + "/"。
             void Collect(string path)
             {
                 var slash = path.LastIndexOf('/');
                 var fileDir = slash < 0 ? string.Empty : path.Substring(0, slash);
                 var name = slash < 0 ? path : path.Substring(slash + 1);
-                if (fileDir == dir && Matches(name, pattern)) names.Add(name);
+                if (fileDir != dir || !Matches(name, pattern)) return;
+                names.Add(dir.Length == 0 ? name : dir + "/" + name);
             }
         }
     }

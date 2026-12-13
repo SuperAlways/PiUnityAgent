@@ -42,10 +42,13 @@ public sealed class TestHostTests
         await fs.WriteAllTextAsync("W/sub/b.jsonl", "x", default);
 
         var files = await fs.ListFilesAsync("W", "*", default);
-        Assert.Equal(new[] { "a.jsonl" }, files);        // 子目录里的 b.jsonl 不出现（不递归）
+        Assert.Equal(new[] { "W/a.jsonl" }, files);      // 相对存档根（IPiUnityHost.cs 的接口注释）；子目录里的 b.jsonl 不出现（不递归）
 
         var nested = await fs.ListFilesAsync("W/sub", "*", default);
-        Assert.Equal(new[] { "b.jsonl" }, nested);       // 逐层列：子目录本身列得出来，说明不是"把子目录名当文件"
+        Assert.Equal(new[] { "W/sub/b.jsonl" }, nested); // 逐层列：子目录本身列得出来，说明不是"把子目录名当文件"
+
+        // 返回值可直接组合回其它成员——这正是"相对路径"而非"纯文件名"要保证的（P5.2 的 JsonlSessionStore 靠它）。
+        Assert.Equal("x", await fs.ReadAllTextAsync(files[0], default));
     }
 
     // 28 §四 的路径穿越防线：拒绝必须是"抛"，不能归一后照写——照写就等于把文件写到存档根外面。
