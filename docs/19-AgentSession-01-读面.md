@@ -1395,7 +1395,7 @@ WorldId（存档）          ← pi 没有：一个进程一个工作目录
 | pi | 处置 | 说明 |
 |---|---|---|
 | `sessionId` | 留 | 语义不变 |
-| `sessionName` | 留，**改存储形态** | 改成 **state-only entry**（不带 `ParentId`），不参与会话树——pi 的 `session_info` 带 `parentId`，会让"改名"变成一个树节点，污染 `navigateTree`。**（v5.38 修正：改为继承 `SessionEntry`、`ParentId` 可空恒 null、投影按 `EntryKind.SessionInfo` 跳过——D-268⑦ 推翻了本条，见 `24-b` §4.1 末。）** |
+| `sessionName` | 留，**改存储形态** | 改成 **继承 `SessionEntry` 但 `ParentId` 恒 null、不参与会话树**（投影按 `EntryKind.SessionInfo` 跳过，**D-268⑦**）。pi 的 `session_info` 带 `parentId`，会让"改名"变成一个树节点、污染 `navigateTree`——"不参与树"这条要留，但**不必**因此不继承（不继承会让它跌出"11 种 entry"，而 11 是契约数）。**（v5.38 修正：原写"state-only，不带 `ParentId`"，D-268⑦ 推翻了"不继承"那一半；见 `24-b` §4.1 末。）** |
 | `sessionFile` | 改 | 路径结构变（按存档隔离 + 按 key 命名）；**保留懒创建** |
 | — | 增 `SessionKey` | 业务键，`GetOrCreateSessionAsync` 的入参 |
 | — | 增 `WorldId` | 存档隔离；**契约要求：同一存档每次启动返回同一值** |

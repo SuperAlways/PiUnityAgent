@@ -64,8 +64,8 @@ public sealed record PendingMessage(
 /// <para><b>本层还没有字段引用它</b>：`PiSettings` 目前是 4 字段（<c>18</c>），要不要加第 5 个
 /// <c>RetryPolicy RetryPolicy</c> 是 <b>P5.1 装配</b>的决定（<c>23</c> L1368 说"进 `PiSettings`（per-root）"），
 /// 已挂 <c>TODO</c> #53。**形状先冻结，接线后置**——这正是 ③ 代该做的事。</para>
-/// <para><b><see cref="RetryOn"/> 的默认值是共享的可变实例</b>（照抄 <c>19</c> A.4d）：
-/// <c>HashSet</c> 被 <c>IReadOnlyCollection</c> 包着，调用方仍可能把它强转回 <c>HashSet</c> 去改。
+/// <para><b><see cref="RetryOn"/> 的默认值每个实例各得一份，但仍是可变的</b>（照抄 <c>19</c> A.4d）：
+/// 它是实例属性初始化器，不是静态共享；风险在于 <c>HashSet</c> 只是被 <c>IReadOnlyCollection</c> 包着，调用方仍可能强转回 <c>HashSet</c> 去改自己这一份。
 /// 四类错误的默认集是"语义默认"，改它等于改契约；实现期（P5.8）要按 <c>ToImmutable</c> 的思路复制一份再交出去。</para>
 /// </remarks>
 public sealed record RetryPolicy
