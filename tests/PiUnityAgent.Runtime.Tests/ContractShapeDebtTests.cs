@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using PiUnityAgent.Runtime.Contracts;
 using PiUnityAgent.Runtime.Entries;
 using PiUnityAgent.Runtime.Events;
@@ -53,20 +54,54 @@ public sealed class ContractShapeDebtTests
         Assert.Equal(AgentStatusFields, actual);
     }
 
+    // 31 个字段的**类型**逐个钉住：A1 管名字，这里管类型。原版只钉了 9 个"高风险"字段，
+    // review 实测 ConsecutiveFailures int→long 全绿——逐条写，失败信息直接点名是哪个字段。
     [Fact]
-    public void A2_AgentStatus_high_risk_field_types()
+    public void A2_AgentStatus_has_exactly_these_31_field_types()
     {
         static Type T(string name) => typeof(AgentStatus).GetProperty(name)!.PropertyType;
 
-        Assert.Equal(typeof(int), T("ResourceErrorCount"));      // 24-b §3.4：int，不是 bool（D-267①）
-        Assert.Equal(typeof(int?), T("ContextTokens"));          // null = 未知
-        Assert.Equal(typeof(int?), T("ContextPercent"));
-        Assert.Equal(typeof(long), T("LastHeartbeatTicks"));     // ticks 一律 long
-        Assert.Equal(typeof(long?), T("NextRetryAtTicks"));
-        Assert.Equal(typeof(string), T("SessionKey"));           // D-256：业务键是 string，不是类型
-        Assert.Equal(typeof(IReadOnlyList<ModelRef>), T("ModelScope"));
-        Assert.Equal(typeof(IReadOnlyList<string>), T("ActiveToolNames"));
+        Assert.Equal(typeof(AgentPhase), T("Phase"));
+        Assert.Equal(typeof(bool), T("IsCompacting"));
+        Assert.Equal(typeof(bool), T("IsRetrying"));
+        Assert.Equal(typeof(int), T("TurnIndex"));
+        Assert.Equal(typeof(string), T("CurrentTool"));
+        Assert.Equal(typeof(int), T("RetryAttempt"));
+        Assert.Equal(typeof(string), T("LastError"));
+        Assert.Equal(typeof(bool), T("IsCommandRunning"));
+        Assert.Equal(typeof(bool), T("HasPendingCommandOutput"));
+        Assert.Equal(typeof(string), T("SessionKey"));            // D-256：业务键是 string，不是类型
+        Assert.Equal(typeof(long), T("WorldGeneration"));
+        Assert.Equal(typeof(string), T("ModelName"));
+        Assert.Equal(typeof(string), T("ProviderName"));
+        Assert.Equal(typeof(PiUnityAgent.Ai.Types.ThinkingLevel), T("ThinkingLevel"));   // 枚举在 Ai.Types
         Assert.Equal(typeof(QueuePolicy), T("QueuePolicy"));
+        Assert.Equal(typeof(IReadOnlyList<ModelRef>), T("ModelScope"));
+        Assert.Equal(typeof(string), T("LastUsedModel"));
+        Assert.Equal(typeof(bool), T("AutoCompactionEnabled"));
+        Assert.Equal(typeof(bool), T("AutoRetryEnabled"));
+        Assert.Equal(typeof(int?), T("ContextTokens"));           // null = 未知
+        Assert.Equal(typeof(int), T("ContextWindow"));
+        Assert.Equal(typeof(int?), T("ContextPercent"));
+        Assert.Equal(typeof(IReadOnlyList<string>), T("ActiveToolNames"));
+        Assert.Equal(typeof(int), T("ResourceErrorCount"));        // 24-b §3.4：int，不是 bool（D-267①）
+        Assert.Equal(typeof(long), T("LastHeartbeatTicks"));       // ticks 一律 long
+        Assert.Equal(typeof(int), T("ConsecutiveFailures"));
+        Assert.Equal(typeof(long?), T("NextRetryAtTicks"));
+        Assert.Equal(typeof(int), T("PendingMessageCount"));
+        Assert.Equal(typeof(int), T("PendingInjectedCount"));
+        Assert.Equal(typeof(int), T("PendingWriteCount"));
+        Assert.Equal(typeof(int), T("UnresolvedQuarantineCount"));
+    }
+
+    // string 与 string? 在 PropertyType 上是同一个类型——A2 钉不出可空性。
+    // 这三个的 null 有业务含义（没在跑工具 / 没出错 / 没换过模型），改成非空就得编哨兵值。
+    [Fact]
+    public void A3_AgentStatus_nullable_string_fields_are_nullable()
+    {
+        foreach (var name in new[] { "CurrentTool", "LastError", "LastUsedModel" })
+            Assert.Equal(NullabilityState.Nullable,
+                new NullabilityInfoContext().Create(typeof(AgentStatus).GetProperty(name)!).ReadState);
     }
 
     // ═══ B · entry 的默认值语义（欠账 2，Task 3）═══
@@ -80,11 +115,16 @@ public sealed class ContractShapeDebtTests
         Assert.Equal(NullabilityState.Nullable, new NullabilityInfoContext().Create(p).ReadState);
     }
 
-    // D-237：空串是无效切点（20 §6.4 的起算点会静默算错）。"没有默认值"本身就是契约。
-    // 反射读不到字段初始化器，只能构造出来看——CompactionEntry 没有位置参数，new() 直接可用。
+    // D-237 / D-274 情形②：空串是无效切点，这一条的四处同理。反射读不到字段初始化器，
+    // 只能构造出来看——四个 record 都没有位置参数，new() 直接可用。
     [Fact]
-    public void B2_CompactionEntry_FirstKeptEntryId_has_no_default()
-        => Assert.Null(new CompactionEntry().FirstKeptEntryId);
+    public void B2_FirstKeptEntryId_has_no_default_anywhere()
+    {
+        Assert.Null(new CompactionEntry().FirstKeptEntryId);
+        Assert.Null(new CompactionOutput().FirstKeptEntryId);
+        Assert.Null(new CompactionPlan().FirstKeptEntryId);
+        Assert.Null(new CompactProposal().FirstKeptEntryId);
+    }
 
     // D-274 的反面：有合法默认值的必须给默认值。Id 的空串表示"尚未分配"，不是无效值。
     [Fact]
@@ -130,7 +170,7 @@ public sealed class ContractShapeDebtTests
         Assert.Empty(typeof(Diagnostics).GetProperties(BindingFlags.Public | BindingFlags.Instance));
     }
 
-    // 24-b §4.4 的 7 字段（不是 24 §8.3.3 早期稿的 4 字段）：四个可空 + Route 必填。
+    // 24-b §4.4 的 7 字段（不是 24 §8.3.3 早期稿的 4 字段）：三个可空（ContextWindow / MaxOutputTokens / ThinkingLevels）+ 三个非空 string + Route。
     [Fact]
     public void D2_VirtualModelDefinition_has_7_fields()
         => Assert.Equal(7, typeof(VirtualModelDefinition)
@@ -141,7 +181,8 @@ public sealed class ContractShapeDebtTests
     public void D3_ResourceBlob_does_not_exist()
         => Assert.Null(typeof(ResourceCatalog).Assembly.GetType("PiUnityAgent.Runtime.Types.ResourceBlob"));
 
-    // D-268⑦：HealthPolicy 三个字段（"失败上限"与"重启上限"是同一件事，收为 MaxRestarts）。
+    // HealthPolicy 三个字段（"失败上限"与"重启上限"是同一件事，收为 MaxRestarts）。
+    // 出处是 TODO #52，不是 D-268⑦——18 L331 列四个阈值、代码只有三个，这条合并待 P5.8 裁决。
     [Fact]
     public void D4_PiSettings_has_4_HealthPolicy_has_3_and_WorldId_is_not_on_them()
     {
@@ -160,9 +201,10 @@ public sealed class ContractShapeDebtTests
 
     // ═══ E · 签名而不是数量（欠账 5/6/7，Task 6/7/8）═══
 
-    // IAgentSession 自己不声明任何成员（只是三面的组合 + IAsyncDisposable）。
+    // IAgentSession 自己不声明任何成员；它暴露的接口集合恰好是这四样（GetInterfaces 含继承，
+    // 是闭包而不是"直接基列表"——将来某个面继承了窄接口，这条变红是正确信号，不是假红）。
     [Fact]
-    public void E1_IAgentSession_adds_no_members_and_has_four_direct_bases()
+    public void E1_IAgentSession_adds_no_members_and_exposes_exactly_four_base_interfaces()
     {
         Assert.Equal(0, MemberCount(typeof(IAgentSession)));
         Assert.Equal(
@@ -181,6 +223,8 @@ public sealed class ContractShapeDebtTests
         Assert.Equal(2, ps.Length);
         Assert.Equal(typeof(Action<AgentSessionEvent>), ps[0].ParameterType);
         Assert.Equal(typeof(IReadOnlyCollection<AgentSessionEventKind>), ps[1].ParameterType);
+        Assert.Equal(NullabilityState.Nullable,
+            new NullabilityInfoContext().Create(ps[1]).ReadState);   // 去掉 ? 靠这行才红
         Assert.Null(ps[1].DefaultValue);   // null = 订阅全部
     }
 
@@ -201,6 +245,8 @@ public sealed class ContractShapeDebtTests
         Assert.Equal(typeof(int), ps[0].ParameterType);
         Assert.Equal(50, (int)ps[0].DefaultValue!);
         Assert.Equal(typeof(IReadOnlyCollection<EntryKind>), ps[1].ParameterType);
+        Assert.Equal(NullabilityState.Nullable,
+            new NullabilityInfoContext().Create(ps[1]).ReadState);   // 去掉 ? 靠这行才红
         Assert.Null(ps[1].DefaultValue);
     }
 
@@ -227,6 +273,8 @@ public sealed class ContractShapeDebtTests
         var ps = typeof(ISessionHost).GetMethod("GetOrCreateSessionAsync")!.GetParameters();
         Assert.Equal(typeof(string), ps[0].ParameterType);
         Assert.Equal("key", ps[0].Name);
+        Assert.Equal(NullabilityState.Nullable,
+            new NullabilityInfoContext().Create(ps[1]).ReadState);   // 去掉 ? 靠这行才红
     }
 
     // 15 §二：四样环境能力，属性名与类型都要对——Snapshot 是快照源，不是归档。
@@ -278,7 +326,24 @@ public sealed class ContractShapeDebtTests
         Assert.Equal(5, P<NavigateProposal>());
         Assert.Equal(2, P<NavigateDecision>());
         Assert.Equal(4, P<CacheWarmingDecisionEvent>());    // 位置参数
-        Assert.Equal(2, P<CacheWarmingDecisionEventResult>());
+        Assert.Equal(2, P<CacheWarmingDecisionEventResult>());    // 24-b 里没有形状，依据是 spec §4.7-3 的现判
+    }
+
+    // E6/E9 只钉名字——改返回类型/属性类型不会红。全签名串要逐条抄 25 个期望值（抄错一轮返工），
+    // 所以只钉 review 点名的、最容易被"改回去"的这几处。
+    [Fact]
+    public void E12_high_risk_member_types()
+    {
+        static Type Ret(Type t, string m) => t.GetMethod(m)!.ReturnType;
+        static Type Prop(Type t, string p) => t.GetProperty(p)!.PropertyType;
+
+        Assert.Equal(typeof(string), Prop(typeof(ISessionHost), "WorldId"));               // D-257：不是 StorageKey
+        Assert.Equal(typeof(Task), Ret(typeof(ISessionHost), "SetWorldAsync"));
+        Assert.Equal(typeof(Task<IAgentSession>), Ret(typeof(ISessionHost), "GetOrCreateSessionAsync"));
+        Assert.Equal(typeof(Task<bool>), Ret(typeof(ISessionHost), "DeleteAsync"));        // 返回"删掉了吗"
+        Assert.Equal(typeof(Task), Ret(typeof(ISessionHost), "CloseAllAsync"));
+        Assert.Equal(typeof(IDisposable), Ret(typeof(IExtensionHost), "On"));              // 退订是同步的内存操作
+        Assert.Equal(typeof(AgentStatus), Prop(typeof(IExtensionHost), "Status"));
     }
 
     // ═══ F · 全仓扫描（原 Task 9 两条 + 欠账 8）═══
@@ -298,6 +363,18 @@ public sealed class ContractShapeDebtTests
     // ⚠️ record 在 IL 里也是 class（sealed record → IsClass=true, IsAbstract=false），
     //    必须用编译器生成的 EqualityContract（protected）把它们区别出来，否则会把
     //    11 个 entry + AgentStatus + 全部 DTO 都当成"class 实现"。
+    //
+    // ⚠️ 编译器生成类型：捕获 lambda 的 <>c__DisplayClass*、迭代器/async 的 d__* 都是
+    //    sealed class 且命名空间随外层——不滤掉它们，给任何 record 加一个捕获 lambda
+    //    就会让本 Fact 变红（Task 9 review 实测复现）。IsNested 一条就挡掉全部。
+    //
+    // ⚠️ 白名单而不是黑名单：原来写 !IsAbstract，结果 public static class 反而漏过去了
+    //    （静态类是 abstract+sealed）。现在只放行 interface / enum / 值类型 / record。
+    //
+    // ⚠️ **本 Fact 是 P5.0-only，到期必须删**：`39` 的 P5.1 就要在同一个程序集里写
+    //    SessionHost / AgentSessionFactory 这些真正的 class。到那一步，这条断言要么删掉、
+    //    要么改成"不许出现 mod 实现面（ITool / IExtension / IContextSection …）的实现"。
+    //    **不许为了让 P5.1 的代码变绿而去掉下面任何一行 Where。**
     [Fact]
     public void F2_no_class_implementations_in_runtime_assembly()
     {
@@ -305,12 +382,14 @@ public sealed class ContractShapeDebtTests
             t.GetProperty("EqualityContract", BindingFlags.NonPublic | BindingFlags.Instance) is not null;
 
         var offenders = typeof(IAgentSession).Assembly.GetTypes()
-            .Where(t => t.IsClass && !t.IsAbstract && !IsRecord(t))   // static class 是 abstract+sealed，自动排除
-            .Where(t => t.Namespace is not null
-                     && t.Namespace.StartsWith("PiUnityAgent.Runtime")
-                     && t.Name != "IsExternalInit")
+            .Where(t => t.Namespace is not null && t.Namespace.StartsWith("PiUnityAgent.Runtime"))
+            .Where(t => t.Name != "IsExternalInit")                      // 唯一允许的 class（polyfill）
+            .Where(t => !t.IsNested)                                     // 闭包 / 迭代器 / async 状态机
+            .Where(t => t.GetCustomAttribute<CompilerGeneratedAttribute>() is null)
+            .Where(t => !IsRecord(t))
+            .Where(t => !t.IsInterface && !t.IsEnum && !t.IsValueType)   // 静态类也在这里被拦
             .ToArray();
-        Assert.Empty(offenders);   // 只有 polyfill 允许是 class
+        Assert.Empty(offenders);
     }
 
     // D-277：接口的"默认体"是契约——有默认体 = 可选实现，没有 = 必选。
