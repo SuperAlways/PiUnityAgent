@@ -506,7 +506,7 @@ public interface IAgentSessionRead
     // 查询 · async（触及 entries / 投影）
     Task<IReadOnlyList<ModelInfo>> ListAvailableModelsAsync(CancellationToken ct);  // 合并+auth 过滤后的
     Task<HistoryPage>              GetHistoryAsync(HistoryQuery q, CancellationToken ct);
-    IReadOnlyList<SessionEntry>    GetRecentEntries(int max = 50, IReadOnlySet<EntryKind>? kinds = null);
+    IReadOnlyList<SessionEntry>    GetRecentEntries(int max = 50, IReadOnlyCollection<EntryKind>? kinds = null);
     Task<ResourceCatalog>          GetResourceCatalogAsync(CancellationToken ct);   // 含 Prompts / Commands / Skills…
     Task<IReadOnlyList<ToolInfo>>  GetToolCatalogAsync(CancellationToken ct);
     Task<IReadOnlyList<ForkPoint>> GetForkPointsAsync(CancellationToken ct);
@@ -528,7 +528,7 @@ public interface IAgentSessionRead
     // 名字是 AgentSessionEvent 不是 AgentEvent —— 后者是 Core 里的 10 种（27 §8.2）
     IDisposable Subscribe(
         Action<AgentSessionEvent> listener,
-        IReadOnlySet<AgentSessionEventKind>? kinds = null);
+        IReadOnlyCollection<AgentSessionEventKind>? kinds = null);
 
     // 窄接口 · 能力不是零件
     IModelCatalog ModelCatalog { get; }
@@ -826,7 +826,7 @@ public sealed record RetryPolicy
 
     // 只有这四类可重试。AuthError(401/403) / BadRequest(400) / ModelNotFound(404)
     // 不在枚举里 —— 重试它们只会烧钱，不会成功。
-    public IReadOnlySet<RetryableError> RetryOn { get; init; }
+    public IReadOnlyCollection<RetryableError> RetryOn { get; init; }
         = new HashSet<RetryableError> { RetryableError.RateLimit, RetryableError.ServerError,
                                         RetryableError.Timeout,   RetryableError.NetworkError };
 }
@@ -1493,7 +1493,7 @@ public interface IConversationRead
     Task<AgentMessage?> GetCurrentPartialAsync(CancellationToken ct);    // 正在流式的那条
     Task<IReadOnlyList<ForkPoint>> GetForkPointsAsync(CancellationToken ct);
     Task<HistoryPage>   GetHistoryAsync(HistoryQuery q, CancellationToken ct);
-    IReadOnlyList<SessionEntry> GetRecentEntries(int max = 50, IReadOnlySet<EntryKind>? kinds = null);
+    IReadOnlyList<SessionEntry> GetRecentEntries(int max = 50, IReadOnlyCollection<EntryKind>? kinds = null);
 }
 
 public sealed record ForkPoint(
@@ -1513,8 +1513,8 @@ public sealed record HistoryQuery(
     int Limit = 50,                         // ← 每页多少条，由调用方定
     HistoryDirection Direction = Backward,
     string? SearchText = null,
-    IReadOnlySet<MessageRole>? Roles = null, // 只对 message 生效（v5.37：原写 ChatRole，与 MessageRole 同形不同名，已合一）
-    IReadOnlySet<EntryKind>? Kinds = null); // ← 只取哪几类 entry（v5.33 改注：null = **除 Custom 以外的全部**；见上面 v5.32 收口）
+    IReadOnlyCollection<MessageRole>? Roles = null, // 只对 message 生效（v5.37：原写 ChatRole，与 MessageRole 同形不同名，已合一）
+    IReadOnlyCollection<EntryKind>? Kinds = null); // ← 只取哪几类 entry（v5.33 改注：null = **除 Custom 以外的全部**；见上面 v5.32 收口）
 
 public sealed record HistoryPage(
     IReadOnlyList<SessionEntry> Items,      // **原料**，不是投好的 UI 项（v5.26）

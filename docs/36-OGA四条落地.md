@@ -168,7 +168,7 @@ public interface IExactToolRepeatPolicy
 {
     int AdvisoryThreshold    { get; }   // 连续几次开始劝
     int TerminationThreshold { get; }   // 连续几次终止
-    IReadOnlySet<string> ExemptToolNames { get; }   // 豁免名单
+    IReadOnlyCollection<string> ExemptToolNames { get; }   // 豁免名单
 }
 ```
 

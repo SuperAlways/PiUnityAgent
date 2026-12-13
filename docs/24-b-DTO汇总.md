@@ -470,7 +470,7 @@ public enum RetryKind { ModelRequest, Compaction, BranchSummary }
 | `AbortResult` | 见 `23` L803 | `23` |
 | `CrashRecord` | `required string Id` / `required long TimestampUtcTicks` / `required CrashKind Kind` / `required string Message` / `string? Stack` / `string? SessionKey` / `bool Notified` | `19` B.6.10 |
 | `HealthReport` | `required HealthVerdict Verdict` / `required HealthIssue Issue` / `int SinceLastHeartbeatMs` / `string? Detail` | `19` B.6.10 |
-| `HistoryQuery` | `string? Cursor` / `int Limit = 50` / `HistoryDirection Direction = Backward` / `string? SearchText` / `IReadOnlySet<ChatRole>? Roles` / `IReadOnlySet<EntryKind>? Kinds` | `19` L1512 |
+| `HistoryQuery` | `string? Cursor` / `int Limit = 50` / `HistoryDirection Direction = Backward` / `string? SearchText` / `IReadOnlyCollection<MessageRole>? Roles` / `IReadOnlyCollection<EntryKind>? Kinds` | `19` L1512 |
 | `HistoryPage` | `IReadOnlyList<SessionEntry> Items` / `string? NextCursor` / `bool HasMore` | `19` L1520 |
 | `ForkPoint` | `string EntryId` / `string Text` / `DateTimeOffset Timestamp` / `int TurnIndex` / `int DiscardedCount` | `19` L1500 |
 | `ContextUsage` | `int? Tokens` / `int ContextWindow` / `int? Percent` / `IReadOnlyList<SectionUsage> Sections` | `19` B.6.3 |
@@ -484,7 +484,7 @@ public enum RetryKind { ModelRequest, Compaction, BranchSummary }
 | `GenerationParams` | `int? MaxOutputTokens` / `float? Temperature` / `float? TopP` / `IReadOnlyList<string>? Stop` | `19` A.4b |
 | `ModelChangeOutcome` | `ModelChangeStatus Status` / `ModelRef? From` / `ModelRef? To` / `ThinkingLevel EffectiveThinkingLevel` / `string? RejectReason` | `19` A.4b |
 | `QueuePolicy` | `QueueMode Steering = OneAtATime` / `QueueMode FollowUp = OneAtATime` | `19` B.6.5 |
-| `RetryPolicy` | `bool Enabled = true` / `int MaxAttempts = 3` / `int BaseDelayMs = 1000` / `float Multiplier = 2f` / `int MaxDelayMs = 30_000` / `IReadOnlySet<RetryableError> RetryOn` | `19` A.4d |
+| `RetryPolicy` | `bool Enabled = true` / `int MaxAttempts = 3` / `int BaseDelayMs = 1000` / `float Multiplier = 2f` / `int MaxDelayMs = 30_000` / `IReadOnlyCollection<RetryableError> RetryOn` | `19` A.4d |
 | `CacheWarmingStatus` | `CacheWarmingState State` / `string? Reason` / `long? NextWarmAtTicks` / `CacheWarmingDecision? Decision` / `bool ExtensionOverride` | `19` A.4e2 |
 | `CacheWarmingDecision` | `CacheWarmingPhase Phase` / `decimal WarmCost` / `decimal MissCost` / `float ContinuationProbability` / `decimal ExpectedSavings` / `bool EconomicsAvailable` / `CacheWarmingAction Action` | `19` A.4e2 |
 | `VirtualModelDefinition` | `required string Provider` / `required string Id` / `required string Name` / `int? ContextWindow` / `int? MaxOutputTokens` / `IReadOnlyList<ThinkingLevel>? ThinkingLevels` / `required Func<ModelRouteRequest, CancellationToken, Task<ModelRoute>> Route` | `19` A.4e3 |
