@@ -1,9 +1,10 @@
 using System.Reflection;
+using PiUnityAgent.Runtime.Entries;
 using PiUnityAgent.Runtime.Types;
 
 namespace PiUnityAgent.Runtime.Tests;
 
-/// <summary>契约形状断言：枚举基数 + AgentStatus / ModelRef 的存值与派生计数。</summary>
+/// <summary>契约形状断言：枚举基数 + AgentStatus / ModelRef 的存值与派生计数 + 11 种 entry。</summary>
 public sealed class ContractShapeTests
 {
     [Fact]
@@ -48,5 +49,31 @@ public sealed class ContractShapeTests
         Assert.True(typeof(ModelRef).IsValueType);
         var r = new ModelRef("anthropic", "claude-3-5");
         Assert.Equal("anthropic/claude-3-5", r.ToDisplayString());
+    }
+
+    [Fact]
+    public void SessionEntry_has_11_derived_types()
+    {
+        var derived = typeof(SessionEntry).Assembly.GetTypes()
+            .Where(t => t.IsSubclassOf(typeof(SessionEntry)) && !t.IsAbstract)
+            .ToArray();
+        Assert.Equal(11, derived.Length);
+    }
+
+    [Fact]
+    public void SessionEntry_base_has_three_members()
+    {
+        var props = typeof(SessionEntry).GetProperties(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly);
+        Assert.Equal(3, props.Length);
+        Assert.True(typeof(SessionEntry).GetProperty("ParentId")!.PropertyType == typeof(string));
+    }
+
+    [Fact]
+    public void CompactionEntry_FirstKeptEntryId_is_required_non_nullable()
+    {
+        var p = typeof(CompactionEntry).GetProperty("FirstKeptEntryId")!;
+        Assert.Equal(typeof(string), p.PropertyType);   // 不是 string?
+        // PropertyType 对 string 与 string? 都是 string——可空性要读 nullability 元数据才分得出。
+        Assert.Equal(NullabilityState.NotNull, new NullabilityInfoContext().Create(p).ReadState);
     }
 }
