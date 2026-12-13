@@ -7,7 +7,8 @@ namespace PiUnityAgent.Runtime.Entries;
 // SessionInfoEntry 不加"不参与树"的标记 —— D-268⑦）。
 // 不写探针的 FileEntry："根 → 中间抽象"那层是 P5.2 序列化的脚手架，这里只有基类 + 11 种。
 // 本文件零 JSON 特性（[JsonDerivedType] / [JsonPropertyName] 都在 P5.2）。
-// 默认值口径（spec §4.2 / Review Focus #5）：非空 string 一律 = string.Empty；
+// 默认值口径（spec §4.2 / Review Focus #5）：非空 string 给 = string.Empty——唯一例外是
+// CompactionEntry.FirstKeptEntryId（必填、不给空串默认，见该属性）；
 // 抽象类型的必填负载（Message / JsonNode）用 null! 顶住 CS8618——造不出一个"空消息"，也不该造；
 // 具体类型（Usage）给 new()，与 AgentStatus.QueuePolicy 的写法一致。
 
