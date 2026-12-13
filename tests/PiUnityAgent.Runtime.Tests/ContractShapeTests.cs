@@ -147,7 +147,7 @@ public sealed class ContractShapeTests
 
     // DeclaredOnly 是必须的：不带它会连 object 的 ToString / Equals / GetHashCode / GetType 一起数进来。
     // 只数方法（排除属性访问器 IsSpecialName）与属性本身，不数构造函数 / 字段 / 事件。
-    private static int MemberCount(Type t) =>
+    internal static int MemberCount(Type t) =>
         t.GetMembers(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly)
          .Count(m => m is MethodInfo { IsSpecialName: false } or PropertyInfo);
 
