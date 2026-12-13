@@ -2,7 +2,7 @@ using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using PiUnityAgent.Ai.Types;
 
-namespace PiUnityAgent.Runtime.Entries;
+namespace PiUnityAgent.Runtime.Probe.Entries;
 
 /// <summary>
 /// 会话改名（<c>20</c> §4 第 11 种）。<c>SetSessionName</c> 追加一条。

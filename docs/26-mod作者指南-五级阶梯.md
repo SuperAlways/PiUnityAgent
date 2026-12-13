@@ -1,6 +1,9 @@
 # 26 · mod 作者指南：五级阶梯
 
-> **状态**：**v0.3（2026-12-04）**。面向 **mod 作者**，不是框架开发者。它回答一个问题：**拿到这份源码之后，我该从哪里下手，什么时候该往下走一层。**
+> **状态**：**v0.6（2026-12-13）**。面向 **mod 作者**，不是框架开发者。它回答一个问题：**拿到这份源码之后，我该从哪里下手，什么时候该往下走一层。**
+> **v0.6 改动**：按 `38-三项收口` 同步 **L1 示例的两处类型**——`Parameters` `JsonNode` → **`JsonObject`**（D-260）、`PrepareArguments` 入参 `JsonNode?` → **`JsonObject`**（D-261）。**返回类型早就是 `Task<AgentToolResult>` 了**（`34` 账上写的"`26` 还在写 `ToolResult.Text(...)`"已过期）。
+> **v0.5 改动**：按 `24-b-DTO汇总` 同步——**§3.2 的 `SummarizeAsync` 返回类型 `CompactionResult` → `CompactionOutput`**（D-234）。**字段一个不改，只改名**：原名与框架的"压缩结果报告"（9 字段）同名不同形，而 `Status` / `Elapsed` / `ModelUsed` 这三个值**你算不出来**（耗时框架量、模型框架选、状态框架判）。
+> **v0.4 改动**：按 `36-OGA四条落地` 同步——**"扩展能做的四件事"表里注册面 7 → 8**（`RegisterExactToolRepeatPolicy`：调重复调用的阈值，默认 advisory 3 / termination 5、豁免内置只读工具）；并补**`customType` 的命名空间约定**（带 `.` 的是你的，不带 `.` 的是框架保留的——`20` §4.6.6）。
 > **v0.3 改动**：L0 的构造示例从对象初始化器改成 **`new AgentSessionOptions(key, prompt, tools)` 位置参数**（`required` 是 C# 11，mod 在 Unity 的 C# 9 里编，见 `18` §三）。
 > **v0.2 改动**：① 开头钉死一件事——**L0–L4 是"动作顺序"，不是"架构层"**（架构位置见 `27`）。之前这两个概念被混成一根阶梯，导致"第 4/5 层到底是不是层"答不上来。② L2 示例代码改名 `AgentEventKind → AgentSessionEventKind`（`21` v1.4 / `27` §8.2）。
 > **上游**：`18`（装配与扩展）、`23` 附一（工具实现面）、`25`（示例扩展与脚手架）、`27`（分层与引入）、`PRINCIPLES` §2.3（给能力不给决定）。
@@ -37,7 +40,7 @@
 |---|---|---|---|---|
 | **L0 配置** | `new AgentSessionOptions(key, prompt, tools)` | 这个服务是谁、会什么、用哪个模型 | 任何 mod 都从这里开始 | 零 |
 | **L1 工具** | 一个类实现 `ITool` | 模型要能**做一件新事** | 查百晓册、给 NPC 送礼 | 一个类 |
-| **L2 扩展** | 一个类实现 `IExtension` + `Register(api)` | 模型做事时我要**拦 / 改 / 加料** | 送礼前检查关系、注入世界状态 | 一个类 + 钩子 |
+| **L2 扩展** | 一个类实现 `IExtension` + `InitializeAsync(host, ct)` | 模型做事时我要**拦 / 改 / 加料** | 送礼前检查关系、注入世界状态 | 一个类 + 拦截点 |
 | **L3 示例** | **复制** `samples/<Name>/` 整个目录 | 我要的功能**有人写好了** | worldstate、subagent、事件日志 | 编译期依赖；删了要改一行注册 |
 | **L4 源码** | 直接改 `src/` | **框架的机制本身**不对 | 换压缩算法、改投影规则 | 与上游断开 |
 
@@ -51,7 +54,7 @@
 |---|---|---|---|
 | **L0 配置** | 插件作者 | 框架调你（你在填 options） | **绝大多数** |
 | **L1 工具** | 插件作者 | 框架调你的 `ExecuteAsync` | **大多数** |
-| **L2 扩展** | 插件作者 | 框架调你的 `Register(api)` | 常见 |
+| **L2 扩展** | 插件作者 | 框架调你的 `InitializeAsync(host, ct)` | 常见 |
 | **L3 示例** | 插件作者 | 框架调你复制出来的那些类 | 常见 |
 | **L4 源码** | **框架维护者** | 你改的代码会被框架自己调用 | **少数** |
 
@@ -91,29 +94,43 @@ await session.RunAsync(new UserTrigger("我最近该做什么？"), ct);
 ```csharp
 public sealed class QueryEncyclopedia : ITool
 {
-    public string    Name        => "query_encyclopedia";
-    public string    Description => "查百晓册：按人名或物品名检索";
-    public JsonSchema Parameters => /* name: string */;
-    public ToolExecutionMode Mode => ToolExecutionMode.Sequential;   // 域 A：只读文件
+    public string            Name        => "query_encyclopedia";
+    public string            Description => "查百晓册：按人名或物品名检索";
+    public JsonObject        Parameters  => /* JSON Schema：{ name: string } */;
 
-    public async ValueTask<ToolResult> ExecuteAsync(
-        IToolContext ctx, JsonNode args, CancellationToken ct)
+    // 副作用声明：只读 = None（框架不预写、不隔离）。默认 Idempotent（D-183）
+    public SideEffectKind    SideEffect  => SideEffectKind.None;
+
+    // 默认 Sequential（D-118，与 pi 相反）。域 A 只读工具可声明 Parallel
+    public ToolExecutionMode ExecutionMode => ToolExecutionMode.Sequential;
+
+    // 可选：schema 校验前的一道加工（剥未声明字段等）。null = 不加工
+    public JsonNode? PrepareArguments(JsonObject raw) => null;
+
+    public async Task<AgentToolResult> ExecuteAsync(
+        ToolInvocation invocation, IToolContext ctx, CancellationToken ct)
     {
-        var name = args["name"]!.GetValue<string>();
+        // invocation.Arguments 已净化、已校验（D-192）
+        var name = invocation.Arguments["name"]!.GetValue<string>();
         var text = await File.ReadAllTextAsync(Path.Combine(_root, "baixiao", $"{name}.md"), ct);
-        return ToolResult.Text(text);
+        return new AgentToolResult
+        {
+            Content = new ContentBlock[] { new TextContent { Text = text } },
+        };
     }
 }
 ```
 
-放进 `options.Tools` 就完事。**作者只需要知道三件事**：叫什么、参数是什么、怎么执行。
+放进 `options.Tools` 就完事。**作者只需要知道四件事**：叫什么、参数是什么、副作用是哪一档、怎么执行。
+
+> **返回类型以 `24` §8.2.1 为准**：`Task<AgentToolResult>`（`Core.Tools.AgentToolResult`，6 字段，已有代码）。`Core` 目前只有 `AgentToolResult.FromError(...)` 一个工厂，**成功结果要自己 `new`**——是否在 R2 补一个作者面工厂（如 `ToolResults.Text(...)`）见 `TODO` #26。
 
 **一个必须知道的区分**（`PRINCIPLES` 六条必改第 4 条）：
 
 | 域 | 例子 | 执行位置 |
 |---|---|---|
 | **域 A** 只读 | 读文件、查数据库 | 后台线程，随便跑 |
-| **域 B** 改世界 | 给 NPC 送礼、加好感 | **必须回主线程**，且要过 Guard + 对账 |
+| **域 B** 改世界 | 给 NPC 送礼、加好感 | **必须回主线程**，且要过 Guard + 预写 + 恢复判据（`23` v2.15） |
 
 选错域的代价不是性能，是**存档被写坏**。
 
@@ -122,45 +139,58 @@ public sealed class QueryEncyclopedia : ITool
 ```csharp
 public sealed class RelationshipGuard : IExtension
 {
-    public void Register(IExtensionApi api)
+    public Task InitializeAsync(IExtensionHost host, CancellationToken ct)
     {
-        api.RegisterTool(new GiveGift(), defaultActive: true);              // ① 加能力
-        api.On(AgentSessionEventKind.ToolStarted, OnToolStarted);           // ② 挂钩子
-        api.RegisterContextSection(new RelationshipSection());              // ③ 换组装
+        host.RegisterTool(new GiveGift(), defaultActive: true);              // ① 加能力
+        host.RegisterContextSection(new RelationshipSection());              // ② 换组装
+        host.On(AgentSessionEventKind.ToolStarted, OnToolStarted);           // ③ 订阅（只观察）
+        host.OnBeforeToolCall(OnBeforeToolCall);                             // ④ 拦截（能改行为）
+        return Task.CompletedTask;
     }
 
-    private ValueTask<ToolDecision> OnToolStarted(ToolStarted e, CancellationToken ct)
-        => e.ToolName.StartsWith("give_")
-            ? _ledger.CheckAsync(e.Call, ct)                          // 决策：拦或放
-            : ValueTask.FromResult(ToolDecision.Allow);
+    public ValueTask DisposeAsync() => default;
+
+    // 订阅：无返回值，只观察
+    private void OnToolStarted(AgentSessionEvent e) { /* 记日志 */ }
+
+    // 拦截：有返回值。跑在后台线程——不许碰 Unity API（35 §六）
+    private ValueTask<BeforeToolCallResult?> OnBeforeToolCall(
+        BeforeToolCallContext ctx, CancellationToken ct)
+            => ctx.ToolCall.Name.StartsWith("give_")
+                ? _ledger.CheckAsync(ctx, ct)                        // 拦或放；理由回给模型
+                : ValueTask.FromResult<BeforeToolCallResult?>(null); // null = 放行
 }
 ```
 
-**装配侧只有两步**：`new` 出来放进 `options.Extensions`，框架在装配第 ⑤ 步替你调 `Register(api)`。
+**装配侧只有两步**：`new` 出来放进 `options.Extensions`，框架在装配第 ⑤ 步替你调 `InitializeAsync(host, ct)`。
 
-**作者永远不 `new AgentSession`，也不调 `api.Register*` 之外的框架内部方法。**
+**作者永远不 `new AgentSession`，也不调 `host.Register*` / `On` / `OnXxx` 之外的框架内部方法。**
+
+**`On` 与 `OnXxx` 不是一回事**（`35` §一）：`On(kind, handler)` 是**订阅**（无返回值，只观察）；`OnXxx(...)` 是**拦截**（有返回值，能改行为）。判据是**签名有没有返回值**，不是名字里有没有 `On`。
 
 #### 扩展能做的四件事
 
-`Register(api)` 之后，扩展手上就这四个动作。**没有第五个**——想不出该用哪个，说明这事不该由扩展做。
+`InitializeAsync` 之后，扩展手上就这四个动作。**没有第五个**——想不出该用哪个，说明这事不该由扩展做。
 
 | 动作 | 原语 | 典型用法 |
 |---|---|---|
-| **做** | `RegisterTool` | 给模型加一个工具 |
-| **拦** | `On(决策型事件, ...)` 返回决策 | 送礼前检查、压缩前否决 |
+| **做** | 8 个 `Register*` | 给模型加一个工具 / 加授权检查 / 换压缩策略 / **调重复调用阈值** |
+| **拦** | 6 个 `OnXxx` | 送礼前检查、压缩前否决、改工具结果、换推理强度 |
 | **存** | `AppendEntry(customType, data)` | 记住"上次观测到张三好感 40"（**不进上下文**） |
-| **说** | `InjectMessage(...)` | 往对话里插一句（**进上下文，转 user**） |
+| **说** | `InjectMessageAsync(...)` | 往对话里插一句（**进上下文，转 user**） |
+
+> **`customType` 的命名空间约定**（`20` §4.6.6）：**带 `.` 的是你的（`<modid>.<name>`），不带 `.` 的是框架保留的**（`tool_pending` / `tool_dispatched` / `tool_quarantine` / `model_context_snapshot` / `tool_repeat_advisory`）。你自己的 `customType` **必须带点**，否则会和框架撞名。
 
 **"存"和"说"的区别是这块最容易混的一对**：
 
-| | `AppendEntry` | `InjectMessage` |
+| | `AppendEntry` | `InjectMessageAsync` |
 |---|---|---|
 | 落成 | `custom` entry | `custom_message` entry |
 | 模型看得见 | ❌ 永不 | ✅ 下一轮就看到 |
 | 谁读 | 扩展自己在 `SessionStarted` 扫 | 模型 + UI |
 | 用途 | 我自己的记忆 | 我要让模型知道的事 |
 
-> **判据：你写的这句话，模型需要看见吗？** 需要 → `InjectMessage`；不需要（只是自己下次要用）→ `AppendEntry`。
+> **判据：你写的这句话，模型需要看见吗？** 需要 → `InjectMessageAsync`；不需要（只是自己下次要用）→ `AppendEntry`。
 
 ### L3 示例：复制一个 starter
 
@@ -325,15 +355,17 @@ bool suppressVisibleDraft = tools != null && tools.Count > 0;
 ```csharp
 // 框架提供的两步
 CompactionPlan          Plan(CompactionInput input);                              // 纯函数：告诉你"压哪些"
-Task<CompactionResult>  SummarizeAsync(CompactionPlan plan, CancellationToken ct); // 异步：你在这里干活
+Task<CompactionOutput>  SummarizeAsync(CompactionPlan plan, CancellationToken ct); // 异步：你在这里干活
 ```
+
+> **v0.5 改名（D-234）**：返回类型原写 `CompactionResult`，与框架的**压缩结果报告**（9 字段，`CompactAsync` 的返回）**同名不同形**。策略返回的 4 字段类型已改名 **`CompactionOutput`**——**字段一个不改，只改名**。理由：合并后 `SummarizeAsync` 要返回 `Status` / `Elapsed` / `ModelUsed`，而**这三个值你算不出来**（耗时框架量、模型框架选、状态框架判）。见 [`24-b`](24-b-DTO汇总.md) §二 地雷 1。
 
 **`Plan` 是纯函数** → 它告诉你「哪些 entry 要被压掉」（这是你要抢救的内容）。
 
 **`SummarizeAsync` 是异步** → 你可以在里面：
 
 ```csharp
-public async Task<CompactionResult> SummarizeAsync(CompactionPlan plan, CancellationToken ct)
+public async Task<CompactionOutput> SummarizeAsync(CompactionPlan plan, CancellationToken ct)
 {
     // ① 先抢救记忆（一次额外的 LLM 调用）
     var memories = await ExtractMemoriesAsync(plan.EntriesToCompact, ct);
@@ -486,7 +518,7 @@ private async ValueTask OnToolEnded(ToolEnded e, CancellationToken ct)
     var delta = Diff(_baseline, now);
     if (delta.Count == 0) return;                    // 没变就什么都不做
 
-    await ctx.InjectMessage(new InjectedMessage(
+    await ctx.InjectMessageAsync(new InjectedMessage(
         Text:         Format(delta),                 // "张三好感 40 → 25（触怒）"
         CustomType:   "yaolao.state-delta",
         Summarizable: false,                         // 进上下文，但不进摘要
@@ -612,7 +644,8 @@ worldstate 有一条规则："**压缩完必须恢复一次最新状态**"。它
 |---|---|---|---|
 | 1 | `InjectMessage` 不在任何 ctx 上 → **L2 无法"说"** | `18` §三之二·补二（四个 ctx 的成员对照）+ `23` 附一（`IToolContext`） | ✅ 已补 |
 | 2 | `InjectedMessage` 缺 `Summarizable` / `Display` / `TriggerTurn` | `19` A.4e（3 字段 → 7 字段） | ✅ 已补 |
-| 3 | `IExtensionApi` 无完整定义 | `18` §三之二·补二（`做 / 拦 / 存 / 说` 的完整接口） | ✅ 已补 |
+| 3 | ~~`IExtensionApi` 无完整定义~~ | `18` §三之二·补二 → **2026-12-13 移交 `35` §七**（`IExtension` 2 成员 + `IExtensionHost` **19** 成员） | ✅ 已补 |
+| 4 | **6 个 `OnXxx` 拦截点在 `IExtensionHost` 里消失**（D-199 拆接口时按"注册面"标签滤掉） | `35` §三 逐个重判 + `24` §8.3.4 补齐 | ✅ 已补（2026-12-13） |
 
 **共同形状**：和当初 `AppendEntry` 那次一样（`ANTI-PATTERNS` A-4）——**能力在文档里被反复引用，却没有任何一个 ctx 提供它**。判据：写完一个示例，把它的每一行代码对着接口表核一遍，缺的立刻补。
 

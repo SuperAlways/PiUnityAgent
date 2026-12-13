@@ -1,9 +1,9 @@
 using System;
 using System.Collections.Generic;
 using PiUnityAgent.Ai.Types;
-using PiUnityAgent.Runtime.Entries;
+using PiUnityAgent.Runtime.Probe.Entries;
 
-namespace PiUnityAgent.Runtime;
+namespace PiUnityAgent.Runtime.Probe;
 
 /// <summary>
 /// entries → messages 的投影（`20` §6「投影四步链」的最小实现）。

@@ -1,6 +1,13 @@
 # 19 · AgentSession 对外面：38 项读 + 角色接口划分（2026-11-29）
 
-> **状态**：**v5.29**。读面逐条重审完成；附录 A 角色接口（5 使用面 + 6 实现面 + 76 完整映射）；**附录 B 逐面定稿 A~I 全部完成（9 面收口）**。**对外成员 `56 → 52`**（v5.16 收 6，v5.17 补 1，v5.19 补 2，v5.21 撤 1；v5.25 只是在三面之间挪了一项）。
+> **状态**：**v5.37**。读面逐条重审完成；附录 A 角色接口（5 使用面 + 6 实现面 + 76 完整映射）；**附录 B 逐面定稿 A~I 全部完成（9 面收口）**。**对外成员 `Read 23 + Control 23 + Admin 9 = 55`**。
+> **v5.36 改动（2026-12-13，D-266，收口 `TODO` #43）**：**`RunToolAsync` 从 B.6.6 的 `IToolCatalogRead` 移到 A.4 的 Control 面「工具集」组**——它执行工具、可能写世界，按面的判据（Read = 不改任何状态）它不能留在 Read。**对外成员 54 → 55**（`Control 22 → 23`，自造 9 → 10）。**这是 A1 之后第一次改 54。**
+> **v5.35 改动（2026-12-13，A8/A9/A10 / `38`）**：① **§四 `AgentStatus.SessionKey` 的"A9 待判"注释改为已收口**（D-256，业务键是 `string`）；② **B.6.6 `RunToolAsync` 的返回类型 `ToolResult` → `AgentToolResult`**（D-263）；③ A.4a 的 `IAgentTrigger` 定义未动（`21` / `27` 的"零定义"待定已标为过期）。
+> **v5.34 改动（2026-12-13，A7 / `37`）**：**四个窄接口的三处重复定义合一** —— `IModelCatalog`（A.9 的 3 成员 vs B.6.5 的 4 成员，**取 4 成员但不是 B.6.5 那 4 个**：`GetAvailableAsync` 取代 `GetThinkingLevels`）、`ICredentialStore`（A.5b 同步 vs A.9 异步，**取异步 + `modelId` 参数 + `ProbeResult`**）、`IModelCatalogAdmin`（A.5b 4 成员 vs A.9 3 成员，**取 4 成员**，`UpsertCustomModel` 必需）。**A.9 那一份已删**（顺手修掉它"没开围栏就闭合"的格式 bug）；**B.6.5 的 `IModelCatalog` 改为指针**。`getAvailableThinkingLevels` 的对账行改回 `GetAvailableThinkingLevels()`（`TODO` #8 已判）。**本轮含一处自我推翻**：上一轮判"B.6.5 的 4 成员版是对的"——错，见 B.6.5 的 v5.34 说明。**54 / 24 事件 / 11 entry 不变。**
+> **v5.33 变化（2026-12-13，A6 / `24-b`）**：**① `AgentStatus` 四处定义合一**——本文原有四处（§四 / B.6.3 / B.6.4 / B.6.5）互相冲突，**已统一到 §四**（D-236）：`ContextTokens` `int`→`int?`、`ContextBudget`→`ContextWindow`、补 `ContextPercent` / `HasPendingCommandOutput`（存值 27→29）；**附录 B 三处改为指针**（只留推导过程，不再给 `record`）。**② `CompactionResult` 拆名**（D-234）：`ICompactionStrategy.SummarizeAsync` 的返回改 **`CompactionOutput`**（原与 `CompactAsync` 的 9 字段结果报告同名不同形）。**③ 字段名统一**（D-235）：`CompactionEntryId` → `SummaryEntryId`（对齐 `21` §4.2）。**④ `HistoryQuery.Kinds` 行内注释修正**（`null = 全部` → 除 `Custom` 以外的全部，对齐 v5.32）。**成员数不变（54）。** 冻结形状见 [`24-b-DTO汇总.md`](24-b-DTO汇总.md)。
+> **v5.32 变化（2026-12-13）**：**`GetRecentEntries` / `HistoryQuery.Kinds` 的语义收口**——`kinds = null` 是**除 `Custom` 以外的全部**，`custom` entry 默认不返回、显式含 `EntryKind.Custom` 才返回。此前 `20` §八（"只有它的扩展能读"）与本文的 `kinds = null`（全部）**口径不一致**；R17 的 `model_context_snapshot` 需要一条读路径（`36` §4.5）。**成员数不变（54）。**
+> **v5.31 变化（2026-12-13）**：**`IExtensionApi` → `IExtensionHost` 改名同步**（4 处：使用面清单 / ctx 有效期表 / 装配图 / 自定义扩展事件的待定行）。名字与形状按 D-199 + `35` §七；成员数不变。
+> **v5.30 变化（2026-12-13）**：**Admin 8 → 9，新增 `ResolveQuarantineAsync`**——`23` 的写保护块按 D-183~D-186 重写后，"不确定的写"需要一个**由人裁决**的入口，否则"暂停后续 `Accumulative` 写"就是死锁。同步：§四 `PendingWriteCount` 的语义（journal → 未决 `tool_pending`）、A.5 成员表、合计行。**总 53 → 54。**
 > **v5.29 变化**：**A.9b 修正**——`Status` 原挂在 `_facts`（R1）上，错，它是运行态（`Phase`/`TurnIndex`/`RetryAttempt`）属 R2；`_events`（R2 协作者）改名 `_session`，因它职责不止事件（还有状态、队列、runner、压缩、重试、预热）。**每个成员的准确层归属见 `24` §三–§五。**
 > **v5.28 变化**：① 补 **A.4a `IAgentTrigger` 定义**（此前后被引用 6 处、零定义——同 `AppendEntry` 那次的病）；② **更正 `IPiUnityHost` 与 `ISessionHost` 混用**：`GetOrCreateSessionAsync` / `DeleteAsync` / `CloseAllAsync` 属于 `ISessionHost`（`18` 定义），`IPiUnityHost` 只管四样环境能力。原表把建会话记在 `IPiUnityHost` 上是错的——混成一个接口等于让 R2 依赖 Host 实现细节。成员数不变。
 > **v5.27 变化**：**事件类型正名 `AgentEvent → AgentSessionEvent`、`AgentEventKind → AgentSessionEventKind`**（`Subscribe` 签名 + `HasExtensionHandlers` + 崩溃通知两处）。**起因**：`Core` 里已有 `PiUnityAgent.Core.Agent.AgentEvent`（pi-agent-core 的 10 种，实打实有代码），Runtime 的 22 种同名会让 mod 作者 `using` 两个命名空间直接撞；pi 原名本来就是分开的（`AgentEvent` / `AgentSessionEvent`），**是我们合并错的**。详见 `27` §8.2。成员数不变（`Read 23 + Control 22 + Admin 8 = 53`）。
@@ -72,7 +79,7 @@ pi 的成员建立在「单线程、进程内、可直接读字段」上。我�
 | 听 | 1 | `Subscribe`（归 Read） | — |
 | **新 · H 检查点** | **0** | **2 查询 + 1 派生** | pi 无此概念（`navigateTree` 是换位置，不是断段） |
 | **新 · I 健康** | **0** | **2 查询 + 2 record** | pi 无此面（进程死了人就知道，不需要“还活着吗”） |
-| **合计** | **76** | **Read 23 + Control 22 + Admin 8 = 53** | pi 派生 48 + 自造 8（H 2 · I 2 · `GetQueued` · `ListAvailableModels` · `SetGenerationParams` · `InjectMessageAsync`）− 覆盖 6（v5.16）——**明细以 A.3/A.4/A.5 三张表为准** |
+| **合计** | **76** | **Read 23 + Control 23 + Admin 9 = 55** | pi 派生 48 + 自造 10（H 2 · I 2 · `GetQueued` · `ListAvailableModels` · `SetGenerationParams` · `InjectMessageAsync` · **`ResolveQuarantineAsync`** · **`RunToolAsync`**）− 覆盖 6（v5.16）——**明细以 A.3/A.4/A.5 三张表为准** |
 
 **读面 38 项 → 20 个 pi 派生成员**（1 快照 + 1 列表 + 4 值 + 11 查询 + 1 订阅 + 2 窄接口）；处置是 **砍 5 项 + 8 项改形态**，不是砍 13。再加 H/I 自造 4 + `GetQueued` + `ListAvailableModels` = **26**。
 
@@ -163,9 +170,19 @@ pi 的成员建立在「单线程、进程内、可直接读字段」上。我�
 
 ---
 
-## 四、`AgentStatus`：27 个存值 + 3 个派生
+## 四、`AgentStatus`：29 个存值 + 3 个派生（**唯一权威**）
 
-> **v5.6 重数。** “17 字段”是 v3 的数；B 面（`IsCompacting` / `IsRetrying`）、C 面（`QueuePolicy` / `ModelScope` / `LastUsedModel`）、命令面（`IsCommandRunning`）陆续加进来，一直没有统一登记。这里一次列全，以后只认这一份。
+> **v5.33 重数与裁决（A6 / D-236）。** 本文原有**四处** `AgentStatus` 定义（§四 / B.6.3 / B.6.4 / B.6.5），**互相冲突**。已按"谁的论证更硬"裁决，**附录 B 三处改为指针**（只留推导过程，不再给 `record`），**本节是唯一形状来源**。
+>
+> **相对 v5.6 的四处改动**：
+> ① `ContextTokens`：`int` → **`int?`**（B.6.3 已定决策 1 + pi 的 `getContextUsage()` 压缩后返回 `null`——"不知道就说不知道"）；
+> ② `ContextBudget` → **`ContextWindow`**（与 `ContextUsage` record 的字段名统一，两个名字原本指同一个东西）；
+> ③ **补 `ContextPercent`**（B.6.3 的"Status 3 字段"之一，v5.6 漏抄）；
+> ④ **补 `HasPendingCommandOutput`**（B.6.4 明确"替 `hasPendingBashMessages`"，v5.6 漏抄）。
+>
+> **两处保持 v5.6**：`ActiveToolNames`（附录 B.6.4 的 `ActiveToolCalls` 是 pi `state.pendingToolCalls` 的推导残留）、`IsIdle` 含 `!HasUnresolvedQuarantine`（`23` §七 要求有未裁决隔离时不算空闲；B.6.4 那版是 v5.6 之前的）。
+>
+> **存值 27 → 31**。v5.37 核准：`ContextPercent` / `HasPendingCommandOutput` 是 v5.33 补的两个确证漏抄；`ResourceErrorCount`（`int`，B.6.7 已定决策 3）是第三个。**代码块实际数 = 31**——此前标题写"29"、`24-b` 写"29 或 30"，**两处都比各自列出的少 1**（漏数是「三个计数」那组实际有 4 个字段：`PendingMessageCount` / `PendingInjectedCount` / `PendingWriteCount` / `UnresolvedQuarantineCount`）。**冻结形状见 [`24-b`](24-b-DTO汇总.md) §3.4。**
 
 ```csharp
 public sealed record AgentStatus
@@ -178,9 +195,11 @@ public sealed record AgentStatus
     public string?       CurrentTool         { get; init; }
     public int           RetryAttempt        { get; init; }
     public string?       LastError           { get; init; }
+    public bool          IsCommandRunning    { get; init; }      // 斜杠命令 handler 正在跑（非 bash）
+    public bool          HasPendingCommandOutput { get; init; }  // v5.33 补（B.6.4 漏抄；替 pi 的 hasPendingBashMessages）
 
     // —— 身份（A 面）——
-    public required string SessionKey        { get; init; }
+    public required string SessionKey        { get; init; }   // ✅ A9 已收口（D-256）：业务键是 string；08 的 struct 已更名 StorageKey
     public long          WorldGeneration     { get; init; }
 
     // —— 模型与配置（C 面）——
@@ -194,12 +213,13 @@ public sealed record AgentStatus
     public bool          AutoRetryEnabled      { get; init; }
 
     // —— 上下文与成本（E 面）——
-    public int           ContextTokens       { get; init; }
-    public int           ContextBudget       { get; init; }
+    public int?          ContextTokens       { get; init; }   // v5.33：int → int?（null = 未知：压缩后 / 首次响应前）
+    public int           ContextWindow       { get; init; }   // v5.33 改名：ContextBudget → ContextWindow
+    public int?          ContextPercent      { get; init; }   // v5.33 补：0–100
 
     // —— 工具与命令（F 面）——
     public IReadOnlyList<string> ActiveToolNames { get; init; }  // 字符串副本，不含工具对象
-    public bool          IsCommandRunning    { get; init; }      // 斜杠命令 handler 正在跑（非 bash）
+    public int           ResourceErrorCount  { get; init; }   // v5.37 补（B.6.7 已定决策 3 有论证，§四 漏抄）：资源加载失败的条数
 
     // —— 健康（I 面）——
     public long          LastHeartbeatTicks  { get; init; }
@@ -209,10 +229,11 @@ public sealed record AgentStatus
     // —— 三个计数（派生谓词的输入，也是 UI 直接要的数字）——
     public int           PendingMessageCount       { get; init; }   // 三类之和：steer + followUp + 等待注入
     public int           PendingInjectedCount      { get; init; }   // 其中"已注入、等下一轮进上下文"的那部分
-    public int           PendingWriteCount         { get; init; }   // journal 里“可能已写”的条数
-    public int           UnresolvedQuarantineCount { get; init; }   // 未裁决的隔离
+    public int           PendingWriteCount         { get; init; }   // 未决的 Accumulative 写：有 tool_pending 无 tool_result（23 §四）
+    public int           UnresolvedQuarantineCount { get; init; }   // 未裁决的隔离：有 tool_quarantine 无 tool_result（23 §七）
 
     // —— 派生 · 不存字段 ——
+    public bool IsStreaming   => Phase == AgentPhase.Streaming;
     public bool IsIdle        => Phase == AgentPhase.Idle && !IsCompacting && !IsRetrying
                               && PendingMessageCount == 0 && !HasUnresolvedQuarantine;
     public bool HasUnresolvedQuarantine => UnresolvedQuarantineCount > 0;
@@ -404,7 +425,7 @@ IReadOnlyList<AgentMessage> Messages => Volatile.Read(ref _published);
 | `AgentStatus` 发布频率的精确时机 | `23` |
 | `ContextUsage.ByKind` 分段口径 | `20` |
 | `HistoryQuery` 的游标格式（entryId 还是序号） | `20` |
-| 自定义扩展事件（`IExtensionApi.Emit`）要不要开 | `23` |
+| 自定义扩展事件（~~`IExtensionApi.Emit`~~）要不要开 | `23` |
 
 ---
 
@@ -445,7 +466,7 @@ IReadOnlyList<AgentMessage> Messages => Volatile.Read(ref _published);
   IAgentSessionRead       看：快照 / 消息 / 查询 / 订阅
   IAgentSessionControl    驱动：跑、停、换模型、压缩、排队
   IAgentSessionAdmin      管：注册扩展、重载资源、导出、诊断、销毁
-  IExtensionApi           注册（只在 Register 期间可见）
+  IExtensionHost          注册 / 订阅 / 拦截 / 原语（只在 InitializeAsync 期间可见）
 
 实现面（mod 给框架实现）
   ITool                   一个工具
@@ -543,7 +564,9 @@ public interface IAgentSessionRead
 
 > 这三条确定在 `subscribe` 的签名之外——签名早就定了，**只是当时没定“在哪个线程、什么时候”**。
 
-## A.4 `IAgentSessionControl`（22 个成员）
+## A.4 `IAgentSessionControl`（23 个成员）
+
+> **v5.36：`22 → 23`**——补 **`RunToolAsync`**（D-266，收口 `TODO` #43）。它原在 B.6.6 的 `IToolCatalogRead` 里，**面归属错了**：它执行工具（可能写世界），按 `24` 的面判据（"Read = 不改任何状态"）必须在 Control。`hidden` 工具的"程序直接调用"能力**无替代**（`IToolContext.ExecuteToolAsync` 是工具内嵌套，不是会话级入口）。
 
 > **v5.17：`19 → 20`**——补 `SetActiveTools`。`18` v3.5 删掉了 `Face` 字段（那是**策略**写进 options），工具集变更回到 pi 的方式：给一个能力，由扩展在运行时调。这一条是 A-6 的配套。
 >
@@ -563,6 +586,11 @@ public interface IAgentSessionControl
     // 工具集（同步生效：下一次请求前写一条 SystemMessage.ToolsAdded/Removed）
     // 传的是工具名；未注册的名字被忽略并产一条 diagnostic
     IReadOnlyList<string> SetActiveTools(IReadOnlyList<string> names);   // 返回实际生效的集合
+
+    // 直接执行一个工具，不过模型（D-266，v5.36）。补 pi 的 hidden 语义：不发给模型但能被程序调用。
+    // 两条硬约束：① 必须走 Guard（不能绕过写保护）；② 不进对话历史（只产生 tool_execution_* 事件）。
+    // 真实场景：UI 点"一键送礼" / 过月先跑一个固定工具 / 调试手动触发。
+    Task<AgentToolResult> RunToolAsync(string name, JsonNode args, CancellationToken ct);
 
     // 模型与推理（同步投递：走控制队列，轮次边界生效；见 23 §控制队列）
     ModelChangeOutcome SetModel(ModelRef model);
@@ -732,9 +760,18 @@ public enum CompactionStatus
     Failed             // 模型调用失败 / 摘要超时
 }
 
+/// <summary>压缩完成后的"结果报告"——CompactAsync 的返回 + CompactionEnded 事件 payload。</summary>
+/// <remarks>
+/// **v5.33 拆名（D-234）**：策略返回的 4 字段类型原也叫 `CompactionResult`（`24` §8.2.3），
+/// 与本类型**同名不同形**。已改名 `CompactionOutput`。**本类型只给框架用**——
+/// `Status` / `Elapsed` / `ModelUsed` 三个值策略自己算不出来，不能让 mod 填。
+/// **v5.33 字段名统一（D-235）**：第 2 个字段 `CompactionEntryId` → `SummaryEntryId`
+/// （`21` §4.2 的 `CompactionEnded` 行用的就是后者，且语义更准：它是"摘要那条 entry 的 id"）。
+/// **`FirstKeptEntryId`（切点）不参与这个统一**——它与"摘要 entry 的 id"是两个不同的 id。
+/// </remarks>
 public sealed record CompactionResult(
     CompactionStatus Status,
-    string?          CompactionEntryId,
+    string?          SummaryEntryId,      // v5.33 改名（原 CompactionEntryId）
     int              TokensBefore,
     int              TokensAfter,
     int              EntriesSummarized,
@@ -752,7 +789,7 @@ public sealed record NavigateOptions(
 public interface ICompactionStrategy
 {
     CompactionPlan          Plan(CompactionInput input);                              // 纯函数，可单测
-    Task<CompactionResult>  SummarizeAsync(CompactionPlan plan, CancellationToken ct); // 调模型
+    Task<CompactionOutput>  SummarizeAsync(CompactionPlan plan, CancellationToken ct); // 调模型；v5.33：CompactionResult → CompactionOutput（D-234）
 }
 ```
 
@@ -978,7 +1015,7 @@ IReadOnlyList<CustomEntrySnapshot> GetCustomEntries(
 
 **读法**：`GetCustomEntries("yaolao.state-baseline", 1)` 取最后一条 → 反序列化 → 就是上次的基线。**后来者覆盖前者**，不做增量（append-only 下没有“改”）。
 
-## A.5 `IAgentSessionAdmin`（8 个成员）
+## A.5 `IAgentSessionAdmin`（9 个成员）
 
 ```csharp
 public interface IAgentSessionAdmin
@@ -991,6 +1028,11 @@ public interface IAgentSessionAdmin
     Task<string>       ExportJsonlAsync(string? outputPath, CancellationToken ct);  // 当前分支；要求空闲
     Task<Diagnostics>  BuildDiagnosticsAsync(CancellationToken ct);      // 本地排障，含脱敏，不上传
 
+    // v5.30 新增：隔离裁决（23 §七）。补一条 tool_result + 解除"暂停后续 Accumulative 写"。
+    // Retry 只能由人点——"再写一次"是框架唯一不敢自动做的事。建议要求空闲。
+    Task ResolveQuarantineAsync(
+        string inputId, QuarantineVerdict verdict, string? note, CancellationToken ct);
+
     ICredentialStore   Credentials { get; }                              // 写 key、查状态、测连通
     IModelCatalogAdmin ModelCatalogAdmin { get; }                        // 自定义 provider
 
@@ -1001,30 +1043,34 @@ public interface IAgentSessionAdmin
 
 ### A.5b 两个窄接口：凭据与目录管理
 
+> **v5.34（A7 合一）**：本节原本是 `ICredentialStore` / `IModelCatalogAdmin` 的**第一份**定义，与 A.9 的第二份冲突（异步性 / 方法名 / `TestAsync` 的参数个数 / 返回类型全不同）。**已按 [`37-四个窄接口`](37-四个窄接口.md) §五 / §六 合一**（D-244 / D-245）——**A.9 那一份已删**。
+
 ```csharp
-public interface ICredentialStore            // 管理面：能读状态、能写 key、能测连通
+public interface ICredentialStore            // 管理面：能查状态、能写 key、能测连通。读不到明文。
 {
-    CredentialStatus GetStatus(string provider);        // 配了没 / 类型 / 上次探测结果
-    Task             SetKeyAsync(string provider, string apiKey, CancellationToken ct);
-    Task             ClearKeyAsync(string provider, CancellationToken ct);
-    Task<ProbeResult> TestAsync(string provider, CancellationToken ct);  // ⚠️ 真发一次小请求，会花钱
+    Task<CredentialStatus> GetStatusAsync(string providerId, CancellationToken ct);
+    Task                   SetApiKeyAsync(string providerId, string apiKey, CancellationToken ct);
+    Task                   ClearApiKeyAsync(string providerId, CancellationToken ct);
+    Task<ProbeResult>      TestAsync(string providerId, string? modelId, CancellationToken ct);  // ⚠️ 真发一次小请求，会花钱
 }
 
 public interface IModelCatalogAdmin          // 管理面：自定义 provider / 模型 / 刷新
 {
-    void UpsertCustomProvider(CustomProvider p);          // baseUrl + 认证方式（Bearer / x-api-key）
-    void UpsertCustomModel(string provider, ModelInfo m); // 补能力元数据（context / thinking / 价格）
-    bool RemoveCustom(string provider, string modelId);
-    Task RefreshModelsAsync(string provider, CancellationToken ct);  // 联网 GET {baseUrl}/models，失败不抛
+    void UpsertCustomProvider(CustomProvider provider);           // baseUrl + 认证方式（Bearer / ApiKeyHeader / None）
+    void UpsertCustomModel(string providerId, ModelInfo model);   // 补能力元数据（context / thinking / 价格）
+    bool RemoveCustom(string providerId, string? modelId);        // modelId = null → 删整个 provider
+    Task RefreshModelsAsync(string? providerId, CancellationToken ct);  // 联网 GET {baseUrl}/models，失败不抛
 }
 
 public sealed record CredentialStatus(
-    bool          Configured,
-    AuthKind      Kind,            // None / ApiKey / OAuth
-    ProbeResult?  LastProbe);      // 上次 TestAsync 的结果，可为空
+    bool         Configured,
+    AuthKind     Kind,            // None / ApiKey / OAuth
+    ProbeResult? LastProbe);      // 上次 TestAsync 的结果，可为空
 
 public sealed record ProbeResult(bool Ok, int? HttpStatus, string? Message);
 ```
+
+**`CustomProvider` / `AuthScheme` / `AuthKind` 的形状见 `37` §五 / §六。** `AuthKind` 是 3 值（含 `None`），与 `Ai` 的 `AuthType`（2 值）**是两个独立类型，不做别名**——`Ai` 的"没配"是 `CheckAuthAsync` 返回 `null`，Runtime 要一个可序列化的值。
 
 **三条边界**：
 
@@ -1092,7 +1138,7 @@ public sealed record ProbeResult(bool Ok, int? HttpStatus, string? Message);
 | **新 · H 检查点** | **0** | **v5.21 撤回**：曾经的 `GetAnchorsAsync` / `GetAnchorAsync` / `CanAnchor` / `CheckpointId` 全部外置为示例扩展 `Checkpoints`——pi 的 `LabelEntry` + `NavigateTreeAsync` 已经够（§B.6.9） |
 | **新 · I 健康** | **0** | Read：`GetHealthAsync` / `GetCrashesAsync`。**pi 无此面**——`crash-log` 可供借鉴（限额 / 过期 / `notified`），但“存活判定”无参照：pi 的终端不动就是死了，我们的画面在动 |
 
-**合计**：Read 23 + Control 22 + Admin 8 = **53 个对外成员**（pi 派生 48 + 自造 8 − 覆盖 6 + 补 3 − 撤 1 + 补 1）。v5.26 新增 `GetRecentEntries`（UI 原料入口）。
+**合计**：Read 23 + Control 23 + Admin 9 = **55 个对外成员**（pi 派生 48 + 自造 10 − 覆盖 6 + 补 3 − 撤 1 + 补 1）。v5.26 新增 `GetRecentEntries`（UI 原料入口）；v5.30 新增 `ResolveQuarantineAsync`（隔离裁决，`23` §七）；**v5.36 新增 `RunToolAsync`（`hidden` 工具的程序调用入口，D-266）**。
 
 **本表只记“这一组 pi 的方法去了哪个面”，不记成员清单**——成员以 A.3 / A.4 / A.5 三张表为准。上一版把成员名抄在这里，结果改了附录没回填，出现过 9 处矛盾（v5.6 的教训）。
 
@@ -1116,10 +1162,10 @@ public sealed record ProbeResult(bool Ok, int? HttpStatus, string? Message);
 |---|---|---|---|
 | `ISessionHost` | `Awake` 里 | `GetOrCreateSessionAsync` / `DeleteAsync` / `CloseAllAsync` | 任何 session 内部 |
 | `IPiUnityHost` | 由 Host 层构造，传给 `ISessionHost` | 四样环境能力（Files / Transport / MainThread / Snapshot） | 会话、投影、事件 |
-| `IExtensionApi` | **只在 `Register` 期间** | 注册类 + 存 + 说 | 谁调它、何时调 |
+| `IExtensionHost` | **只在 `InitializeAsync` 期间** | 注册类 + 订阅 + 拦截 + 存 + 说 + `Status`（`35` §七） | 谁调它、何时调 |
 | `IToolContext` | 只在这次工具调用 | 存 + 说 + `Documents` + `RecentMessages` + **`ExecuteToolAsync`** | 会话文件、`RunAsync` |
 | `CommandContext` | 只在这次命令执行 | 存 + 说 + `Reply` | `RunAsync`（防重入） |
-| 钩子参数 | 只在这次回调 | 存 + 说 + `Status` | — |
+| 拦截点参数 | 只在这次回调 | 存 + 说 + `Status` | — |
 
 > **2026-12-04 更正**：原表把 `IPiUnityHost` 写成“`Awake` 里拿到、有 `GetOrCreateSessionAsync`”——**错了**。`IPiUnityHost` 是四样环境能力（`15` §二），**不管会话**；建/取/删会话的是 `ISessionHost`（`18` 补的定义）。两个接口分开，是因为前者由 Host 层实现、后者由 Runtime 实现，混成一个就是“R2 依赖 Host 实现细节”。
 
@@ -1161,36 +1207,13 @@ public sealed record ProbeResult(bool Ok, int? HttpStatus, string? Message);
 | **框架** | 43 家静态目录；凭据存储（只给"配了没"，不给明文）；模型解析；连接测试；自定义 provider 注册 |
 | **mod** | 设置面板 UI（厂商下拉、key 输入、模型下拉、测试按钮、保存）；多 key 切换策略；自定义 provider 表单 |
 
-```csharp
-public interface IModelCatalog
-{
-    IReadOnlyList<ProviderInfo> Providers { get; }
-    Task<IReadOnlyList<ModelInfo>> GetModelsAsync(string providerId, CancellationToken ct);
-    ModelInfo? Resolve(ModelRef model);
-    // 没有 SupportsThinking(ModelRef)：答案在 ModelInfo.SupportsThinking 字段里
-    // GetModelsAsync 会同时列出物理模型与扩展注册的虚拟模型，用 IsVirtual 区分
-}
+> **⚠️ v5.34（本节不再给四个窄接口的定义）**：本节原本有 `IModelCatalog`（3 成员）/ `ModelInfo` / `ProviderInfo` / `ICredentialStore` / `IModelCatalogAdmin` 五个定义，**且与 A.5b / B.6.5 的版本互相冲突**（A7 对账发现三个接口各有两份）。**已统一到 [`37-四个窄接口`](37-四个窄接口.md)**（D-242 / D-244 / D-245）。
+>
+> **本节保留的是推导过程**：pi 的四层目录（静态 / 动态刷新 / 用户自定义 / 凭据）、43 家 provider 的事实、框架与 mod 的分工、下面三条设计约束。**实现期只看 `37`**。
+>
+> **A7 顺手修掉一处格式 bug**：本节原本 L1232 起有一段**没有开围栏就闭合**的代码（`ICredentialStore` / `IModelCatalogAdmin`），已随重复定义一并删除。
 
-/// <summary>模型静态元数据。全是编译期常量或用户配置，不含凭据。</summary>
-public sealed record ModelInfo(
-    ModelRef      Ref,
-    string        DisplayName,
-    int           ContextWindow,        // 虚拟模型：首轮用定义值，之后用物理模型的
-    int           MaxOutputTokens,
-    bool          SupportsThinking,     // ← pi 的 model.reasoning
-    bool          SupportsTools,
-    bool          IsVirtual,            // ← 这个条目要经过 route 才能发请求（v5.22）
-    ModelPricing? Pricing);             // 可空：自定义模型常常不知道价
-
-/// <summary>目录里的厂商条目。凭据状态不在这里（要去 ICredentialStore 查）。</summary>
-public sealed record ProviderInfo(
-    string Name,
-    string DisplayName,
-    string? DefaultBaseUrl,
-    bool   IsCustom);
-```
-
-**三条设计约束**：
+**三条设计约束**（`37` §三 / §五 沿用）：
 
 | 约束 | 理由 |
 |---|---|
@@ -1198,25 +1221,9 @@ public sealed record ProviderInfo(
 | **能力用**字段**，不用方法** | “支不支持思考”是静态事实，读一次就够。方法会让调用方以为它是可变的 |
 | **`Pricing` 可空** | 用户自定义模型（LM Studio / Ollama）通常没有价格，强行必填会逼作者填假数据 |
 
-public interface ICredentialStore
-{
-    Task<CredentialStatus> GetStatusAsync(string providerId, CancellationToken ct);   // Configured + Source
-    Task SetApiKeyAsync(string providerId, string apiKey, CancellationToken ct);
-    Task RemoveAsync(string providerId, CancellationToken ct);
-    Task<TestResult> TestAsync(string providerId, string? modelId, CancellationToken ct);
-}
-
-public interface IModelCatalogAdmin
-{
-    Task RegisterCustomProviderAsync(CustomProviderDefinition def, CancellationToken ct);
-    Task RemoveCustomProviderAsync(string providerId, CancellationToken ct);
-    Task RefreshAsync(string? providerId, CancellationToken ct);   // 可选联网刷新
-}
-```
-
 **mod 侧的设置面板约 200 行**：厂商下拉 → 查状态 → 填 key → 拿模型列表 → 测试 → 切换。**零业务逻辑**。
 
-**已知代价**：模型目录会过期（新模型发版才进 DLL）。对策三条——跟随 pi 发版重新生成（必做）、用户自定义覆盖（必做）、可选联网刷新（第二期，接口留位）。
+**已知代价**：模型目录会过期（新模型发版才进 DLL）。对策三条——跟随 pi 发版重新生成（必做）、用户自定义覆盖（必做）、可选联网刷新（`37` §六 的 `RefreshModelsAsync`，接口已定，实现可第二期）。
 
 ### A.9b `AgentSession` 是什么形状（补定义）
 
@@ -1225,7 +1232,7 @@ public interface IModelCatalogAdmin
 ```csharp
 public sealed class AgentSession : IAgentSessionRead, IAgentSessionControl, IAgentSessionAdmin
 {
-    // 53 个成员全部转发，自身不实现任何逻辑。
+    // 55 个成员全部转发，自身不实现任何逻辑。
     // 内部只有三个协作者——这三个正好就是三层（24 §2.3）：
     private readonly Facts     _facts;      // R1：store / index / projector / export
     private readonly Session   _session;    // R2：state / queue / dispatch / runner /
@@ -1264,9 +1271,9 @@ public sealed class AgentSession : IAgentSessionRead, IAgentSessionControl, IAge
                     │  ├ IAgentSessionControl  │◄── 业务层注入这个
                     │  └ IAgentSessionAdmin    │◄── 设置/调试注入这个
                     └────────────┬─────────────┘
-                                 │ Register(api)
+                                 │ InitializeAsync(host, ct)
                     ┌────────────▼─────────────┐
-   mod 扩展实现 ────►│  IExtensionApi           │  只在注册期间可见
+   mod 扩展实现 ────►│  IExtensionHost          │  只在初始化期间可见
                     └──────────────────────────┘
 
    mod 实现、框架调用：
@@ -1493,13 +1500,21 @@ public sealed record ForkPoint(
     string EntryId, string Text, DateTimeOffset Timestamp, int TurnIndex,
     int DiscardedCount);                    // 从这一点分叉会丢掉多少条
 
+**`GetRecentEntries` / `HistoryQuery.Kinds` 的语义（v5.32 收口，`20` §4.6.7）**：`kinds = null` = **除 `Custom` 以外的全部**；**`custom` entry 默认不返回**，显式传 `kinds` 含 `EntryKind.Custom` 才返回。
+
+| 为什么默认不返回 | 为什么不是"完全不可读" |
+|---|---|
+| `custom` 是扩展的抽屉（`20` §八：模型 ❌ / 原料 ❌ / 只有它的扩展能读），默认暴露给所有人既吵又越界 | **R17 的 `model_context_snapshot` 需要一条读路径**——玩家报"NPC 说了句怪话"时，开发者要能查到当时模型看到了什么（`36` §4.5） |
+
+**`Subscribe` 的 `kinds = null` 是全部**（事件不是抽屉，没有隐私问题）。
+
 public sealed record HistoryQuery(
     string? Cursor = null,                  // entryId（append-only 的天然键）
     int Limit = 50,                         // ← 每页多少条，由调用方定
     HistoryDirection Direction = Backward,
     string? SearchText = null,
-    IReadOnlySet<ChatRole>? Roles = null,   // 只对 message 生效
-    IReadOnlySet<EntryKind>? Kinds = null); // ← 只取哪几类 entry（null = 全部）
+    IReadOnlySet<MessageRole>? Roles = null, // 只对 message 生效（v5.37：原写 ChatRole，与 MessageRole 同形不同名，已合一）
+    IReadOnlySet<EntryKind>? Kinds = null); // ← 只取哪几类 entry（v5.33 改注：null = **除 Custom 以外的全部**；见上面 v5.32 收口）
 
 public sealed record HistoryPage(
     IReadOnlyList<SessionEntry> Items,      // **原料**，不是投好的 UI 项（v5.26）
@@ -1561,17 +1576,12 @@ public enum EntryKind
 | `getContextUsage` | 改 | `AgentStatus` 3 字段 + 明细查询 | 高频数进快照，分段按需 |
 | `getSessionStats` | 留，改 async + **只算当前分支** | `GetSessionStatsAsync()` | 遍历几千条不能在主线程；pi 遍历全部 entries 会统计到被放弃的分支 |
 
-**接口**：
+> **⚠️ v5.33（本节不再给 `AgentStatus` 的 record 定义）**：本节原本有一个**片段**（只写 E 面 3 个字段）。A6 对账发现 `AgentStatus` 在本文有**四处**定义且互相冲突（§四 / B.6.3 / B.6.4 / B.6.5），**已统一到 §四**（D-236）。本节原来的片段**论证更硬的两项已被 §四 吸收**：`ContextTokens` 用 `int?`（本节"已定决策 1"）、字段名 `ContextWindow`（与下面的 `ContextUsage` 统一）；`ContextPercent` 也已补进 §四。
+> **实现期只看 §四 那一份。** 本节保留的是**推导过程**（pi 的 3 项 → 我们的 4 项），不是形状来源。
+
+**E 面在 `AgentStatus` 里的三个字段**（形状见 §四）：`int? ContextTokens`（null = 未知）/ `int ContextWindow` / `int? ContextPercent`（0–100）。
 
 ```csharp
-public sealed record AgentStatus
-{
-    // … B 面字段
-    int? ContextTokens  { get; init; }   // null = 未知（压缩后 / 首次响应前）
-    int  ContextWindow  { get; init; }
-    int? ContextPercent { get; init; }   // 0–100
-}
-
 public interface IContextRead
 {
     Task<ContextUsage>  GetContextUsageAsync(CancellationToken ct);   // 带分段明细
@@ -1662,26 +1672,14 @@ public enum AgentPhase
     Idle, Thinking, Streaming, ToolRunning,
     WaitingMainThread,   // 工具已编组到主线程等结果
 }
-
-public sealed record AgentStatus
-{
-    AgentPhase Phase { get; init; }
-
-    bool IsCompacting { get; init; }            // 旁路，可与任何 Phase 并存
-    bool IsRetrying   { get; init; }
-    int  RetryAttempt { get; init; }
-
-    int  PendingMessageCount     { get; init; }
-    bool IsCommandRunning        { get; init; }   // 替 isBashRunning
-    bool HasPendingCommandOutput { get; init; }   // 替 hasPendingBashMessages
-
-    IReadOnlyList<string> ActiveToolCalls { get; init; }   // 替 state.pendingToolCalls
-
-    public bool IsStreaming => Phase == AgentPhase.Streaming;
-    public bool IsIdle      => Phase == AgentPhase.Idle
-                            && !IsCompacting && !IsRetrying && PendingMessageCount == 0;
-}
 ```
+
+> **⚠️ v5.33（本节不再给 `AgentStatus` 的 record 定义）**：本节原本有一个**片段**（只写 B 面 7 字段 + 2 派生）。A6 对账发现 `AgentStatus` 在本文有**四处**定义且互相冲突（§四 / B.6.3 / B.6.4 / B.6.5），**已统一到 §四**（D-236）。
+> **本节片段与 §四 的三处冲突，已按"谁的论证更硬"裁决**：
+> ① **`HasPendingCommandOutput` 补进 §四**（本节明确"替 `hasPendingBashMessages`"，§四 漏抄 → 补）；
+> ② **`ActiveToolCalls` → `ActiveToolNames`**（本节这个名来自 pi 的 `state.pendingToolCalls`，是推导残留；§四 + B.6.6 的"已定决策"都写 `ActiveToolNames`）；
+> ③ **`IsIdle` 的派生条件以 §四 为准**（多一项 `!HasUnresolvedQuarantine`——`23` §七 要求"有未裁决隔离时不算空闲"；本节是 v5.6 之前的版本）。
+> **实现期只看 §四 那一份。** 本节保留的是**推导过程**（pi 的 10 项 → 我们的 7 字段），不是形状来源。
 
 **7 字段 + 2 派生属性，覆盖 pi 的 10 项 + `state.pendingToolCalls`。** `IsIdle` 修正为查 5 项。
 
@@ -1746,7 +1744,7 @@ get routedModel() {
 | `steeringMode` | 留 | **合成 `QueuePolicy.Steering`** | — |
 | `followUpMode` | 留 | **合成 `QueuePolicy.FollowUp`** | — |
 | `scopedModels` | 留 | `Status.ModelScope`（限制 `SetModel` 合法输入） | 说书人"便宜模型写草稿、贵模型润色"——由 mod 自己算 index 轮换 |
-| `getAvailableThinkingLevels` | 留，**移位** | `IModelCatalog.GetThinkingLevels(ModelRef)` | 依赖静态元数据，同步查 |
+| `getAvailableThinkingLevels` | 留 | **`GetAvailableThinkingLevels()`**（Read 面，无参） | 依赖静态元数据，同步查。**`TODO` #8 已判不带参数**——当前会话的模型已知；A7 把"任意模型支持哪些档位"收进 `ModelInfo.ThinkingLevels` 字段（D-242 / D-243） |
 
 **`QueuePolicy` 必须保两个字段（D-075）**：
 
@@ -1763,28 +1761,15 @@ public sealed record QueuePolicy(
 
 **接口**：
 
-```csharp
-public sealed record AgentStatus
-{
-    // … 其余面字段
-    string        ModelName    { get; init; }
-    string        ProviderName { get; init; }
-    ThinkingLevel ThinkingLevel { get; init; }
-    QueuePolicy   QueuePolicy  { get; init; }
-    bool          AutoCompactionEnabled { get; init; }
-    bool          AutoRetryEnabled      { get; init; }
-    IReadOnlyList<ModelRef> ModelScope  { get; init; }   // 引用不复制
-    string?       LastUsedModel { get; init; }           // 事实值
-}
+> **⚠️ v5.33（本节不再给 `AgentStatus` 的 record 定义）**：本节原本有一个**片段**（只写 C 面 8 字段）。A6 对账发现 `AgentStatus` 在本文有**四处**定义且互相冲突（§四 / B.6.3 / B.6.4 / B.6.5），**已统一到 §四**（D-236）。**本节片段与 §四 无冲突**（8 个字段逐一对得上），纯冗余——**实现期只看 §四 那一份**。本节保留的是**推导过程**（pi 的 10 项 → 我们的 8 字段 + 1 查询）。
 
-public interface IModelCatalog
-{
-    IReadOnlyList<ProviderInfo> Providers { get; }
-    Task<IReadOnlyList<ModelInfo>> GetModelsAsync(string providerId, CancellationToken ct);
-    ModelInfo? Resolve(ModelRef model);
-    IReadOnlyList<ThinkingLevel> GetThinkingLevels(ModelRef model);   // 同步；档位不因模型而变，仅供 UI 校验
-}
-```
+**C 面在 `AgentStatus` 里的 8 个字段**（形状见 §四）：`ModelName` / `ProviderName` / `ThinkingLevel` / `QueuePolicy` / `AutoCompactionEnabled` / `AutoRetryEnabled` / `ModelScope` / `LastUsedModel`。
+
+> **⚠️ v5.34（本节不再给 `IModelCatalog` 的定义）**：本节原本有一个 **4 成员**版本（多 `GetThinkingLevels(ModelRef)`），与 A.9 的 3 成员版冲突。**已统一到 [`37-四个窄接口`](37-四个窄接口.md) §三**（D-242）。
+>
+> **本轮自我推翻**：上一轮（讲 A7 前因后果时）我判"B.6.5 的 4 成员版是对的"——**错了**。三条理由：① **`TODO` #8 已判** `GetThinkingLevels(ModelRef)` 不成立，定为 `GetAvailableThinkingLevels()`（Read 面，**不需要参数**）；② **D-143**"能力用字段，不用方法——静态事实，读一次就够"——档位列表与 `SupportsThinking` 是同一种东西，该进 `ModelInfo.ThinkingLevels` 字段；③ **本节注释"档位不因模型而变"与 `Ai` 的实现矛盾** —— `ModelOperations.GetSupportedThinkingLevels(Model)` 明确读 `model.Reasoning` + `model.ThinkingLevelMap`，而 `ThinkingLevelMap` 是 per-model 的（`ModelCatalog.ParseChatModel` 从 JSON 的 `thinkingLevelMap` 解析）。
+>
+> **最终形状**：`IModelCatalog` **4 成员** = `Providers` / `GetModelsAsync(providerId)` / `GetAvailableAsync()` / `Resolve(ModelRef)`。**注意这 4 个不是 B.6.5 那 4 个** —— `GetAvailableAsync` 是 `ListAvailableModelsAsync` 的委托目标（`24` L190），`GetThinkingLevels` 已被 `ModelInfo.ThinkingLevels` 字段取代。
 
 **三个已定决策**：
 
@@ -1828,7 +1813,8 @@ all（注册表）            60 个 —— 江湖有灵的全部工具
 public interface IToolCatalogRead
 {
     Task<IReadOnlyList<ToolInfo>> GetToolCatalogAsync(CancellationToken ct);
-    Task<ToolResult> RunToolAsync(string name, JsonNode args, CancellationToken ct);
+    // ⚠️ `RunToolAsync` 曾在这里，v5.36 已移到 Control 面（D-266）——它执行工具、可能写世界，
+    //    按面的判据（Read = 不改任何状态）它不能留在 Read。见 §A.4「工具集」。
 }
 
 public sealed record ToolInfo(
@@ -1914,6 +1900,8 @@ extendResources(paths) / reload(options)
 
 **`extendResources` 的替代方案**（更简单）：
 
+> **⚠️ 本定义已作废（D-269②，2026-12-13）**：`IResourceSource` 改按 [`29` §七](29-上下文装配与按需加载.md) 的 `Roots` 版（`IReadOnlyList<ResourceRoot> Roots`）。理由：本版把"资源分类"写进接口——**加一类资源就要改接口**；`29` 版是"框架不管来源怎么组织，只管读出来的是什么"。`ResourceBlob` 一并作废（分类由 `ResourceCatalog` 的七个列表承担）。下面留作推导记录。
+
 ```csharp
 public interface IResourceSource
 {
@@ -1981,10 +1969,12 @@ public enum DiagnosticSeverity { Info, Warning, Error }
 
 | 结论 | 一句话 |
 |---|---|
-| 三层 | 意图（已有，`toolCalls` 先于执行落盘）+ **界标**（执行前一行 `WriteAttempt` 并 flush）+ 收口（result / 对账 / 隔离） |
-| 判据 | 只有界标能把「没开始」与「可能写了」分开——**这是全部价值** |
-| 默认值 | `Replay` 默认 `Unsafe`、`Reconcile` 默认 `Unknown`：沉默的默认必须导向最保守 |
-| 与 H 面 | journal 只在进程死掉时有意义；checkpoint 是"玩家想回到这里"。**两者不互相替代** |
+| 三层 | 意图（`tool_pending`，含**最终参数原文**）+ **派发标记**（`tool_dispatched`，动手前落盘）+ 收口（`tool_result` / 查回执 / 隔离） |
+| 判据 | 只有派发标记能把「没开始」与「可能写了」分开——**这是全部价值** |
+| 默认值 | `SideEffect` 默认 `Idempotent`、`ReconcileAsync` 默认 `Unknown`：沉默的默认必须导向最保守 |
+| 与 H 面 | 预写只在进程死掉时有意义；checkpoint 是"玩家想回到这里"。**两者不互相替代** |
+
+> **v5.30 按 `23` v2.15 更新**：界标 `WriteAttempt` journal → 两条 `custom` entry；`SideEffect{None,Local,World}` → `SideEffectKind{None,Idempotent,Accumulative}`；`ReplayPolicy` 被吸收；`IWorldProbe` 不引入。**以 `23` 为准。**
 
 → 回到 **H 面 · 检查点**（pi 侧原料：`navigateTree`（同文件内换分支）、`fork`（新 session 文件）、compaction summary entry、entry 树；**pi 没有 checkpoint 概念**，H 面是 0 → 新）。
 

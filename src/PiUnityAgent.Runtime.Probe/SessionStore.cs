@@ -3,9 +3,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using PiUnityAgent.Runtime.Entries;
+using PiUnityAgent.Runtime.Probe.Entries;
 
-namespace PiUnityAgent.Runtime;
+namespace PiUnityAgent.Runtime.Probe;
 
 /// <summary>
 /// JSONL 存储：追加写、整文件读。

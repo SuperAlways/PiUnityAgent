@@ -6,9 +6,9 @@ using System.Threading.Tasks;
 using PiUnityAgent.Ai.Providers;
 using PiUnityAgent.Ai.Types;
 using PiUnityAgent.Core.Agent;
-using PiUnityAgent.Runtime.Entries;
+using PiUnityAgent.Runtime.Probe.Entries;
 
-namespace PiUnityAgent.Runtime;
+namespace PiUnityAgent.Runtime.Probe;
 
 /// <summary>
 /// 薄切片的最小会话：<c>RunAsync → 模型 → 写 entry → 读回来</c>。

@@ -1,6 +1,7 @@
 # PRINCIPLES · 指导思想与第一性需求
 
-> **状态**：**v1.6**（2026-11-29 建立；12-03 补 §6.1 纪律 4「偏移方向由能不能外置决定」，并更正 `Anchor` 的判定）
+> **状态**：**v1.8**（2026-11-29 建立；12-03 补 §6.1 纪律 4「偏移方向由能不能外置决定」，并更正 `Anchor` 的判定；12-13 按 `37-四个窄接口` 更正推论 4 的 `ListModelsAsync` 与 §2.1 替换点表的"模型调用"行；**12-13 B 类扫除：`IToolFace` 三处残留清掉**）
+> **v1.8 改动（B5）**：`IToolFace` 与 `Face` 字段**早已删除**（`18` v3.5 / `ANTI-PATTERNS` A-6），但四处仍在列：§2.1 替换点表"工具面裁剪"行、§2.2 的"5 种裁剪方式"示例、§7.2b 的实现面图。**已改**——替换点表判"不需要 seam（`SetActiveTools` 是方法不是 seam 类型）"、示例表加"这是历史推导、今天的对应物是 `SetActiveTools`"的注、实现面图删掉那一行。**"插槽"表（§3.3）那处保留**，因为它本来就带"v1.5：`IToolFace` 已删"的注。
 > **用途**：回答"我们为什么做这件事、按什么标准想问题"。**所有设计判断的总纲**。
 > **写什么**：第一性需求、身份坐标、五条指导思想、一条硬边界、判据决策树、接口形态约定。
 > **不写什么**：具体结论（在 `DECISIONS`）、模块细节（在 `15`–`19`）、待办（在 `TODO`）。
@@ -108,7 +109,7 @@ pi 被选作教材，不是因为它功能多，是因为它同时做到了两�
 | 能力 | 给什么形态 | 不给什么 |
 |---|---|---|
 | 知道当前用哪个模型 | 快照字段 `ModelName` / `ProviderName` | — |
-| 列出有哪些模型 | `IModelCatalog.ListModelsAsync()` | 不给 `ModelRuntime` 对象 |
+| 列出有哪些模型 | `IModelCatalog.GetAvailableAsync()` | 不给 `ModelRuntime` 对象。**v1.7 更正**：原写 `ListModelsAsync()`——**这个方法在任何定义里都不存在**（`19` A.9 / B.6.5 两份定义里都没有）；A7 把它收成 `GetAvailableAsync`（`37` §三 / D-248），与 `Ai` 的 `Models.GetAvailableAsync(null, options)` 名字对齐 |
 | 发原始请求（自研 provider / 直连） | `ILlmGateway.SendRawAsync(payload)` | **不给 `getAuth()`**——密钥不出 Runtime |
 
 **mod 想对玩家暴露"切换模型"，就自己包一层 UI；想隐藏，就不暴露。这是它的决定，不是框架的。**
@@ -205,11 +206,11 @@ DLL 时代，`internal` 是真边界；源码时代，作者能改一切——**
 
 | 大件 | 替换点 | 不换的后果 |
 |---|---|---|
-| 模型调用 | `ILlmGateway` | 作者想接自研 provider 只能改内核 |
+| ~~模型调用~~ | ~~`ILlmGateway`~~ | **v1.7 更正（2026-12-13，`37` §4.1 / D-247）：这一行过期了。** 框架的模型调用走 `Core.StreamFn` + `Ai` 的 provider（`35` §七 第 3 行已判"**不给 mod**"）；"接自研 provider"由 **`IModelCatalogAdmin.UpsertCustomProvider`**（baseUrl + 认证方式，框架用内置 OpenAI 兼容模板发）解决，**不需要 mod 实现 streaming**。`ILlmGateway` 是 **mod 侧的旁路入口**——"一次额外的 LLM 调用"（`26` 的 `SummarizeAsync` 示例就是它的真实消费点），**不是模型调用的替换点**。另：`19` L531 是只读属性（`ILlmGateway LlmGateway { get; }`），mod 拿得到换不掉；若它真是 seam，形态该是注册面或 options 注入 |
 | 资源来源 | `IResourceSource` | 多包/多来源只能改内核 |
 | 压缩算法 | `ICompactionStrategy` | 说书人想按段落压只能改内核 |
 | 会话存储 | `ISessionStore` | 想换成数据库只能改内核 |
-| 工具面裁剪 | `IToolFace` | 想按场景换工具集只能改内核 |
+| 工具面裁剪 | ~~`IToolFace`~~ **不需要 seam** | **v1.7 更正（B5）**：`IToolFace` 已删（D-046 后随 `Face` 字段一起撤，`18` v3.5）。"按场景换工具集"由 **`SetActiveTools(names)` / `GetActiveTools()`**（`19` Control 面）表达——它是**方法不是 seam 类型**：注册即激活、白名单、`+name`/`-name` 增量、`defaultActive: false` 排除，五种 pi 语义全部能表达（`18` §三条设计原则二的等价性表）。**为什么不留 `IToolFace`**：函数式 seam 预设了"工具面必须每轮现算"，而这是**策略不是事实**（`ANTI-PATTERNS` A-6） |
 
 **判据：新加一个大件时，先问“作者会不会想换掉它”。会 → 先留 seam，再写实现。**
 漏一个 seam 的代价不是“少一个功能”，是**作者被迫 fork**——而 fork 之后就再也合不回来了。
@@ -309,13 +310,15 @@ DLL 时代，`internal` 是真边界；源码时代，作者能改一切——**
 
 **例子**：pi 的 5 种工具裁剪方式合成 `IToolFace`——
 
-| pi 的语义 | 处置 |
-|---|---|
-| `tools: ["*"]` 全量 | 保留（`Face = null` 即全量） |
-| 白名单 | 保留（`Resolve()` 返回子集） |
-| `noTools` 空表 | 保留（灵魂状态返回空表） |
-| `+name` / `-name` 增量修饰、`exclude` 优先级 | 等价替代（`Resolve()` 内部实现） |
-| `deferred` 暴露级别 | **明确放弃**（无 codemode 场景） |
+> **⚠️ 本段是"判据怎么用"的历史示例（B5）**：`IToolFace` 与 `Face` 字段**都已删**（`18` v3.5：options 只放事实，策略放示例扩展）。下面这张表的**判据仍然有效**，但右列的 `Face` / `Resolve()` 是旧设计的名字——**今天的对应物是 `SetActiveTools(names)`**（`19` Control 面）。保留本段是因为"五条 pi 语义如何合并"的推导仍然可查。
+
+| pi 的语义 | 处置（判据） | 今天的对应物 |
+|---|---|---|
+| `tools: ["*"]` 全量 | 保留 | 注册即激活（`defaultActive` 默认 true） |
+| 白名单 | 保留 | `SetActiveTools(白名单)` |
+| `noTools` 空表 | 保留 | `SetActiveTools([])` |
+| `+name` / `-name` 增量修饰、`exclude` 优先级 | 等价替代 | 读 `GetActiveTools()` → 增删 → `SetActiveTools` |
+| `deferred` 暴露级别 | **明确放弃**（无 codemode 场景） | 同上（`18` §三条设计原则二的表） |
 
 **"冗余优于缺失"**：宁可留一个当前没消费者、但有默认值且不打扰人的能力，也不要为"干净"砍掉。**边界：冗余指留能力，不是留抽象层**——为想象中的需求新建接口仍然禁止。
 
@@ -513,16 +516,17 @@ ISessionAdmin     // 管：工坊 / 调试 / 高级 mod
   IAgentSessionRead       看：快照 / 消息 / 查询 / 订阅
   IAgentSessionControl    驱动：跑、停、换模型、压缩、排队
   IAgentSessionAdmin      管：注册扩展、重载资源、导出、诊断、销毁
-  IExtensionApi           注册（只在 Register 期间可见，短期对象）
+  IExtensionHost          注册 / 订阅 / 拦截 / 原语（只在 InitializeAsync 期间可见，短期对象）
 
 实现面（mod 给框架实现）
   ITool                   一个工具
-  IToolFace               这一轮给模型看哪些工具
   IResourceSource         人设 / 世界书从哪读
   IToolGuard              写保护
   ICompactionStrategy     压缩策略
   IExtension              上面几个的打包入口
 ```
+
+> **`IToolFace` 已删（B5）**：原第 2 行是 `IToolFace`（"这一轮给模型看哪些工具"），随 `Face` 字段一起撤（`18` v3.5）。工具集改走 `SetActiveTools`（`19` Control 面，**使用面不是实现面**）。实现面现在是 **5 个**接口 + `IExtension`（打包入口）。
 
 **mod 作者只需要认识这 11 个接口。** `SessionStore` / `ContextAssembler` / `ToolRegistry` / `AgentLoop` / `ModelRuntime`——一个都不用知道。
 

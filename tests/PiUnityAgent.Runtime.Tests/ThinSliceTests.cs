@@ -1,7 +1,7 @@
 using PiUnityAgent.Ai.Providers;
 using PiUnityAgent.Ai.Types;
-using PiUnityAgent.Runtime;
-using PiUnityAgent.Runtime.Entries;
+using PiUnityAgent.Runtime.Probe;
+using PiUnityAgent.Runtime.Probe.Entries;
 
 namespace PiUnityAgent.Runtime.Tests;
 

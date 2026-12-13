@@ -1,6 +1,6 @@
 using System;
 
-namespace PiUnityAgent.Runtime;
+namespace PiUnityAgent.Runtime.Probe;
 
 /// <summary>
 /// 一次运行的输入。**这是我们对 pi 的第一处实质偏离**：

@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 656" width="680" height="656" role="img">
+<title>PiUnityAgent 预计架构：五层、Hosts 横向出口与三条通道</title>
+<desc>自上而下：mod 作者区读取三条通道；其下是 R3 装配、R2 契约、R1 事实、Core、Ai 五层；右侧 Unity 与 Net8 两个 Host 作为横向出口；D-012 硬边界位于 R3 之上。依据 docs/17、docs/27、docs/21、docs/24 绘制。</desc>
+<style>
+  text { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  .th { font-size: 14px; font-weight: 500; }
+  .ts { font-size: 12px; font-weight: 400; }
+  .blue rect { fill: #EAF2FD; stroke: #B7D0F5; stroke-width: 0.5; }
+  .blue .th { fill: #1A3A6B; }
+  .blue .ts { fill: #4A6A9A; }
+  .amber rect { fill: #FDF3E3; stroke: #F0D3A0; stroke-width: 0.5; }
+  .amber .th { fill: #6B4A1A; }
+  .amber .ts { fill: #9A7A4A; }
+  .fg { fill: #1F2328; }
+  .muted { fill: #656D76; }
+  .arr { stroke: #8C959F; stroke-width: 1.5; fill: none; marker-end: url(#arrowhead); }
+  .leader { stroke: #B0B7BF; stroke-width: 0.5; stroke-dasharray: 3 3; fill: none; }
+</style>
+<defs>
+<marker id="arrowhead" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+<path d="M2 1L8 5L2 9" fill="none" stroke="context-stroke" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+</marker>
+</defs>
+
+<g class="amber">
+<rect x="40" y="40" width="600" height="56" rx="12"/>
+<text class="th" x="58" y="60" dominant-baseline="central">mod 作者区 · 药老 / 江湖有灵 / 说书人</text>
+<text class="ts" x="58" y="80" dominant-baseline="central">玩家看到的 UI 由 mod 自己写；samples/ 与示例扩展是示例层，不是架构层</text>
+</g>
+
+<g class="blue">
+<rect x="40" y="128" width="186" height="64" rx="12"/>
+<text class="th" x="58" y="150" dominant-baseline="central">UiDelta · 字</text>
+<text class="ts" x="58" y="172" dominant-baseline="central">队列 · 可合并 · 不对外</text>
+<rect x="247" y="128" width="186" height="64" rx="12"/>
+<text class="th" x="265" y="150" dominant-baseline="central">Messages · 态</text>
+<text class="ts" x="265" y="172" dominant-baseline="central">COW 只读快照</text>
+<rect x="454" y="128" width="186" height="64" rx="12"/>
+<text class="th" x="472" y="150" dominant-baseline="central">Subscribe · 事</text>
+<text class="ts" x="472" y="172" dominant-baseline="central">主线程每帧抽 · ≤1 帧</text>
+</g>
+
+<line class="arr" x1="133" y1="126" x2="133" y2="99"/>
+<line class="arr" x1="340" y1="126" x2="340" y2="99"/>
+<line class="arr" x1="547" y1="126" x2="547" y2="99"/>
+
+<line class="leader" x1="40" y1="216" x2="440" y2="216"/>
+<text class="ts muted" x="40" y="206" dominant-baseline="central">D-012 硬边界 · 此线以下不得 import UnityEngine</text>
+
+<g class="blue">
+<rect x="40" y="236" width="400" height="56" rx="12"/>
+<text class="th" x="58" y="256" dominant-baseline="central">R3 · 装配</text>
+<text class="ts" x="58" y="276" dominant-baseline="central">四时刻 · 六步 · 顺序</text>
+<text class="ts" x="424" y="256" text-anchor="end" dominant-baseline="central">11 成员</text>
+
+<rect x="40" y="316" width="400" height="56" rx="12"/>
+<text class="th" x="58" y="336" dominant-baseline="central">R2 · 契约</text>
+<text class="ts" x="58" y="356" dominant-baseline="central">53 成员 · 24 事件 · 注册面</text>
+<text class="ts" x="424" y="336" text-anchor="end" dominant-baseline="central">32 成员</text>
+
+<rect x="40" y="396" width="400" height="56" rx="12"/>
+<text class="th" x="58" y="416" dominant-baseline="central">R1 · 事实</text>
+<text class="ts" x="58" y="436" dominant-baseline="central">entry · 文件 · 投影 · 加载</text>
+<text class="ts" x="424" y="416" text-anchor="end" dominant-baseline="central">10 成员</text>
+
+<rect x="40" y="476" width="400" height="56" rx="12"/>
+<text class="th" x="58" y="496" dominant-baseline="central">Core</text>
+<text class="ts" x="58" y="516" dominant-baseline="central">对标 pi-agent-core · 2.5k 行</text>
+<text class="ts" x="424" y="496" text-anchor="end" dominant-baseline="central">已对齐 v1.8</text>
+
+<rect x="40" y="556" width="400" height="56" rx="12"/>
+<text class="th" x="58" y="576" dominant-baseline="central">Ai</text>
+<text class="ts" x="58" y="596" dominant-baseline="central">对标 pi-ai · 22.9k 行</text>
+<text class="ts" x="424" y="576" text-anchor="end" dominant-baseline="central">已对齐 v1.8</text>
+</g>
+
+<g class="amber">
+<rect x="470" y="236" width="170" height="376" rx="12" stroke-dasharray="4 4"/>
+<text class="th" x="486" y="258" dominant-baseline="central">Hosts · 横向出口</text>
+<text class="ts" x="486" y="282" dominant-baseline="central">Unity / Net8</text>
+<text class="ts" x="486" y="302" dominant-baseline="central">实现 IPiUnityHost</text>
+<text class="ts" x="486" y="322" dominant-baseline="central">四样环境能力</text>
+<text class="ts" x="486" y="342" dominant-baseline="central">不是第 0 层</text>
+<text class="ts" x="486" y="366" dominant-baseline="central">唯一允许 import</text>
+<text class="ts" x="486" y="384" dominant-baseline="central">UnityEngine</text>
+</g>
+
+<line class="arr" x1="468" y1="344" x2="444" y2="344"/>
+<line class="arr" x1="468" y1="424" x2="444" y2="424"/>
+<line class="arr" x1="468" y1="504" x2="444" y2="504"/>
+<line class="arr" x1="468" y1="584" x2="444" y2="584"/>
+
+<text class="ts muted" x="40" y="636" dominant-baseline="central">三次跨线程：开跑前拍快照 · 域 B 工具执行 · 增量与状态（事件延迟 ≤1 帧）</text>
+</svg>

@@ -2,7 +2,7 @@ using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using PiUnityAgent.Ai.Types;
 
-namespace PiUnityAgent.Runtime.Entries;
+namespace PiUnityAgent.Runtime.Probe.Entries;
 
 /// <summary>
 /// 不产生消息的 LLM 调用用量（<c>20</c> §4 第 4 种，如缓存预热）。投影产出 <c>[]</c>。

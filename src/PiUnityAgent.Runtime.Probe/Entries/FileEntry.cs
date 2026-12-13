@@ -2,7 +2,7 @@ using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using PiUnityAgent.Ai.Types;
 
-namespace PiUnityAgent.Runtime.Entries;
+namespace PiUnityAgent.Runtime.Probe.Entries;
 
 /// <summary>
 /// 会话文件条目的根。**两层多态的根层**（照 Pi.NET <c>SessionEntries.cs</c> 的 C# 写法）：

@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 462" width="680" height="462" role="img">
+<title>53 个对外成员的三面 × 三层分布，以及从 pi 迁移的四分法</title>
+<desc>矩阵三行三列：Read 23 个成员分布为 R1 7、R2 10、R3 6；Control 22 个为 R1 2、R2 19、R3 1；Admin 8 个为 R1 1、R2 3、R3 4。层合计 R1 10、R2 32、R3 11。下方四格为迁移四分法：30 直通、14 改名合并、6 自造、3 转发。依据 docs/24 与 docs/30 绘制。</desc>
+<style>
+  text { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  .th { font-size: 14px; font-weight: 500; }
+  .ts { font-size: 12px; font-weight: 400; }
+  .blue rect { fill: #EAF2FD; stroke: #B7D0F5; stroke-width: 0.5; }
+  .blue .th { fill: #1A3A6B; }
+  .blue .ts { fill: #4A6A9A; }
+  .amber rect { fill: #FDF3E3; stroke: #F0D3A0; stroke-width: 0.5; }
+  .amber .th { fill: #6B4A1A; }
+  .amber .ts { fill: #9A7A4A; }
+  .fg { fill: #1F2328; }
+  .muted { fill: #656D76; }
+</style>
+
+<text class="th fg" x="40" y="46" dominant-baseline="central">53 个对外成员 = 三面 × 三层</text>
+
+<text class="ts muted" x="115" y="82" text-anchor="middle" dominant-baseline="central">面 \ 层</text>
+<text class="ts muted" x="250" y="82" text-anchor="middle" dominant-baseline="central">R1 事实</text>
+<text class="ts muted" x="400" y="82" text-anchor="middle" dominant-baseline="central">R2 契约</text>
+<text class="ts muted" x="550" y="82" text-anchor="middle" dominant-baseline="central">R3 装配</text>
+
+<g class="blue">
+<rect x="40" y="100" width="150" height="56" rx="8"/>
+<text class="th" x="56" y="120" dominant-baseline="central">Read · 23</text>
+<text class="ts" x="56" y="140" dominant-baseline="central">UI 与诊断</text>
+<rect x="200" y="100" width="100" height="56" rx="8"/>
+<text class="th" x="250" y="128" text-anchor="middle" dominant-baseline="central">7</text>
+<rect x="350" y="100" width="100" height="56" rx="8"/>
+<text class="th" x="400" y="128" text-anchor="middle" dominant-baseline="central">10</text>
+<rect x="500" y="100" width="100" height="56" rx="8"/>
+<text class="th" x="550" y="128" text-anchor="middle" dominant-baseline="central">6</text>
+
+<rect x="40" y="166" width="150" height="56" rx="8"/>
+<text class="th" x="56" y="186" dominant-baseline="central">Control · 22</text>
+<text class="ts" x="56" y="206" dominant-baseline="central">玩法驱动</text>
+<rect x="200" y="166" width="100" height="56" rx="8"/>
+<text class="th" x="250" y="194" text-anchor="middle" dominant-baseline="central">2</text>
+
+<rect x="40" y="232" width="150" height="56" rx="8"/>
+<text class="th" x="56" y="252" dominant-baseline="central">Admin · 8</text>
+<text class="ts" x="56" y="272" dominant-baseline="central">运维与凭据</text>
+<rect x="200" y="232" width="100" height="56" rx="8"/>
+<text class="th" x="250" y="260" text-anchor="middle" dominant-baseline="central">1</text>
+<rect x="350" y="232" width="100" height="56" rx="8"/>
+<text class="th" x="400" y="260" text-anchor="middle" dominant-baseline="central">3</text>
+<rect x="500" y="232" width="100" height="56" rx="8"/>
+<text class="th" x="550" y="260" text-anchor="middle" dominant-baseline="central">4</text>
+</g>
+
+<g class="amber">
+<rect x="350" y="166" width="100" height="56" rx="8"/>
+<text class="th" x="400" y="186" text-anchor="middle" dominant-baseline="central">19</text>
+<text class="ts" x="400" y="206" text-anchor="middle" dominant-baseline="central">唯一扎堆</text>
+<rect x="500" y="166" width="100" height="56" rx="8"/>
+<text class="th" x="550" y="194" text-anchor="middle" dominant-baseline="central">1</text>
+</g>
+
+<text class="ts muted" x="40" y="306" dominant-baseline="central">层合计 R1 10 · R2 32 · R3 11 ｜ R2 × Control 占 19/53，超过三分之一 → 该拆协作者，不拆接口</text>
+
+<text class="th fg" x="40" y="346" dominant-baseline="central">迁移四分法（D-203）</text>
+
+<g class="blue">
+<rect x="40" y="366" width="140" height="56" rx="8"/>
+<text class="th" x="110" y="386" text-anchor="middle" dominant-baseline="central">30 直通</text>
+<text class="ts" x="110" y="406" text-anchor="middle" dominant-baseline="central">签名照搬</text>
+<rect x="190" y="366" width="140" height="56" rx="8"/>
+<text class="th" x="260" y="386" text-anchor="middle" dominant-baseline="central">14 改名合并</text>
+<text class="ts" x="260" y="406" text-anchor="middle" dominant-baseline="central">语义不变</text>
+</g>
+<g class="amber">
+<rect x="340" y="366" width="140" height="56" rx="8"/>
+<text class="th" x="410" y="386" text-anchor="middle" dominant-baseline="central">6 自造</text>
+<text class="ts" x="410" y="406" text-anchor="middle" dominant-baseline="central">pi 零命中</text>
+<rect x="490" y="366" width="140" height="56" rx="8"/>
+<text class="th" x="560" y="386" text-anchor="middle" dominant-baseline="central">3 转发</text>
+<text class="ts" x="560" y="406" text-anchor="middle" dominant-baseline="central">层改判为 Ai</text>
+</g>
+
+<text class="ts muted" x="40" y="442" dominant-baseline="central">自造 6 项里 SetGenerationParams 是 pi 0 命中；转发 3 项是 ListAvailableModels / Credentials / ModelCatalogAdmin</text>
+</svg>

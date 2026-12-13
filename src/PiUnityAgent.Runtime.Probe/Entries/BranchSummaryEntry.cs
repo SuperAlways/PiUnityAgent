@@ -2,7 +2,7 @@ using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using PiUnityAgent.Ai.Types;
 
-namespace PiUnityAgent.Runtime.Entries;
+namespace PiUnityAgent.Runtime.Probe.Entries;
 
 /// <summary>分支摘要（<c>20</c> §4 第 6 种）。投影产出 1 条分支摘要，带 <c>FromId</c>。</summary>
 public sealed record BranchSummaryEntry : SessionEntry

@@ -2,7 +2,7 @@ using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using PiUnityAgent.Ai.Types;
 
-namespace PiUnityAgent.Runtime.Entries;
+namespace PiUnityAgent.Runtime.Probe.Entries;
 
 /// <summary>
 /// 扩展自定义条目（<c>20</c> §4 第 7 种）。**不进上下文**——<c>AppendEntry</c> 的落点。
