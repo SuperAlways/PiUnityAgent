@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using PiUnityAgent.Ai.Providers;
 using PiUnityAgent.Ai.Types;
 using PiUnityAgent.Core.Agent;
+using PiUnityAgent.Runtime.Entries;
 
 namespace PiUnityAgent.Runtime;
 
@@ -22,13 +23,15 @@ public sealed class AgentSession : IDisposable
 {
     private readonly SessionStore _store;
     private readonly Core.Agent.Agent _agent;
-    private readonly List<SessionEntry> _entries;
+    private readonly List<FileEntry> _entries;
+    private readonly HashSet<string> _ids = new(StringComparer.Ordinal);
 
-    private AgentSession(SessionStore store, List<SessionEntry> entries, Core.Agent.Agent agent)
+    private AgentSession(SessionStore store, List<FileEntry> entries, Core.Agent.Agent agent, HashSet<string> ids)
     {
         _store = store;
         _entries = entries;
         _agent = agent;
+        _ids = ids;
     }
 
     /// <summary>打开（或新建）一个会话：从 entries 投影出 messages，喂给 Core。</summary>
@@ -39,7 +42,9 @@ public sealed class AgentSession : IDisposable
         string? systemPrompt = null)
     {
         var store = new SessionStore(path);
+        var ids = new HashSet<string>(StringComparer.Ordinal);
         var entries = store.LoadAll().ToList();
+        foreach (var e in entries) if (e is SessionEntry se) ids.Add(se.Id);
         var messages = Projection.ToMessages(entries);
 
         var agent = new Core.Agent.Agent(new AgentOptions
@@ -53,13 +58,13 @@ public sealed class AgentSession : IDisposable
             },
         });
 
-        return new AgentSession(store, entries, agent);
+        return new AgentSession(store, entries, agent, ids);
     }
 
     /// <summary>Core 持有的 messages（含 system）——注意它比 entries 多一条 system。</summary>
     public IReadOnlyList<Message> Messages => _agent.State.Messages;
 
-    public IReadOnlyList<SessionEntry> GetHistory(int max = 50)
+    public IReadOnlyList<FileEntry> GetHistory(int max = 50)
         => _entries.Count <= max
             ? _entries.ToList()
             : _entries.Skip(_entries.Count - max).ToList();
@@ -67,7 +72,11 @@ public sealed class AgentSession : IDisposable
     public async Task<RunResult> RunAsync(IAgentTrigger trigger, CancellationToken ct = default)
     {
         // ① 先写 user entry（事实先行）
-        var userEntry = SessionEntry.Message("user", trigger.Text);
+        var userEntry = NewMessageEntry(new UserMessage
+        {
+            Content = MessageContent.From(trigger.Text),
+            Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+        });
         _store.Append(userEntry);
         _entries.Add(userEntry);
 
@@ -86,13 +95,14 @@ public sealed class AgentSession : IDisposable
         foreach (var m in _agent.State.Messages)
             if (m is AssistantMessage) lastAssistant = m;
 
-        var text = Projection.ExtractAssistantText(lastAssistant);
-        if (text is not null)
+        if (lastAssistant is not null)
         {
-            var entry = SessionEntry.Message("assistant", text);
+            var entry = NewMessageEntry(lastAssistant);
             _store.Append(entry);
             _entries.Add(entry);
         }
+
+        var text = Projection.ExtractAssistantText(lastAssistant);
 
         return new RunResult
         {
@@ -100,6 +110,14 @@ public sealed class AgentSession : IDisposable
             Error = _agent.State.ErrorMessage,
         };
     }
+
+    private MessageEntry NewMessageEntry(Message message) => new()
+    {
+        Id = SessionStore.NewId(_ids),
+        ParentId = _entries.Count == 0 ? null : (_entries[^1] as SessionEntry)?.Id,
+        TimestampUtcTicks = message.Timestamp,
+        Message = message,
+    };
 
     public void Dispose()
     {

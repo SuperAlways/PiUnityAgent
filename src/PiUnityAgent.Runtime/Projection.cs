@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using PiUnityAgent.Ai.Types;
+using PiUnityAgent.Runtime.Entries;
 
 namespace PiUnityAgent.Runtime;
 
@@ -17,40 +18,25 @@ namespace PiUnityAgent.Runtime;
 /// </summary>
 public static class Projection
 {
-    // 占位值：历史消息被重放时，这些字段不参与模型推理
-    private const string ReplayApi = "replay";
-    private const string ReplayProvider = "replay";
-    private const string ReplayModel = "replay";
-
-    public static IReadOnlyList<Message> ToMessages(IEnumerable<SessionEntry> entries)
+    /// <summary>
+    /// 投影：entries → messages（`20` §6 的投影表，薄切片只实现 <c>message</c> 这一种）。
+    /// <para>
+    /// 其余 10 种按 `20` §6 的表：<c>thinking_level_change</c> / <c>model_change</c> / <c>usage</c> /
+    /// <c>label</c> / <c>session_info</c> / <c>custom</c> 投影产出 <c>[]</c>（状态走旁路）；
+    /// <c>compaction</c> / <c>branch_summary</c> / <c>custom_message</c> / <c>context_edit</c> 待补。
+    /// </para>
+    /// </summary>
+    public static IReadOnlyList<Message> ToMessages(IEnumerable<FileEntry> entries)
     {
         var messages = new List<Message>();
         foreach (var e in entries)
         {
-            if (e.Kind != "message" || e.Text is null) continue;
-
-            switch (e.Role)
+            switch (e)
             {
-                case "user":
-                    messages.Add(new UserMessage
-                    {
-                        Content = MessageContent.From(e.Text),
-                        Timestamp = e.Timestamp,      // entry 里存了，可以无损还原
-                    });
+                case MessageEntry m:
+                    messages.Add(m.Message);
                     break;
-
-                case "assistant":
-                    messages.Add(new AssistantMessage
-                    {
-                        Content = new ContentBlock[] { new TextContent { Text = e.Text } },
-                        Timestamp = e.Timestamp,
-                        Api = ReplayApi,
-                        Provider = ReplayProvider,
-                        Model = ReplayModel,
-                        Usage = new Usage(),
-                        StopReason = StopReason.Stop,
-                    });
-                    break;
+                // 其余类型：投影产出 [] 或待补
             }
         }
 
