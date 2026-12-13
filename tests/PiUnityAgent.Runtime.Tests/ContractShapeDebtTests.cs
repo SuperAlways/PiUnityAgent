@@ -1,5 +1,4 @@
 using System.Reflection;
-using System.Runtime.CompilerServices;
 using PiUnityAgent.Runtime.Contracts;
 using PiUnityAgent.Runtime.Entries;
 using PiUnityAgent.Runtime.Events;
@@ -360,34 +359,21 @@ public sealed class ContractShapeDebtTests
         Assert.Equal(8, MemberCount(typeof(ITool)));
     }
 
-    // ⚠️ record 在 IL 里也是 class（sealed record → IsClass=true, IsAbstract=false），
-    //    必须用编译器生成的 EqualityContract（protected）把它们区别出来，否则会把
-    //    11 个 entry + AgentStatus + 全部 DTO 都当成"class 实现"。
-    //
-    // ⚠️ 编译器生成类型：捕获 lambda 的 <>c__DisplayClass*、迭代器/async 的 d__* 都是
-    //    sealed class 且命名空间随外层——不滤掉它们，给任何 record 加一个捕获 lambda
-    //    就会让本 Fact 变红（Task 9 review 实测复现）。IsNested 一条就挡掉全部。
-    //
-    // ⚠️ 白名单而不是黑名单：原来写 !IsAbstract，结果 public static class 反而漏过去了
-    //    （静态类是 abstract+sealed）。现在只放行 interface / enum / 值类型 / record。
-    //
-    // ⚠️ **本 Fact 是 P5.0-only，到期必须删**：`39` 的 P5.1 就要在同一个程序集里写
-    //    SessionHost / AgentSessionFactory 这些真正的 class。到那一步，这条断言要么删掉、
-    //    要么改成"不许出现 mod 实现面（ITool / IExtension / IContextSection …）的实现"。
-    //    **不许为了让 P5.1 的代码变绿而去掉下面任何一行 Where。**
+    // D-279：零 class 只对 P5.0 成立（P5.1 起要写 SessionHost / AgentSession）。到期改写为
+    // "Runtime 里不许出现 7 个 mod 实现面的实现"（D-280）。这条的语义是保护 mod 的活不被搬进框架。
     [Fact]
-    public void F2_no_class_implementations_in_runtime_assembly()
+    public void F2_no_mod_implementation_surface_is_implemented_here()
     {
-        static bool IsRecord(Type t) =>
-            t.GetProperty("EqualityContract", BindingFlags.NonPublic | BindingFlags.Instance) is not null;
-
+        var surfaces = new[]
+        {
+            typeof(ITool), typeof(IToolGuard), typeof(IContextSection),
+            typeof(ICompactionStrategy), typeof(IPromptTemplate),
+            typeof(IExactToolRepeatPolicy), typeof(IExtension),
+        };
         var offenders = typeof(IAgentSession).Assembly.GetTypes()
-            .Where(t => t.Namespace is not null && t.Namespace.StartsWith("PiUnityAgent.Runtime"))
-            .Where(t => t.Name != "IsExternalInit")                      // 唯一允许的 class（polyfill）
-            .Where(t => !t.IsNested)                                     // 闭包 / 迭代器 / async 状态机
-            .Where(t => t.GetCustomAttribute<CompilerGeneratedAttribute>() is null)
-            .Where(t => !IsRecord(t))
-            .Where(t => !t.IsInterface && !t.IsEnum && !t.IsValueType)   // 静态类也在这里被拦
+            .Where(t => t.IsClass && !t.IsAbstract)
+            .Where(t => surfaces.Any(s => s.IsAssignableFrom(t)))
+            .Select(t => t.Name)
             .ToArray();
         Assert.Empty(offenders);
     }

@@ -1,8 +1,14 @@
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+using PiUnityAgent.Ai.Types;
+
 namespace PiUnityAgent.Runtime.Host;
 
 // Host 层 = 运行时环境适配器，不是启动器（15 §二）：把 Runtime 需要的四种环境能力换成当前宿主能给的样子。
 // pi 跑在 Node 里，这四样是免费的；Unity 里四样都要自己造（persistentDataPath / raw socket / 主线程编组 / 世界快照）。
-// 成员数：IPiUnityHost 4 个属性（反射断言钉住）；四个子接口 **0** 个成员（有意为空，spec §4.7 Q2）。
+// 成员数：IPiUnityHost 4 个属性；四个子接口 P5.0 时是 **0**（有意为空，spec §4.7 Q2）→ P5.1 按 TestHost 的判据补成
+// **7 / 1 / 3 / 1**（HostContractTests 钉住；P5.9 的 UnityHost 若还缺再回本层加，两个实现一起改）。
 
 /// <summary>运行时环境适配器：四样环境能力（15 §二，<b>4 个属性</b>）。</summary>
 /// <remarks>
@@ -29,29 +35,75 @@ public interface IPiUnityHost
 
 /// <summary>写文件：会话文件、配置、资源（<see cref="IPiUnityHost.Files"/> 的类型）。</summary>
 /// <remarks>
-/// <b>有意为空</b>（spec §4.7 Q2 / <c>24-b</c> §五）：<c>15</c> §二 只给了这四个能力<b>各是什么</b>，没给成员；
+/// <para><b>P5.0 时有意为空</b>（spec §4.7 Q2 / <c>24-b</c> §五）：<c>15</c> §二 只给了这四个能力<b>各是什么</b>，没给成员；
 /// 而它们在 pi 里是免费的环境能力（<c>fs</c> / <c>fetch</c> / 单线程 / 文件系统就是世界），<b>没有 pi 依据</b>，
-/// <c>24-b</c> 不覆盖是对的。<b>成员由实现者定</b>：<c>TestHost</c> 在 P5.1 按单测需要补，<c>UnityHost</c> 在 P5.9 按 Unity 的约束补。
-/// 本层编一个成员就是替实现者拍板，违反 Q2。
+/// <c>24-b</c> 不覆盖是对的。<b>成员由实现者定</b>：<c>TestHost</c> 在 P5.1 按单测需要补，<c>UnityHost</c> 在 P5.9 按 Unity 的约束补。</para>
+/// <para><b>本阶段（P5.1）的判据</b>：只收 <c>TestHost</c> 跑 <c>SessionHost</c> 单测时<b>实际要调用</b>的成员；
+/// 不从 pi 的 <c>fs</c> 抄全集——多一个成员，<c>TestHost</c> 与 <c>UnityHost</c> 就白写一遍。</para>
+/// <para><b>路径一律相对存档根</b>：绝对路径与 <c>..</c> 的拒绝由实现负责（<c>StorageKey</c> 那层只管存储路径的生成，见 <see cref="ISessionHost"/>）。</para>
 /// </remarks>
 public interface IFileStore
 {
+    /// <summary>文件存在吗。</summary>
+    Task<bool> ExistsAsync(string relativePath, CancellationToken ct);
+
+    /// <summary>读全文；<b>文件不存在返回 <c>null</c></b>（空文件与没有文件是两件事）。</summary>
+    Task<string?> ReadAllTextAsync(string relativePath, CancellationToken ct);
+
+    /// <summary>追加一行（JSONL 的写作形状：一次 append 一行，崩了最多坏最后一行）。</summary>
+    Task AppendLineAsync(string relativePath, string line, CancellationToken ct);
+
+    /// <summary>覆盖写：整份替换（配置、快照这类"要么旧要么新"的文件）。</summary>
+    Task WriteAllTextAsync(string relativePath, string content, CancellationToken ct);
+
+    /// <summary>列一层目录下匹配的文件（返回相对路径；不递归）。</summary>
+    Task<IReadOnlyList<string>> ListFilesAsync(string relativeDir, string searchPattern, CancellationToken ct);
+
+    /// <summary>删文件；<b>文件不存在不报错</b>（幂等）。</summary>
+    Task DeleteAsync(string relativePath, CancellationToken ct);
+
+    /// <summary>逐行读（流式，不把整份塞进内存）：恢复长会话时一行一行回放。</summary>
+    IAsyncEnumerable<string> ReadLinesAsync(string relativePath, CancellationToken ct);
 }
 
 /// <summary>发请求、读流（<see cref="IPiUnityHost.Transport"/> 的类型）。</summary>
-/// <remarks><b>有意为空</b>——理由见 <see cref="IFileStore"/>（spec §4.7 Q2）：成员由 P5.1 的 <c>TestHost</c> 与 P5.9 的 <c>UnityHost</c> 定。</remarks>
+/// <remarks>
+/// <para><b>P5.0 时有意为空</b>——理由见 <see cref="IFileStore"/>（spec §4.7 Q2）：成员由 P5.1 的 <c>TestHost</c> 与 P5.9 的 <c>UnityHost</c> 定。</para>
+/// <para><b>本阶段（P5.1）的判据</b>：<c>IFetchResponse</c> 自带 <c>Body</c> 流，"发一次、拿一个响应"就是全部；
+/// 重试 / 超时 / 取消的语义在 <c>Ai</c> 层，传输层只负责送出去——所以只有 1 个成员。</para>
+/// </remarks>
 public interface ILlmTransport
 {
+    /// <summary>发一次请求。响应体是流，读与 <c>DisposeAsync</c> 归调用方。</summary>
+    Task<IFetchResponse> SendAsync(FetchRequest request, FetchOptions? options, CancellationToken ct);
 }
 
 /// <summary>把活派回主线程并等结果（<see cref="IPiUnityHost.MainThread"/> 的类型）。</summary>
-/// <remarks><b>有意为空</b>——理由见 <see cref="IFileStore"/>（spec §4.7 Q2）：成员由 P5.1 的 <c>TestHost</c> 与 P5.9 的 <c>UnityHost</c> 定。</remarks>
+/// <remarks>
+/// <para><b>P5.0 时有意为空</b>——理由见 <see cref="IFileStore"/>（spec §4.7 Q2）：成员由 P5.1 的 <c>TestHost</c> 与 P5.9 的 <c>UnityHost</c> 定。</para>
+/// <para><b>本阶段（P5.1）的判据</b>：Unity API 只能在主线程调，所以"当前是不是主线程"要能问（已在主线程就省掉一次编组）；
+/// 余下就是"无返回值 / 有返回值"两种编组。委托是异步的：<b>不许在主线程上阻塞等</b>，否则照样卡帧。</para>
+/// </remarks>
 public interface IMainThread
 {
+    /// <summary>当前线程是主线程吗（已在主线程，直接调比编组一圈快）。</summary>
+    bool IsMainThread { get; }
+
+    /// <summary>在主线程上跑 <paramref name="action"/> 并等它结束。</summary>
+    Task InvokeAsync(Func<Task> action, CancellationToken ct);
+
+    /// <summary>在主线程上跑 <paramref name="action"/> 并拿它的结果。</summary>
+    Task<T> InvokeAsync<T>(Func<Task<T>> action, CancellationToken ct);
 }
 
 /// <summary>开跑前拍一次世界快照（<see cref="IPiUnityHost.Snapshot"/> 的类型）。</summary>
-/// <remarks><b>有意为空</b>——理由见 <see cref="IFileStore"/>（spec §4.7 Q2）：成员由 P5.1 的 <c>TestHost</c> 与 P5.9 的 <c>UnityHost</c> 定。</remarks>
+/// <remarks>
+/// <para><b>P5.0 时有意为空</b>——理由见 <see cref="IFileStore"/>（spec §4.7 Q2）：成员由 P5.1 的 <c>TestHost</c> 与 P5.9 的 <c>UnityHost</c> 定。</para>
+/// <para><b>本阶段（P5.1）的判据</b>：只拍一次、只要一个结果——形状是 <c>object?</c>（Unity 侧是 native 对象的只读投影，
+/// 框架不认识它的类型，怎么读由 <c>UnityHost</c> 与 mod 约定），所以只有 1 个成员。</para>
+/// </remarks>
 public interface ISnapshotSource
 {
+    /// <summary>拍一次快照：开跑前调一次，之后世界怎么变都不影响这一份。</summary>
+    Task<object?> CaptureAsync(CancellationToken ct);
 }

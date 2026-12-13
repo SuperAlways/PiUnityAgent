@@ -231,7 +231,7 @@ public sealed class ContractShapeTests
         Assert.Empty(missing);
     }
 
-    // —— Task 8：Host 层（options 3 位置 + 8 init = 11 字段 / ISessionHost 5 / 4 属性 / 4 空接口）——
+    // —— Task 8：Host 层（options 3 位置 + 8 init = 11 字段 / ISessionHost 5 / 4 属性 / 4 子接口）——
 
     // 只有三个必填是位置参数（18 §二 L216-232）：可选八项是 init 属性，mod 只写自己关心的那一项。
     [Fact] public void AgentSessionOptions_has_3_positional_parameters()
@@ -277,14 +277,18 @@ public sealed class ContractShapeTests
     [Fact] public void IPiUnityHost_has_4_properties() => Assert.Equal(4,
         typeof(IPiUnityHost).GetProperties(BindingFlags.Public|BindingFlags.Instance|BindingFlags.DeclaredOnly).Length);
 
-    // 四个子接口有意为空（spec §4.7 Q2）：它们在 Node 里是免费的，没有 pi 依据，
-    // 成员由 P5.1 的 TestHost / P5.9 的 UnityHost 定——本层编一个成员就是替实现者拍板。
-    [Fact] public void Four_host_sub_interfaces_have_no_members()
+    // P5.0 的这一条锁的是"四个子接口还没有成员"（24-b §五 当时判"没有 pi 依据，不编"）。
+    // P5.1 按 TestHost 的需要补了 12 个成员 → 到期改写（D-279 的到期规则）。
+    // 成员的**数量**由 HostContractTests 钉；这里只钉"它们是 IPiUnityHost 的属性类型"。
+    [Fact]
+    public void Four_host_sub_interfaces_are_still_the_property_types()
     {
-        // 用 DoesNotContain 而不是 !Any 的 Empty（xUnit2029）：断言意图相同——这四个接口的成员集合里没有方法 / 属性。
-        foreach (var t in new[] { typeof(IFileStore), typeof(ILlmTransport),
-                                  typeof(IMainThread), typeof(ISnapshotSource) })
-            Assert.DoesNotContain(t.GetMembers(BindingFlags.Public|BindingFlags.Instance|BindingFlags.DeclaredOnly),
-                m => m is MethodInfo { IsSpecialName: false } or PropertyInfo);
+        var props = typeof(IPiUnityHost)
+            .GetProperties(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly)
+            .ToDictionary(p => p.Name, p => p.PropertyType);
+        Assert.Equal(typeof(IFileStore), props["Files"]);
+        Assert.Equal(typeof(ILlmTransport), props["Transport"]);
+        Assert.Equal(typeof(IMainThread), props["MainThread"]);
+        Assert.Equal(typeof(ISnapshotSource), props["Snapshot"]);
     }
 }

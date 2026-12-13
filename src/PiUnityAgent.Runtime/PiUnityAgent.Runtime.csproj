@@ -10,4 +10,8 @@
     <ProjectReference Include="..\PiUnityAgent.Core\PiUnityAgent.Core.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="PiUnityAgent.Runtime.Tests" />
+  </ItemGroup>
+
 </Project>
