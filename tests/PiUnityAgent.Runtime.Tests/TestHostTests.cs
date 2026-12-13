@@ -39,8 +39,65 @@ public sealed class TestHostTests
         var fs = new MemoryFileStore();
         await fs.WriteAllTextAsync("W/a.jsonl", "x", default);
         await fs.WriteAllTextAsync("W2/a.jsonl", "x", default);
+        await fs.WriteAllTextAsync("W/sub/b.jsonl", "x", default);
+
         var files = await fs.ListFilesAsync("W", "*", default);
-        Assert.Equal(new[] { "a.jsonl" }, files);
+        Assert.Equal(new[] { "a.jsonl" }, files);        // 子目录里的 b.jsonl 不出现（不递归）
+
+        var nested = await fs.ListFilesAsync("W/sub", "*", default);
+        Assert.Equal(new[] { "b.jsonl" }, nested);       // 逐层列：子目录本身列得出来，说明不是"把子目录名当文件"
+    }
+
+    // 28 §四 的路径穿越防线：拒绝必须是"抛"，不能归一后照写——照写就等于把文件写到存档根外面。
+    [Fact]
+    public async Task FileStore_rejects_path_traversal()
+    {
+        var fs = new MemoryFileStore();
+        await Assert.ThrowsAsync<ArgumentException>(() => fs.AppendLineAsync("W/../escape.jsonl", "x", default));
+        await Assert.ThrowsAsync<ArgumentException>(() => fs.WriteAllTextAsync("..\\escape.txt", "x", default));
+        await Assert.ThrowsAsync<ArgumentException>(() => fs.ReadAllTextAsync("/abs.txt", default));
+        await Assert.ThrowsAsync<ArgumentException>(() => fs.ExistsAsync("C:/abs.txt", default));
+        Assert.Empty(fs.Snapshot());   // 被拒的写一个字节都没落下
+    }
+
+    // 一条路径只有一种写法：整文件写过再按行追加是混用（28 §四）；反方向是"整份替换"，不是混用。
+    [Fact]
+    public async Task FileStore_rejects_mixing_line_and_whole_file_modes()
+    {
+        var fs = new MemoryFileStore();
+        await fs.WriteAllTextAsync("W/cfg.txt", "whole", default);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => fs.AppendLineAsync("W/cfg.txt", "line", default));
+
+        await fs.AppendLineAsync("W/log.jsonl", "old", default);
+        await fs.WriteAllTextAsync("W/log.jsonl", "new", default);
+        var lines = new List<string>();
+        await foreach (var l in fs.ReadLinesAsync("W/log.jsonl", default)) lines.Add(l);
+        Assert.Equal(new[] { "new" }, lines);                              // 整份替换清掉了行缓冲
+        Assert.Equal("new", await fs.ReadAllTextAsync("W/log.jsonl", default));
+    }
+
+    // Exists / Delete / Snapshot 三个成员此前零调用点：删除不幂等、快照是活视图而不是副本，都只有这里抓得到。
+    [Fact]
+    public async Task FileStore_exists_delete_and_snapshot_agree()
+    {
+        var fs = new MemoryFileStore();
+        Assert.False(await fs.ExistsAsync("W/a.jsonl", default));
+
+        await fs.AppendLineAsync("W/a.jsonl", "one", default);
+        await fs.AppendLineAsync("W/a.jsonl", "two", default);
+        await fs.WriteAllTextAsync("W/b.txt", "v", default);
+        Assert.True(await fs.ExistsAsync("W/a.jsonl", default));
+        Assert.True(await fs.ExistsAsync("W/b.txt", default));
+
+        var snapshot = fs.Snapshot();
+        Assert.Equal("one\ntwo", snapshot["W/a.jsonl"].TrimEnd('\n'));      // 尾随 \n 是 P5.2 的事，这里不钉死
+        Assert.Equal("v", snapshot["W/b.txt"]);
+
+        await fs.DeleteAsync("W/a.jsonl", default);
+        await fs.DeleteAsync("W/a.jsonl", default);                        // 幂等：不存在不抛
+        Assert.False(await fs.ExistsAsync("W/a.jsonl", default));
+        Assert.Null(await fs.ReadAllTextAsync("W/a.jsonl", default));
+        Assert.Contains("W/a.jsonl", snapshot);                            // 快照是副本，不随后续删除消失
     }
 
     [Fact]
@@ -48,8 +105,13 @@ public sealed class TestHostTests
     {
         var t = new FakeLlmTransport();
         var r1 = new FakeResponse(200, "a");
+        var r2 = new FakeResponse(201, "b");
         t.Enqueue(r1);
+        t.Enqueue(r2);
         Assert.Same(r1, await t.SendAsync(MakeRequest(), null, default));
+        Assert.Same(r2, await t.SendAsync(MakeRequest(), null, default));
+        using (var reader = new StreamReader(r2.Body))
+            Assert.Equal("b", reader.ReadToEnd());     // 响应体真的是构造时给的文本，不是空流
         await Assert.ThrowsAsync<InvalidOperationException>(() => t.SendAsync(MakeRequest(), null, default));
     }
 
@@ -59,6 +121,10 @@ public sealed class TestHostTests
         var mt = new ImmediateMainThread();
         Assert.True(mt.IsMainThread);
         Assert.Equal(7, await mt.InvokeAsync(() => Task.FromResult(7), default));
+
+        var ran = false;
+        await mt.InvokeAsync(() => { ran = true; return Task.CompletedTask; }, default);   // 非泛型重载
+        Assert.True(ran);
     }
 
     [Fact]
