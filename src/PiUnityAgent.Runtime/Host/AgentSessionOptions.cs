@@ -7,7 +7,7 @@ using PiUnityAgent.Runtime.Types;
 namespace PiUnityAgent.Runtime.Host;
 
 // 装配输入：单会话的 options（18 §二 L216-232，3 个位置参数 + 8 个 init 属性 = 11 字段）
-// + 每 mod root 一份的 PiSettings（18 §PiSettings）+ 健康阈值 HealthPolicy（18 / 19 §B.6.10，D-268⑦）
+// + 每 mod root 一份的 PiSettings（18 §PiSettings）+ 健康阈值 HealthPolicy（18 / 19 §B.6.10，**TODO #52**）
 // + 会话存储的实现面 ISessionStore（有意为空，TODO #16）。
 // 默认值口径（spec §4.2 / D-274）：禁 required；非空 string = string.Empty；"没指定"用 null——18 §二 L232：
 // `null` 表达"这个 mod 没有"，空实现表达"有但是空的"；前者能被框架分辨并填默认值，后者不能。
@@ -81,10 +81,13 @@ public sealed record PiSettings
     public TimeSpan IdleThreadTimeout { get; init; } = TimeSpan.FromMinutes(5);
 }
 
-/// <summary>健康判定的阈值（18 §<c>PiSettings</c> / 19 §B.6.10，<b>3 个字段</b>，D-268⑦）。</summary>
+/// <summary>健康判定的阈值（18 §<c>PiSettings</c> / 19 §B.6.10，<b>3 个字段</b>，<b>TODO #52</b>）。</summary>
 /// <remarks>
 /// <para><b>为什么是三个而不是 <c>18</c> 表格里的四个</b>：表里"心跳超时 / 失败上限 / 重启上限 / Abort 超时"的"失败上限"与
-/// "重启上限"是同一件事的两种说法（连续失败 → 重启），D-268⑦ 收为 <c>MaxRestarts</c> 一个字段。</para>
+/// "重启上限"是同一件事的两种说法（连续失败 → 重启），本层收为 <c>MaxRestarts</c> 一个字段。</para>
+/// <para><b>这条合并没有决策背书，已挂 <c>TODO</c> #52</b>（原注释引 D-268⑦ 是错的——那是 <c>SessionInfoEntry.ParentId</c>）。
+/// 两种可能：① 确实是同一个计数器（<c>14</c> L166「连续崩溃 3 次 → 放弃」只给一个数）；② 是两件事（连续失败 N 次<b>触发</b>一次重启 vs 重启 M 次后<b>放弃</b>）。
+/// <b>P5.8 写健康判定时裁决</b>，不许继续并着。</para>
 /// <para><b>判定必须由框架做</b>（D-100）：「等了 2 秒」在 <c>Idle</c> 与 <c>WaitingMainThread</c> 下含义相反，外部拿
 /// <c>LastHeartbeatTicks</c> 判不出来——所以阈值进 policy、判定结果作为 <c>Verdict</c> 出来。</para>
 /// <para><b>三个默认值是 P5.1 的起步值，不是实测结论</b>：<c>14</c> L257 / <c>19</c> L2114 都写明"取值要实测最长合法步骤"。
