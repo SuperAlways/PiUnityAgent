@@ -1,10 +1,7 @@
 using System.Collections.Generic;
 using System.Text.Json.Nodes;
-using System.Threading;
-using System.Threading.Tasks;
-using PiUnityAgent.Ai.Types;
-using PiUnityAgent.Core.Agent;
 using PiUnityAgent.Core.Tools;
+using PiUnityAgent.Runtime.Contracts;
 
 namespace PiUnityAgent.Runtime.Types;
 
@@ -76,38 +73,15 @@ public sealed record CommandInvocation(string Name, string Args);
 /// <remarks>
 /// <para><b>D-197 = <c>IToolContext</c> + <c>SetActiveTools</c> + <c>SetModel</c></b>，不给
 /// <c>exec</c>（无 shell）/ <c>navigate</c> / <c>fork</c>（在 Admin 面，命令不该直接调）/ <c>withSession</c>（群聊是 mod 自己协调）。</para>
-/// <para><b>与 <c>IToolContext</c> 的关系（已知缺口，P5.0 内待收口）</b>：<c>IToolContext</c> 在
-/// <c>Contracts/ITool.cs</c>（Task 7）才落地，本层引用不到它，因此这里把 7 个共用成员重复声明了一遍。
-/// <b><c>Documents</c> 刻意缺</b>——它的类型 <c>ISharedDocumentStore</c> 与 <c>IToolContext</c> 同生命周期，
-/// 按 P5.0 ledger 的裁决放 <c>Contracts/ITool.cs</c>，本层不能抢先定义（会与那里撞名 CS0101）。
-/// Task 7 建好 <c>IToolContext</c> 后，本接口应改为 <c>ICommandContext : IToolContext</c> 并删掉这 7 个重复成员，
-/// <c>Documents</c> 随继承进来。</para>
+/// <para><b>继承而不是重复声明</b>：<c>24</c> §8.3.2 的"≈"在这里落成真继承——
+/// <c>SessionKey</c> / <c>Status</c> / <c>RecentMessages</c> / <c>Documents</c> / <c>AppendEntry</c> /
+/// <c>InjectMessageAsync</c> / <c>GetCustomEntries</c> / <c>ExecuteToolAsync</c> 8 个成员随 <see cref="IToolContext"/> 进来，
+/// 本接口只声明命令独有的 2 个。（P5.0 Task 5 曾把其中 7 个逐一重复声明——`Documents` 因类型当时还没落地而缺席——那是临时的。）</para>
 /// <para>不给 <c>RunAsync</c>：命令可能在任何时刻被触发（含 run 进行中），直接开跑就是重入（18 §三之二·补）——
 /// 要模型做事就返回一段提示词，由框架在正常时机开跑。</para>
 /// </remarks>
-public interface ICommandContext
+public interface ICommandContext : IToolContext
 {
-    /// <summary>业务键（与 <c>IToolContext.SessionKey</c> 同义）。</summary>
-    string SessionKey { get; }
-
-    /// <summary>会话状态快照（不是活引用）。</summary>
-    AgentStatus Status { get; }
-
-    /// <summary>最近消息的只读副本（loop 切好的）。</summary>
-    IReadOnlyList<Message> RecentMessages { get; }
-
-    /// <summary>存一条扩展私有状态，立刻落盘，不进模型上下文。<b>返回 entry id</b>（与 <c>GetCustomEntries</c> 配对）。</summary>
-    string AppendEntry(string customType, object? data = null);
-
-    /// <summary>说一句话：落成 <c>custom_message</c> entry，按开关决定进不进上下文 / 摘要 / 叫不叫醒模型。</summary>
-    Task InjectMessageAsync(InjectedMessage msg, CancellationToken ct = default);
-
-    /// <summary>读回自己的抽屉：当前分支 + 只返回 <c>custom</c> 类型 + 必须指定 <c>customType</c>。</summary>
-    IReadOnlyList<CustomEntrySnapshot> GetCustomEntries(string customType, int max = 50);
-
-    /// <summary>命令内部调一个工具（走完整管线：过 Guard、发事件、记 usage）。失败不抛，看 <c>IsError</c>。</summary>
-    ValueTask<AgentToolCallOutcome> ExecuteToolAsync(string name, JsonNode? args, CancellationToken ct = default);
-
     /// <summary>改这一轮的工具集（传工具名）；返回实际生效的集合（未注册的名字被忽略并产一条 diagnostic）。</summary>
     IReadOnlyList<string> SetActiveTools(IReadOnlyList<string> names);
 

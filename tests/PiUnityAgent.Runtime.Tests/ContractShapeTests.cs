@@ -161,4 +161,48 @@ public sealed class ContractShapeTests
 
     [Fact] public void RunToolAsync_is_on_Control()
         => Assert.NotNull(typeof(IAgentSessionControl).GetMethod("RunToolAsync"));
+
+    // —— Task 7：实现面接口（8 / 8 / 2 / 19 / 3）——
+
+    [Fact] public void ITool_has_8() => Assert.Equal(8, MemberCount(typeof(ITool)));
+
+    [Fact] public void IToolContext_has_8() => Assert.Equal(8, MemberCount(typeof(IToolContext)));
+
+    [Fact] public void IExtension_has_2() => Assert.Equal(2, MemberCount(typeof(IExtension)));
+
+    [Fact] public void IExtensionHost_has_19() => Assert.Equal(19, MemberCount(typeof(IExtensionHost)));
+
+    [Fact] public void IArtifactStore_has_3() => Assert.Equal(3, MemberCount(typeof(IArtifactStore)));
+
+    // brief 的 5 条计数断言之外补的两条：其余 6 个实现面的成员数也是契约（Task 7 的成员账），
+    // 以及 ICommandContext = IToolContext + SetActiveTools + SetModel（24 §8.3.2 / D-197）这条改造。
+    [Fact]
+    public void Other_implement_surfaces_have_their_documented_counts()
+    {
+        Assert.Equal(1, MemberCount(typeof(IToolGuard)));
+        Assert.Equal(4, MemberCount(typeof(IContextSection)));
+        Assert.Equal(3, MemberCount(typeof(IContextSectionContext)));
+        Assert.Equal(2, MemberCount(typeof(ICompactionStrategy)));
+        Assert.Equal(5, MemberCount(typeof(IPromptTemplate)));
+        Assert.Equal(3, MemberCount(typeof(IExactToolRepeatPolicy)));
+    }
+
+    [Fact]
+    public void ICommandContext_is_IToolContext_plus_two()
+    {
+        Assert.True(typeof(IToolContext).IsAssignableFrom(typeof(ICommandContext)));
+        Assert.Equal(2, MemberCount(typeof(ICommandContext)));   // SetActiveTools + SetModel，8 个共用成员靠继承
+    }
+
+    [Fact]
+    public void All_15_implementation_and_narrow_interfaces_exist()
+    {
+        var names = new[] { "ITool","IToolContext","IContextSection","IContextSectionContext",
+                            "ICompactionStrategy","IPromptTemplate","IToolGuard","IExactToolRepeatPolicy",
+                            "IArtifactStore","IExtension","IExtensionHost",
+                            "IModelCatalog","ICredentialStore","IModelCatalogAdmin","ILlmGateway" };
+        var asm = typeof(ITool).Assembly;
+        var missing = names.Where(n => asm.GetType("PiUnityAgent.Runtime.Contracts." + n) is null);
+        Assert.Empty(missing);
+    }
 }

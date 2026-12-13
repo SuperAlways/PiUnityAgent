@@ -175,6 +175,21 @@ public sealed record CacheWarmingDecision(
     bool EconomicsAvailable,                        // 价格或 prompt 大小未知时为 false
     CacheWarmingAction Action);
 
+/// <summary>预热决策钩子的 payload（<c>23</c> §6.2.4；<c>IExtensionHost.OnCacheWarmingDecision</c> 的参数）。</summary>
+/// <remarks>
+/// <para><b>只有四个字段</b>（<c>23</c> §6.2.4 的代码块，逐字）：其余信息（模型、上下文大小、是否 idle）扩展从
+/// <c>AgentStatus</c> 与 <c>IModelCatalog</c> 自己拿——<b>不塞进 payload，避免它变成"什么都给"的胖对象</b>。</para>
+/// <para><b>它是决策钩子不是事件</b>（<c>18</c> 的决策点表第 5 项）：要读扩展的返回值，所以不进 <c>AgentSessionEvent</c>。</para>
+/// <para><c>Action</c> 是<b>框架的建议</b>：扩展可以双向覆盖（框架说 <c>Stop</c>，扩展可说 <c>Warm</c>）；
+/// <c>EconomicsAvailable == false</c> 时强行 warm 可能白花钱（<c>23</c> §6.2.4 的警告）。</para>
+/// <para>触发时机：<b>只在预热定时器到点、真准备发那次续命请求之前</b>——不是每轮请求前。</para>
+/// </remarks>
+public sealed record CacheWarmingDecisionEvent(
+    decimal WarmCost,
+    decimal MissCost,
+    float ContinuationProbability,
+    CacheWarmingAction Action);                    // 框架的建议
+
 /// <summary>扩展对一次预热决策的答复（spec §4.7-3 现判；被 <c>OnCacheWarmingDecision</c> 的签名引用）。</summary>
 /// <remarks>
 /// 形状依据：`23` §6.2.4 的语义表——扩展可以双向覆盖（框架说 <c>Stop</c>，扩展可说 <c>Warm</c>），

@@ -7,7 +7,8 @@ using PiUnityAgent.Runtime.Entries;
 namespace PiUnityAgent.Runtime.Types;
 
 // 运行期的值类型：run 的结果 / 队列快照 / 注入 / 导航与压缩 / 资源目录 / 凭据 / 上下文溯源 / 存储键。
-// 出处：24-b §4.3（逐字抄）+ 36 §4.3（ModelContextSnapshot）+ 38 §2.3 / 08 §7.1（StorageKey）+ 29 §七（ResourceRoot）。
+// 出处：24-b §4.3（逐字抄）+ 24-b §3.2（四个拦截点类型，D-239）+ 36 §4.3（ModelContextSnapshot）
+// + 38 §2.3 / 08 §7.1（StorageKey）+ 29 §七（ResourceRoot）。
 // 默认值口径（spec §4.2 / D-274）：禁 required；非空 string = string.Empty；列表 = Array.Empty<T>()；
 // 抽象类型或"空值是无效值"才用 null!，且每处带注释（本文件两处：两个 FirstKeptEntryId 切点）。
 
@@ -156,6 +157,93 @@ public sealed record CompactionPlan
 
     /// <summary>压缩前的 token 数。</summary>
     public int TokensBefore { get; init; }
+}
+
+/// <summary>框架即将压缩：把"要压什么"摆给扩展看（24-b §3.2，D-239；<c>OnBeforeCompact</c> 的参数）。</summary>
+/// <remarks>
+/// <para><b><see cref="EntriesToCompact"/> 给完整内容</b>（D-194）：扩展否决前要看清"要压掉的是什么"，给 id 列表它判不了；
+/// 与 <see cref="CompactionPlan.EntriesToCompact"/> 同源。</para>
+/// <para><b>判据</b>（<c>18</c> §拦截点表）：<c>OnBeforeCompact</c> <b>只否决这一次</b>——换算法走
+/// <see cref="Contracts.ICompactionStrategy"/> 的注册面，不在这里改切点。</para>
+/// </remarks>
+public sealed record CompactProposal
+{
+    /// <summary>要压掉的那些 entry（完整内容）。</summary>
+    public IReadOnlyList<SessionEntry> EntriesToCompact { get; init; } = Array.Empty<SessionEntry>();
+
+    /// <summary>切点：从这条开始保留。<c>null!</c> 只为顶住 CS8618——空串是无效切点（D-274 情形②）。</summary>
+    public string FirstKeptEntryId { get; init; } = null!;
+
+    /// <summary>压缩前的 token 数。</summary>
+    public int TokensBefore { get; init; }
+
+    /// <summary>上一次的摘要；<c>null</c> = 还没压过。</summary>
+    public string? CurrentSummary { get; init; }
+
+    /// <summary>压缩模式（<see cref="CompactionMode"/>：<c>AfterRun</c> / <c>Interrupt</c>）。</summary>
+    public CompactionMode Mode { get; init; }
+
+    /// <summary>玩家 / 调用方给的额外要求；<c>null</c> = 没有。</summary>
+    public string? CustomInstructions { get; init; }
+}
+
+/// <summary>扩展对一次压缩的答复（24-b §3.2，D-239）：<b>只否决这一次</b>。</summary>
+/// <remarks>
+/// <para><b>只有 <c>Allow</c> + <c>Reason</c>，没有"改切点"</b>（<c>18</c> §拦截点表）：能改切点就等于换算法，
+/// 拦截点会吃掉注册面。</para>
+/// <para><see cref="Approve"/> / <see cref="Veto"/> 是 <c>24-b</c> 给的构造便利（模块作者面），不是框架调用点。</para>
+/// </remarks>
+public sealed record CompactDecision
+{
+    /// <summary><c>true</c> = 照常压缩；<c>false</c> = 否决这一次（不换算法）。</summary>
+    public bool Allow { get; init; }
+
+    /// <summary>否决理由；<b>回给 UI / 日志，不回给模型</b>（压缩被否决时模型不需要知道"有个扩展不同意"）。</summary>
+    public string? Reason { get; init; }
+
+    /// <summary>照常压缩。</summary>
+    public static CompactDecision Approve() => new() { Allow = true };
+
+    /// <summary>否决这一次，并给出理由。</summary>
+    public static CompactDecision Veto(string reason) => new() { Allow = false, Reason = reason };
+}
+
+/// <summary>框架即将导航：把"从哪到哪、丢掉什么"摆给扩展看（24-b §3.2，D-239；<c>OnBeforeNavigate</c> 的参数）。</summary>
+/// <remarks>判据（<c>18</c> §拦截点表）：它决定<b>世界漂移说明怎么写</b>——"怎么向模型说明世界变了"是 mod 的业务判断。</remarks>
+public sealed record NavigateProposal
+{
+    /// <summary>当前叶子（从哪走）。</summary>
+    public string FromLeafId { get; init; } = string.Empty;
+
+    /// <summary>要去的 entry（目标叶子）。</summary>
+    public string TargetId { get; init; } = string.Empty;
+
+    /// <summary>被放弃的分支上有多少条（与 <see cref="ForkPoint.DiscardedCount"/> 同源）。</summary>
+    public int DiscardedCount { get; init; }
+
+    /// <summary>要不要为被放弃的分支写摘要（= <see cref="NavigateOptions.Summarize"/>）。</summary>
+    public bool WillSummarize { get; init; }
+
+    /// <summary>新分支的标签（= <see cref="NavigateOptions.Label"/>）；<c>null</c> = 没给。</summary>
+    public string? Label { get; init; }
+}
+
+/// <summary>扩展对一次导航的答复（24-b §3.2，D-239）：放不放行 + 世界漂移说明怎么写。</summary>
+/// <remarks><see cref="DriftNote"/> <b>可空</b>：框架有默认文案，扩展只在自己有话说时才写（<c>21</c> §4.2 的
+/// <c>NavigatedPayload.InjectedDriftNote</c>）。<c>Veto</c> 的理由走同一个字段——<c>Allow = false</c> 时那句话要回给玩家。</remarks>
+public sealed record NavigateDecision
+{
+    /// <summary><c>true</c> = 放行；<c>false</c> = 拒绝这次导航。</summary>
+    public bool Allow { get; init; }
+
+    /// <summary>写进 <c>branch_summary</c> entry 的"你换了分支"说明；<c>null</c> = 框架用默认文案。</summary>
+    public string? DriftNote { get; init; }
+
+    /// <summary>放行，可选地给一段自定义漂移说明。</summary>
+    public static NavigateDecision Approve(string? driftNote = null) => new() { Allow = true, DriftNote = driftNote };
+
+    /// <summary>拒绝这次导航，理由放进 <see cref="DriftNote"/> 回给玩家。</summary>
+    public static NavigateDecision Veto(string reason) => new() { Allow = false, DriftNote = reason };
 }
 
 /// <summary>资源目录（19 B.6.7）：七个列表，一类资源一栏，不为它加接口成员。</summary>
