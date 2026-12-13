@@ -93,7 +93,7 @@ public sealed record CompactionEntry : SessionEntry
 /// <summary>第 5 种 · <c>ThinkingLevelChange</c>：思考档位变更。投影产出 <c>[]</c>，走状态旁路（20 §6.6）。</summary>
 public sealed record ThinkingLevelChangeEntry : SessionEntry
 {
-    /// <summary>变更后的档位。存字符串而不是枚举：落盘格式一旦发布就冻结（20 §5）。</summary>
+    /// <summary>变更后的档位。存字符串而不是枚举：落盘格式一旦发布就冻结（20 §2）。</summary>
     public string ThinkingLevel { get; init; } = string.Empty;
 }
 
