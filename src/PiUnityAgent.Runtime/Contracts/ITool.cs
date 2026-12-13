@@ -66,8 +66,8 @@ public interface ITool
         ToolInvocation invocation,
         IToolContext ctx,
         CancellationToken ct)
-        // 写法挤压（同 D-276 的先例）：`24` §8.2.1 写 `ValueTask.FromResult(...)`，但 `ValueTask.FromResult`
-        // 是 .NET 5 才有的静态方法，netstandard2.1 没有——用等价的构造函数，语义一字不差。
+        // 写法挤压（同 D-276 的先例）：`24` §8.2.1 原写 `ValueTask.FromResult(...)`，但 `ValueTask.FromResult`
+        // 是 .NET 5 才有的静态方法，netstandard2.1 没有（D-278）——`24` L614 已改为等价的构造函数写法，这里与它一致。
         => new ValueTask<ToolReconcile>(new ToolReconcile(ReconcileVerdict.Unknown, null));
 }
 

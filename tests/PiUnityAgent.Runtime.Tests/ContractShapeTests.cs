@@ -2,6 +2,7 @@ using System.Reflection;
 using PiUnityAgent.Runtime.Contracts;
 using PiUnityAgent.Runtime.Entries;
 using PiUnityAgent.Runtime.Events;
+using PiUnityAgent.Runtime.Host;
 using PiUnityAgent.Runtime.Types;
 
 namespace PiUnityAgent.Runtime.Tests;
@@ -166,6 +167,11 @@ public sealed class ContractShapeTests
 
     [Fact] public void ITool_has_8() => Assert.Equal(8, MemberCount(typeof(ITool)));
 
+    // 成员数抓不到"默认体被删"——抽象方法同样是 MemberInfo，删掉函数体 ITool 仍是 8 个成员。
+    // ReconcileAsync 的默认体是契约本身（D-277：可选 → 必选是 ① 层的决定），本 task 期间它已回归过一次。
+    [Fact] public void ITool_ReconcileAsync_has_a_default_body()
+        => Assert.False(typeof(ITool).GetMethod("ReconcileAsync")!.IsAbstract);
+
     [Fact] public void IToolContext_has_8() => Assert.Equal(8, MemberCount(typeof(IToolContext)));
 
     [Fact] public void IExtension_has_2() => Assert.Equal(2, MemberCount(typeof(IExtension)));
@@ -204,5 +210,39 @@ public sealed class ContractShapeTests
         var asm = typeof(ITool).Assembly;
         var missing = names.Where(n => asm.GetType("PiUnityAgent.Runtime.Contracts." + n) is null);
         Assert.Empty(missing);
+    }
+
+    // —— Task 8：Host 层（options 11 参数 / ISessionHost 5 / 4 属性 / 4 空接口）——
+
+    [Fact] public void AgentSessionOptions_has_11_parameters()
+        => Assert.Equal(11, typeof(AgentSessionOptions).GetConstructors().Single()
+            .GetParameters().Length);
+
+    // DisplayName 是第 11 位（D-269①）：18 的十字段漏了它，24 §3.1 把静态显示名归 R3。
+    // 位置不能只靠"多一个"证明——错序同样是 11 个。
+    [Fact] public void DisplayName_is_the_11th()
+        => Assert.Equal("DisplayName", typeof(AgentSessionOptions).GetConstructors().Single()
+            .GetParameters()[10].Name);
+
+    [Fact] public void ISessionHost_has_5() => Assert.Equal(5, MemberCount(typeof(ISessionHost)));
+
+    [Fact] public void ISessionHost_has_WorldId_and_SetWorldAsync()
+    {
+        Assert.NotNull(typeof(ISessionHost).GetProperty("WorldId"));
+        Assert.NotNull(typeof(ISessionHost).GetMethod("SetWorldAsync"));
+    }
+
+    [Fact] public void IPiUnityHost_has_4_properties() => Assert.Equal(4,
+        typeof(IPiUnityHost).GetProperties(BindingFlags.Public|BindingFlags.Instance|BindingFlags.DeclaredOnly).Length);
+
+    // 四个子接口有意为空（spec §4.7 Q2）：它们在 Node 里是免费的，没有 pi 依据，
+    // 成员由 P5.1 的 TestHost / P5.9 的 UnityHost 定——本层编一个成员就是替实现者拍板。
+    [Fact] public void Four_host_sub_interfaces_have_no_members()
+    {
+        // 用 DoesNotContain 而不是 !Any 的 Empty（xUnit2029）：断言意图相同——这四个接口的成员集合里没有方法 / 属性。
+        foreach (var t in new[] { typeof(IFileStore), typeof(ILlmTransport),
+                                  typeof(IMainThread), typeof(ISnapshotSource) })
+            Assert.DoesNotContain(t.GetMembers(BindingFlags.Public|BindingFlags.Instance|BindingFlags.DeclaredOnly),
+                m => m is MethodInfo { IsSpecialName: false } or PropertyInfo);
     }
 }

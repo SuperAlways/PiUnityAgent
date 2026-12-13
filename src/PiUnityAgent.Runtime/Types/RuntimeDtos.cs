@@ -6,9 +6,10 @@ using PiUnityAgent.Runtime.Entries;
 
 namespace PiUnityAgent.Runtime.Types;
 
-// 运行期的值类型：run 的结果 / 队列快照 / 注入 / 导航与压缩 / 资源目录 / 凭据 / 上下文溯源 / 存储键。
+// 运行期的值类型：run 的结果 / 队列快照 / 注入 / 导航与压缩 / 资源目录 / 凭据 / 上下文溯源 / 存储键
+// + 一个只读端口 IResourceSource（它与 ResourceRoot 同源，放在同一个文件）。
 // 出处：24-b §4.3（逐字抄）+ 24-b §3.2（四个拦截点类型，D-239）+ 36 §4.3（ModelContextSnapshot）
-// + 38 §2.3 / 08 §7.1（StorageKey）+ 29 §七（ResourceRoot）。
+// + 38 §2.3 / 08 §7.1（StorageKey）+ 29 §七（ResourceRoot + IResourceSource，D-269②）。
 // 默认值口径（spec §4.2 / D-274）：禁 required；非空 string = string.Empty；列表 = Array.Empty<T>()；
 // 抽象类型或"空值是无效值"才用 null!，且每处带注释（本文件两处：两个 FirstKeptEntryId 切点）。
 
@@ -341,3 +342,18 @@ public readonly record struct StorageKey(string WorldId, string TaiwuId, string 
 /// 框架不管来源怎么组织，只管"读出来的是什么"——多包场景由 mod 侧合成一个列表，不为每类资源开一个方法。
 /// </remarks>
 public readonly record struct ResourceRoot(string Prefix, string Directory);
+
+/// <summary>资源来源：只声明"虚拟前缀 → 物理目录"的根列表（29 §七；D-269②）。</summary>
+/// <remarks>
+/// <para><b>它取代了 <c>19</c> B.6.7 那版四个 <c>Read*</c> 方法</b>（D-269②）：那版把"资源分类"写进了接口——<b>加一类资源就要改接口</b>；
+/// 本版是"框架不管来源怎么组织，只管读出来的是什么"。<c>ResourceBlob</c> 一并作废（分类由 <see cref="ResourceCatalog"/> 的七个列表承担）。</para>
+/// <para><b>per-session，不是 per-cwd</b>（D-049 / <c>18</c> §三）：药老与说书人可能在同一个游戏目录下，但读不同的人设与世界书。</para>
+/// <para><b>为什么给根列表而不是 <c>Resolve(virtualPath)</c> 函数</b>（<c>29</c> §7.1）：给根列表 = 给能力（拼路径与越界校验由框架做一次）；
+/// 给解析函数 = 给零件（每个 mod 都要自己正确实现路径拼接 + 越界防护）。</para>
+/// </remarks>
+public interface IResourceSource
+{
+    /// <summary>只读根的列表：虚拟前缀 → 物理目录。</summary>
+    /// <remarks>例：<c>{ Prefix = "skills", Directory = "D:/Mods/yaolao/skills" }</c> / <c>{ Prefix = "lore", ... }</c>。</remarks>
+    IReadOnlyList<ResourceRoot> Roots { get; }
+}
