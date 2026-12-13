@@ -3,7 +3,7 @@ using PiUnityAgent.Ai.Types;
 using PiUnityAgent.Runtime.Probe;
 using PiUnityAgent.Runtime.Probe.Entries;
 
-namespace PiUnityAgent.Runtime.Tests;
+namespace PiUnityAgent.Runtime.Probe.Tests;
 
 /// <summary>
 /// 薄切片的验收：`RunAsync → 模型 → 写 entry → 重开 → 读回来` 是否闭合。

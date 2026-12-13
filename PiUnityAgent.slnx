@@ -18,5 +18,7 @@
     <Project Path="tests/PiUnityAgent.Ai.Tests/PiUnityAgent.Ai.Tests.csproj" />
     <Project Path="tests/PiUnityAgent.Core.Tests/PiUnityAgent.Core.Tests.csproj" />
     <Project Path="tests/PiUnityAgent.Hosts.Net8.Tests/PiUnityAgent.Hosts.Net8.Tests.csproj" />
+    <Project Path="tests/PiUnityAgent.Runtime.Probe.Tests/PiUnityAgent.Runtime.Probe.Tests.csproj" />
+    <Project Path="tests/PiUnityAgent.Runtime.Tests/PiUnityAgent.Runtime.Tests.csproj" />
   </Folder>
 </Solution>
