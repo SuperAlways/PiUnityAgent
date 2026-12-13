@@ -110,7 +110,7 @@ public enum EnqueueDisposition
     Rejected,
 }
 
-/// <summary>触发源在队列里的位置（24-b §4.2 / 21 §4.2；23 L755 的两值版已过时——Direct 见 D-266）。</summary>
+/// <summary>触发源在队列里的位置（21 §4.2 / 24-b §4.2。Direct = RunAsync 直接调，不来自队列 —— 23 曾漏它，见 D-272）。</summary>
 public enum QueueSlot
 {
     Direct,
