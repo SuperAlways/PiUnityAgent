@@ -1,10 +1,11 @@
 using System.Reflection;
 using PiUnityAgent.Runtime.Entries;
+using PiUnityAgent.Runtime.Events;
 using PiUnityAgent.Runtime.Types;
 
 namespace PiUnityAgent.Runtime.Tests;
 
-/// <summary>契约形状断言：枚举基数 + AgentStatus / ModelRef 的存值与派生计数 + 11 种 entry。</summary>
+/// <summary>契约形状断言：枚举基数 + AgentStatus / ModelRef 的存值与派生计数 + 11 种 entry + 24 种事件的 payload。</summary>
 public sealed class ContractShapeTests
 {
     [Fact]
@@ -75,5 +76,30 @@ public sealed class ContractShapeTests
         Assert.Equal(typeof(string), p.PropertyType);   // 不是 string?
         // PropertyType 对 string 与 string? 都是 string——可空性要读 nullability 元数据才分得出。
         Assert.Equal(NullabilityState.NotNull, new NullabilityInfoContext().Create(p).ReadState);
+    }
+
+    [Fact]
+    public void Every_event_kind_has_a_payload_type()
+    {
+        var asm = typeof(AgentSessionEvent).Assembly;
+        var missing = new List<string>();
+        foreach (AgentSessionEventKind kind in Enum.GetValues(typeof(AgentSessionEventKind)))
+        {
+            var name = kind + "Payload";
+            // RunEnded / EntryAppended / CompactionEnded / CrashDetected / HealthChanged 用既有 DTO
+            var reused = new[] { "RunEnded", "EntryAppended", "CompactionEnded", "CrashDetected", "HealthChanged" };
+            if (reused.Contains(kind.ToString())) continue;
+            if (asm.GetType("PiUnityAgent.Runtime.Events." + name) is null) missing.Add(name);
+        }
+        Assert.Empty(missing);
+    }
+
+    [Fact]
+    public void Payload_count_is_19_plus_5_reused()
+    {
+        var payloads = typeof(AgentSessionEvent).Assembly.GetTypes()
+            .Where(t => t.Name.EndsWith("Payload") && t.Namespace == "PiUnityAgent.Runtime.Events")
+            .ToArray();
+        Assert.Equal(19, payloads.Length);
     }
 }
