@@ -316,6 +316,15 @@ public enum AuthKind
     OAuth,
 }
 
+/// <summary>自定义 provider 的认证方式（37 §六）；<c>ApiKeyHeader</c> 的 header 名在 <c>CustomProvider.ApiKeyHeaderName</c>。</summary>
+/// <remarks>为什么不是写死的 <c>x-api-key</c>：header 名可配，枚举值不该写死一个具体名字（37 §六）。<c>None</c> = 本地服务（Ollama / LM Studio）不要认证。</remarks>
+public enum AuthScheme
+{
+    Bearer,
+    ApiKeyHeader,
+    None,
+}
+
 /// <summary>会话怎么开始的（24-b §4.2.1，SessionStartedPayload.Origin）。</summary>
 public enum SessionOrigin
 {

@@ -1,0 +1,117 @@
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+using PiUnityAgent.Ai.Types;
+using PiUnityAgent.Runtime.Entries;
+using PiUnityAgent.Runtime.Events;
+using PiUnityAgent.Runtime.Types;
+
+namespace PiUnityAgent.Runtime.Contracts;
+
+/// <summary>读面：看快照 / 消息 / 查询 / 订阅（19 A.3，<b>23 个成员</b>）。</summary>
+/// <remarks>
+/// <para><b>面的判据</b>：Read = 不改任何状态（24 §三）。唯一有副作用的成员是 <c>Subscribe</c>（注册监听）。
+/// 写世界的 <c>RunToolAsync</c> 不在这里，在 <c>IAgentSessionControl</c>（D-266）。</para>
+/// <para><b>为什么这些必须 async</b>：触及 entries / 投影 / 磁盘的方法都是 <c>Task</c>，本地队列查询不是（19 §三）。</para>
+/// <para><b>成员数账</b>：21 个方法 / 属性 + 2 个窄接口能力（<c>ModelCatalog</c> / <c>LlmGateway</c>）= 23。</para>
+/// </remarks>
+public interface IAgentSessionRead
+{
+    // —— 快照 · 每帧一个引用 ——
+
+    /// <summary>会话状态的只读快照（31 存值 + 3 派生，D-236）。</summary>
+    AgentStatus Status { get; }
+
+    /// <summary>消息列表（COW 只读；元素是 <c>Ai</c> 的抽象 <c>Message</c> —— 文档里的 <c>AgentMessage</c> 是它的别名）。</summary>
+    IReadOnlyList<Message> Messages { get; }
+
+    // —— 只读值 ——
+
+    /// <summary>会话 id（第 3 层，与业务键无关）。</summary>
+    string SessionId { get; }
+
+    /// <summary>JSONL 文件路径；<c>null</c> = 还没落盘（内存会话）。</summary>
+    string? SessionFile { get; }
+
+    /// <summary>运行时改的名（<c>session_info</c> entry 的最新一条）。</summary>
+    string? SessionName { get; }
+
+    /// <summary>mod 在 options 里给的默认名。</summary>
+    string? DisplayName { get; }
+
+    // —— 同步查询（本地队列，不触盘、不跨线程）——
+
+    /// <summary><c>ClearQueue</c> 的无损版：看一眼排着什么，但不清。</summary>
+    IReadOnlyList<QueuedTrigger> GetQueued();
+
+    // —— 查询 · async（触及 entries / 投影）——
+
+    /// <summary>合并 + 凭据过滤后的可用模型（委托目标 <c>IModelCatalog.GetAvailableAsync</c>，D-248）。</summary>
+    Task<IReadOnlyList<ModelInfo>> ListAvailableModelsAsync(CancellationToken ct);
+
+    /// <summary>历史翻页（返回 entry 原料，不是投好的 UI 项）。</summary>
+    Task<HistoryPage> GetHistoryAsync(HistoryQuery q, CancellationToken ct);
+
+    /// <summary>最近的若干条 entry，可按 kind 过滤。</summary>
+    /// <remarks>
+    /// <paramref name="kinds"/> 是 <c>IReadOnlyCollection</c> 不是 <c>IReadOnlySet</c>——
+    /// 后者在 netstandard2.1 不存在（D-276）；<c>null</c> = 不过滤。
+    /// </remarks>
+    IReadOnlyList<SessionEntry> GetRecentEntries(int max = 50, IReadOnlyCollection<EntryKind>? kinds = null);
+
+    /// <summary>资源目录（含 Prompts / Commands / Skills…）。</summary>
+    Task<ResourceCatalog> GetResourceCatalogAsync(CancellationToken ct);
+
+    /// <summary>工具目录快照（给 UI 列表 / 开关用，不含 <c>ITool</c> 实例）。</summary>
+    Task<IReadOnlyList<ToolInfo>> GetToolCatalogAsync(CancellationToken ct);
+
+    /// <summary>可回退的分叉点。</summary>
+    Task<IReadOnlyList<ForkPoint>> GetForkPointsAsync(CancellationToken ct);
+
+    /// <summary>会话统计（token / 成本 / 轮次）。</summary>
+    Task<SessionStats> GetSessionStatsAsync(CancellationToken ct);
+
+    /// <summary>上下文用量。</summary>
+    Task<ContextUsage> GetContextUsageAsync(CancellationToken ct);
+
+    /// <summary>上下文装配预览（发给模型之前长什么样）。</summary>
+    Task<ContextPreview> BuildContextPreviewAsync(CancellationToken ct);
+
+    /// <summary>流式中途的部分消息（只读副本，不是活引用；每帧最多构造一次，见 19 A.3 的实现约束）。</summary>
+    Task<Message?> GetCurrentPartialAsync(CancellationToken ct);
+
+    // —— 查询 · async（I 面自造，pi 无对应）——
+
+    /// <summary>健康报告（本地判据，不上传）。</summary>
+    Task<HealthReport> GetHealthAsync(CancellationToken ct);
+
+    /// <summary>崩溃记录（限额 + 过期策略在实现侧）。</summary>
+    Task<IReadOnlyList<CrashRecord>> GetCrashesAsync(CancellationToken ct);
+
+    // —— 查询 · 同步（只依赖模型静态配置）——
+
+    /// <summary>全部思考档位（不因模型而变；模型支持哪些看 <c>ModelInfo.ThinkingLevels</c>，D-243）。</summary>
+    IReadOnlyList<ThinkingLevel> GetAvailableThinkingLevels();
+
+    // —— 听 · 唯一有副作用的成员 ——
+
+    /// <summary>订阅低频结构化事件。</summary>
+    /// <remarks>
+    /// 三条语义（19 A.3b）：① 回调<b>在主线程</b>触发；② <b>随帧分发</b>，延迟 ≤1 帧（不是即时推送）；
+    /// ③ <b>只收低频结构化事件</b>，高频 delta 走 <c>UiDelta</c> 队列。
+    /// <paramref name="kinds"/> = <c>null</c> 表示订阅全部；给了只推这几类。返回的 <see cref="IDisposable"/> 用于退订
+    /// （<b>不是</b> <c>IAsyncDisposable</c>——退订是内存操作）。
+    /// </remarks>
+    IDisposable Subscribe(
+        Action<AgentSessionEvent> listener,
+        IReadOnlyCollection<AgentSessionEventKind>? kinds = null);
+
+    // —— 窄接口 · 能力不是零件 ——
+
+    /// <summary>模型目录（读面：列模型 / 解析元数据，写 key 不在这里）。</summary>
+    IModelCatalog ModelCatalog { get; }
+
+    /// <summary>mod 自己发一次 LLM 请求的旁路入口（密钥不出 Runtime，D-085）。</summary>
+    ILlmGateway LlmGateway { get; }
+}

@@ -1,4 +1,5 @@
 using System.Reflection;
+using PiUnityAgent.Runtime.Contracts;
 using PiUnityAgent.Runtime.Entries;
 using PiUnityAgent.Runtime.Events;
 using PiUnityAgent.Runtime.Types;
@@ -140,4 +141,24 @@ public sealed class ContractShapeTests
     public void ToolInfo_ParameterSchema_is_JsonObject()
         => Assert.Equal(typeof(System.Text.Json.Nodes.JsonObject),
             typeof(ToolInfo).GetProperty("ParameterSchema")!.PropertyType);
+
+    // —— Task 6：三面接口（23 / 23 / 9）——
+
+    // DeclaredOnly 是必须的：不带它会连 object 的 ToString / Equals / GetHashCode / GetType 一起数进来。
+    // 只数方法（排除属性访问器 IsSpecialName）与属性本身，不数构造函数 / 字段 / 事件。
+    private static int MemberCount(Type t) =>
+        t.GetMembers(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly)
+         .Count(m => m is MethodInfo { IsSpecialName: false } or PropertyInfo);
+
+    [Fact] public void Read_has_23() => Assert.Equal(23, MemberCount(typeof(IAgentSessionRead)));
+
+    [Fact] public void Control_has_23() => Assert.Equal(23, MemberCount(typeof(IAgentSessionControl)));
+
+    [Fact] public void Admin_has_9() => Assert.Equal(9, MemberCount(typeof(IAgentSessionAdmin)));
+
+    [Fact] public void Total_is_55() => Assert.Equal(55,
+        MemberCount(typeof(IAgentSessionRead)) + MemberCount(typeof(IAgentSessionControl)) + MemberCount(typeof(IAgentSessionAdmin)));
+
+    [Fact] public void RunToolAsync_is_on_Control()
+        => Assert.NotNull(typeof(IAgentSessionControl).GetMethod("RunToolAsync"));
 }
