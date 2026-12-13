@@ -50,6 +50,7 @@
 | **48** | **`RefreshModelsAsync` 失败"产一条 diagnostic"走哪条通道**：`19` A.5b 边界 3 写"失败保留缓存 + 产一条 diagnostic"，但 diagnostic **不是 24 种事件之一**（`21` 是事件表的唯一权威）。走 `Diagnostics`（`BuildDiagnosticsAsync`，`TODO` #36 挂账）还是加一种事件（会改 24）？ | `37` §十二-6 / `19` A.5b | ⬜ 待裁决 |
 | ~~**49**~~ | ~~`WorldId` 没有生产端~~ | ✅ **已收口（D-265，2026-12-13）**：`WorldId` 归 **Host 级**——`ISessionHost` 加 `string WorldId { get; }` + `Task SetWorldAsync(string, CT)`（3 → 5 成员）。**三条候选两条否**：放 `AgentSessionOptions` 会串档（同档 6 场景给 6 遍，漏一个就串档，`20` §10.4 警告"写错人而且不报错"）；放 `PiSettings` 会把"配置"和"运行时事实"混一起。`17` §二之三 10 原话"这一步由 Host 做"。**`ISessionHost` 不在 54 里，54 不受影响** | `18` / `DECISIONS` D-265 | ✅ **已收口** |
 | **50** | **`ToolInvocation.Arguments` 的类型**：`24-b` §4.3 只写了"已净化、已校验"，**没写类型**。`Core.AgentTool.Execute` 实测收 `JsonNode? args`（`Func<string, JsonNode?, CancellationToken, AgentToolUpdateCallback?, Task<AgentToolResult>>`），所以 `Arguments` 应是 `JsonNode?`——**与 `Parameters` 的 `JsonObject` 不同**，因为 `Arguments` 是运行时数据（可能校验失败、可能是 null），`Parameters` 是声明 | `24-b` §4.3 / `24` §8.2.1 | ⬜ 待补 |
+| **51** | **`ResourceCatalog.Prompts` 用 `ResourceItem` 会丢 `Content`**（P5.0 Task 5 的现判）：`19` L550 说"`PromptTemplates` → `Prompts`，同一份数据"，但 `PromptTemplate` 全仓零形状，造它等于把 `IPromptTemplate` 复制成第二份冻结形状，所以 Task 5 选了 `ResourceItem`（有 `Name`/`Description`/`SourcePath`/`ModelVisible`，**没有 prompt 正文**）。**当前不是静默丢失**——靠 `SourcePath` 延迟读；但**「同一份数据」这句话不再逐字成立**。**复核点挂 Task 7**：`IPromptTemplate` 建好后，判断 `Prompts` 该用 `ResourceItem`（延迟读）还是 `PromptTemplate`（带 `Content`） | P5.7 | ⬜ **待复核** |
 
 ### 1.2 已清（原 v2.0 的 10 条 + 关账的 #18/#20）
 
