@@ -56,6 +56,18 @@ public sealed record AgentSessionOptions(
 
     /// <summary>给人看的名字（"药老"，不是 <c>yaolao/chat</c>）；<c>null</c> = UI 用 <see cref="SessionKey"/> 末段兜底。</summary>
     public string? DisplayName { get; init; }
+
+    /// <summary>`options == null` 时的最小配置（P5.1 spec §4.6）：`SessionKey = key`、空系统提示、无自定义工具。</summary>
+    /// <remarks>
+    /// <para><b>归一化落在本类型，不在调用方</b>：结果就是一份 <see cref="AgentSessionOptions"/>，形状由本类型定义；
+    /// <c>SessionHost</c>（P5.1 Task 6）只写 <c>options ?? AgentSessionOptions.Minimal(key)</c>，不必知道"最小"长什么样。</para>
+    /// <para><b>"最小" = 只给三个必填</b>（spec §4.6）：八个 <c>init</c> 属性一个不指定——<c>null</c> 表达"这个 mod 没有"，
+    /// 由使用方填默认（模型用全局默认模型、<see cref="SaveRoot"/> 用默认目录）。</para>
+    /// <para><b>系统提示给空串、不给 <c>null</c></b>：<see cref="SystemPrompt"/> 是非空字段（18 §二 L216-232），
+    /// 空串是"没有人设"；给 <c>null</c> 会让下游多一条"人设为 null"的分支。</para>
+    /// </remarks>
+    public static AgentSessionOptions Minimal(string key)
+        => new(key, string.Empty, Array.Empty<ITool>());
 }
 
 /// <summary>Host 级配置（18 §<c>PiSettings</c>，<b>4 个字段</b>）：每个 mod root 一份。</summary>
