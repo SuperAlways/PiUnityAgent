@@ -259,6 +259,8 @@
 
 | D-202 | **判据补充：「这个信息事后能重建吗？」——能重建就不必存，不能重建就必须存。** coding 的上下文是**文件 + 对话**，开发者能重读文件，所以 pi 不需要「请求记录」；游戏的上下文含**游戏状态**，状态已往前走**不可重建**，所以必须存快照。**这条判据来自 R17 的分析**：pi 的 11 种 entry 能回答「用的哪个模型 / 说了什么 / 压缩了什么 / 哪条被改」，但**不能回答「这次请求实际发出了什么 messages / 当时工具集是什么 / 当时的 systemPrompt / 当时的参数」**——**它是「对话记录」不是「请求记录」**。**可回头检验 R1–R18 全部条目** | `docs/oga/README.md` §五之二 / `docs/oga/10` §2.7 | **新增** |
 
+| D-203 | **`AgentSession` 的 53 个成员按「能不能迁移」四分：30 直通 / 14 改名合并 / 6 自造 / 3 转发。** 核实结果（2026-12-13）：**① 3 个是转发**——`ListAvailableModelsAsync`（pi 在 `ModelRuntime.getAvailableSnapshot()`）/ `Credentials`（`getAuth()`，`agent-session.ts:556/611`）/ `ModelCatalogAdmin`（`ModelRegistry` 由 `AgentSession` 内部 `new`，`:3723`），**层归属从 R3 改为 `Ai`**（按「层 = 判断逻辑归谁」）；**② 1 个是自造**——`SetGenerationParams`（pi 里 `temperature`/`topP`/`setGenerationParams` **全 0 命中**，它把生成参数当模型自带属性，不开放给使用者；我们需要它是因为**游戏场景要按场景调温度，而玩家付 API 钱**）。**另 5 个自造**：`GetHealthAsync` / `GetCrashesAsync` / `GetRecentEntries` / `BuildContextPreviewAsync` / `DisplayName`——全部服务「可观测性」，pi 不需要因为开发者就在进程旁边，我们需要因为使用者是 mod 作者、看不到运行现场。**所以「照 Pi.NET 抄 `AgentSession`」只能解决 63%，剩下 37% 必须按需求设计** | `30-AgentSession-迁移分类.md` / `24` §三/§四/§五 | **新增** |
+
 
 ---
 

@@ -6,21 +6,25 @@
 
 ---
 
-## 一、三分法总表
+## 一、四分法总表（2026-12-13 核实后修正）
 
 | 类别 | 数量 | 能迁移吗 | 依据 |
 |---|---|---|---|
 | **① 同名直通** | **30** | ✅ **直接照搬**（命名 + 语义 + 形态都一样） | pi 有同名成员 |
 | **② 改名 / 合并** | **14** | 🟡 **语义可迁移，形态要重设计** | 有上游依据，但**入口合并了、或形态变了** |
-| **③ 自造** | **9** | ❌ **不能迁移，要新设计** | 在 `agent-session.ts` 里 **0 命中** |
+| **③ 自造** | **6** | ❌ **不能迁移，要新设计** | 在 `agent-session.ts` 里 **0 命中** |
+| **④ 转发** | **3** | ✅ **能迁移，但迁的不是接口，是背后对象** | pi 里存在，但在**别的对象上** |
 
-**为什么必须分这三类**：
+**验证**：30 + 14 + 6 + 3 = **53**。
+
+**为什么必须分这四类**：
 
 | 类别 | 照抄的后果 |
 |---|---|
 | ① | 没问题——**这就是 P4.2 要用的那一批** |
 | ② | **会把"合并后的入口"拆回 pi 的多个入口**，破坏 `PRINCIPLES` §7 |
 | ③ | **根本抄不到**——pi 没有，只能自己设计 |
+| ④ | 会**把 `Ai` 层的逻辑误放在 R3**，层归属错 |
 
 ---
 
@@ -104,51 +108,50 @@ SetQueuePolicy → 2 个方法 ← 设置时要调两次，中间状态不一致
 
 ---
 
-## 四、③ 9 个自造（**不能迁移，需求锚定**）
+## 四、③ 6 个自造 + ④ 3 个转发（2026-12-13 核实）
 
-| 我们的 | pi 里有吗 | 哪个需求导致的 |
-|---|---|---|
-| `GetHealthAsync` | ❌ 0 命中 | **锚点二 + 游戏场景**：pi 的监督者是 CLI 进程级的事，**SDK 没有"这个会话健康吗"**；而游戏会话可能跑几小时，需要"它还好吗" |
-| `GetCrashesAsync` | ❌ 0 命中 | 同上：pi 的崩溃是进程死掉，**没有"会话内崩溃历史"** |
-| `GetRecentEntries` | ❌ 0 命中 | **锚点二（跨线程）**：pi 的 TUI 直接读全量 entries；**我们跨线程，只能取尾部 N 条** |
-| `BuildContextPreviewAsync` | ❌ 0 命中 | **锚点一（开发者工作台）**：pi 只在发请求那一刻算上下文，**没有"预览这条投影长什么样"**。游戏 mod 作者需要它排查 |
-| `DisplayName` | ❌ 0 命中 | **锚点一（装配输入）**：pi 只有运行时改的 `sessionName`，**没有"启动时给的默认名"** |
-| `ListAvailableModelsAsync` | 🟡 **待核** | 可能在 `modelRuntime` / `model-registry`，不在 `agent-session.ts` |
-| `SetGenerationParams` | 🟡 **待核** | pi 有 `setModel` 但没有独立的生成参数入口 |
-| `Credentials` | 🟡 **待核** | 可能来自 `AuthStorage`（另一个对象） |
-| `ModelCatalogAdmin` | 🟡 **待核** | 可能属于 `ModelRegistry` |
+### 4.1 ③ 自造（6 个，`agent-session.ts` 里 0 命中）
 
-### 这 5 个"确认自造"的共同点
-
-**它们全部服务同一个需求**：
-
-> **「这个会话现在怎么样、它当时看到了什么」**——**可观测性**。
-
-**pi 为什么没有**：
-- 它的使用者是开发者本人，**进程就在眼前**（看 stdout、看日志）
-- 崩溃了就是进程死了，不需要"会话内崩溃历史"
-- 上下文是"文件 + 对话"，**能自己重建**
-
-**我们为什么必须有**：
-- 使用者是 mod 作者 → 玩家，**开发者看不到运行现场**
-- 游戏会话可能跑几小时，**"它还好吗"是刚需**
-- 上下文含**游戏状态**，**不可重建**（`D-202`）
-
-**所以这 5 个不是"多加的"，是"换了一批使用者之后必须有的"。**
-
-### 那 4 个"待核"怎么处理
-
-**P4.2 的第一个动作就是核它们**——因为结果会改变分类：
-
-| 核实结果 | 处理 |
+| 我们的 | 哪个需求导致的 |
 |---|---|
-| **确实在 `agent-session.ts` 里** | → 移进 ① 或 ②（可迁移） |
-| **在别的对象上**（`AuthStorage` / `ModelRegistry`） | → **仍可迁移**，但**层归属要重判**（可能属 `Ai` 而不是 R3） |
-| **pi 完全没有** | → 移进 ③（自造） |
+| `GetHealthAsync` | **锚点二 + 游戏场景**：pi 的监督者是 CLI 进程级的事，SDK 没有"这个会话健康吗" |
+| `GetCrashesAsync` | 同上：pi 的崩溃是进程死掉，**没有"会话内崩溃历史"** |
+| `GetRecentEntries` | **锚点二（跨线程）**：pi 的 TUI 直接读全量 entries，我们只能取尾部 N 条 |
+| `BuildContextPreviewAsync` | **锚点一 + `D-202`**：pi 只在发请求那一刻算，**没有"预览这条投影"** |
+| `DisplayName` | **锚点一**：pi 只有运行时的 `sessionName`，没有"启动时给的默认名" |
+| **`SetGenerationParams`**（**新确认**） | **游戏场景**：pi 里 **`temperature` / `topP` / `setGenerationParams` 全部 0 命中**——它把生成参数当成模型自带属性，不开放给使用者 |
 
-**这正是 `24` §九 待定 5 说的**：
+**`SetGenerationParams` 的核实细节**：
 
-> 如果它们其实是"别的对象的转发"，那它们的**层归属要重判**。
+```bash
+# agent-session.ts 里
+grep -n "temperature|topP|setGenerationParams|generationParams|ModelOptions"  → 0 命中
+grep -n "maxTokens" → 只有 1 处，且是读 model 的属性（:3090），不是设置入口
+```
+
+**所以 pi 完全没有"设置生成参数"这个能力**——它认为"模型就该怎么生成"。
+
+**我们为什么需要**：game mod 的作者要按场景调（**对话要低温、叙事要高**），而玩家付 API 钱，**温度直接影响成本和质量**。
+
+### 4.2 ④ 转发（3 个，点头在 `Ai` 层的对象上）
+
+**这 3 个不是自造，也不是直通——它们在 pi 里存在，但不在 `AgentSession` 上。**
+
+| 我们的 | pi 的真实出处 | 证据 | **层归属修正** |
+|---|---|---|---|
+| `ListAvailableModelsAsync` | `ModelRuntime.getAvailableSnapshot()` | `agent-session.ts:2659` 用 `this._modelRuntime.getAvailableSnapshot()` | **R3 → `Ai`**（`IModelCatalog`） |
+| `Credentials` | `ModelRuntime.getAuth(model, {signal})` | `:556` / `:611` | **R3 → `Ai`**（`ICredentialStore`） |
+| `ModelCatalogAdmin` | `ModelRegistry`（**`AgentSession` 内部 `new` 出来的**） | `:3723` `new ModelRegistry(this._modelRuntime)` | **R3 → `Ai`**（`IModelCatalogAdmin`） |
+
+**关键判断**：
+
+> **它们的「判断逻辑」在 `Ai` 层（`ModelRuntime` / `ModelRegistry`），不在 R3。**
+> **按 `24` §2.1「层 = 判断逻辑归谁」，层应写 `Ai`，R2/R3 只做转发。**
+
+**为什么还留在 53 成员里**：**因为 mod 只能拿到 `IAgentSession`**——它是唯一入口。
+**但"留在接口上" ≠ "逻辑属于这一层"**。
+
+**`ListAvailableModelsAsync` 为什么是 `Async`**：pi 的 `getAvailableSnapshot()` 是**同步读缓存**（`return this.snapshot.available`），我们的 `Async` 是因为 `IModelCatalog` 要读凭据文件（磁盘）——**这是我们的形态差异，不是 pi 的**。
 
 ---
 
@@ -160,9 +163,10 @@ SetQueuePolicy → 2 个方法 ← 设置时要调两次，中间状态不一致
 |---|---|---|
 | 命名 + 语义 + 形态**全一样** | **30** | 57% |
 | 语义一样但**形态要重设计** | **14** | 26% |
-| **pi 完全没有** | **9** | 17% |
+| **pi 完全没有** | **6** | 11% |
+| **在别的对象上**（转发） | **3** | 6% |
 
-**所以"照着 Pi.NET 抄 `AgentSession`"只能解决 57%**，剩下 43% 必须按我们的需求设计。
+**所以"照着 Pi.NET 抄 `AgentSession`"只能解决 57% + 6%（转发的也能照抄，只是抄的是背后对象）= 63%**，剩下 37% 必须按我们的需求设计。
 
 ### 5.2 那 43% 的设计依据
 
@@ -204,7 +208,7 @@ SetQueuePolicy → 2 个方法 ← 设置时要调两次，中间状态不一致
 
 | 动作 | 对象 | 产出 |
 |---|---|---|
-| **1** | 核 4 个可疑成员（`ListAvailableModelsAsync` / `SetGenerationParams` / `Credentials` / `ModelCatalogAdmin`） | 归类修正 |
+| **1** | ~~核 4 个可疑成员~~ | ✅ **已完成**：3 个转发（层改 `Ai`）+ 1 个自造（`SetGenerationParams`） |
 | **2** | 30 个直通成员的**入参 / 返回类型**（`HistoryQuery` / `HistoryPage` / `SessionStats` / `ContextUsage` / `ForkPoint` / `HealthReport` / `CrashRecord` / `ModelInfo` / `ToolInfo` / `ResourceCatalog` …） | `24-b` 第二部分 |
 | **3** | 每个类型走四方对照（`PROGRESS` §4.6） | 对照表 |
 
