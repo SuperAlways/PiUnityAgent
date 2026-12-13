@@ -71,6 +71,7 @@ public sealed record CompactionEntry : SessionEntry
     /// <remarks>
     /// <b>必填、刻意不给 <c>string.Empty</c> 默认</b>（D-237）：没有它，投影不知道该从哪开始算（20 §6.4）——
     /// 空串会静默算出错误的起算点。pi 必填，Pi.NET 做成可空是为了 v1→v2 迁移，而"我们不做迁移"（20 §2）。
+    /// 写 <c>null!</c> 是为了让编译器闭嘴（CS8618），不代表契约允许 null——空字符串对切点引用是无效值（D-274）。
     /// </remarks>
     public string FirstKeptEntryId { get; init; } = null!;
 
