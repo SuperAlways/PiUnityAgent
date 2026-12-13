@@ -52,7 +52,7 @@ public enum AgentSessionEventKind
     ToolEnded,           // 含 isError / durationMs / 结果摘要
 
     // —— 压缩分支 3 ——
-    CompactionStarted,   // 含 reason（Manual / Threshold / Overflow / AfterRun）
+    CompactionStarted,   // 含 reason（类型是 CompactionMode：AfterRun / Interrupt；CompactionTrigger 是 RetryStartedPayload 用的，两者同名不同义）
     CompactionEnded,     // 含 CompactionResult
     Navigated,           // 换了叶子（含 from / to / 是否补了世界漂移说明）
 

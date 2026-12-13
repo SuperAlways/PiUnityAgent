@@ -56,7 +56,11 @@ public interface IAgentSessionRead
     /// <summary>最近的若干条 entry，可按 kind 过滤。</summary>
     /// <remarks>
     /// <paramref name="kinds"/> 是 <c>IReadOnlyCollection</c> 不是 <c>IReadOnlySet</c>——
-    /// 后者在 netstandard2.1 不存在（D-276）；<c>null</c> = 不过滤。
+    /// 后者在 netstandard2.1 不存在（D-276）。
+    /// <para><b><c>null</c> = 除 <c>Custom</c> 以外的全部，不是"不过滤"</b>（<c>19</c> v5.32 收口 / <c>20</c> §4.6.7，
+    /// 与 <see cref="HistoryQuery.Kinds"/> 同一语义）：<c>custom</c> 是扩展的抽屉，默认暴露给所有人既吵又越界；
+    /// 要读它必须显式把 <see cref="EntryKind.Custom"/> 放进 <paramref name="kinds"/>（R17 的排障路径靠这一条）。</para>
+    /// <para>注意 <c>Subscribe</c> 的 <c>kinds = null</c> 是<b>全部</b>——事件不是抽屉，没有隐私问题。</para>
     /// </remarks>
     IReadOnlyList<SessionEntry> GetRecentEntries(int max = 50, IReadOnlyCollection<EntryKind>? kinds = null);
 

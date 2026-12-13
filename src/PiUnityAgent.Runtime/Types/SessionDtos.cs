@@ -23,7 +23,7 @@ public sealed record HistoryQuery(
     HistoryDirection Direction = HistoryDirection.Backward,
     string? SearchText = null,
     IReadOnlyCollection<MessageRole>? Roles = null,           // 只对 message 生效（D-267③：ChatRole 已合一）
-    IReadOnlyCollection<EntryKind>? Kinds = null);            // null = 除 Custom 以外的全部（19 v5.32 收口，TODO #41）
+    IReadOnlyCollection<EntryKind>? Kinds = null);            // null = 除 Custom 以外的全部（19 v5.32 收口 / 20 §4.6.7）
 
 /// <summary>一页历史：items 是 entry <b>原料</b>，不是投好的 UI 项（19 L1519）。</summary>
 public sealed record HistoryPage(

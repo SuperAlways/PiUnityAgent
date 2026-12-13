@@ -10,7 +10,7 @@ using PiUnityAgent.Runtime.Types;
 namespace PiUnityAgent.Runtime.Contracts;
 
 // 工具面：mod 实现的 ITool（8 成员）+ 工具执行时拿到的窄视图 IToolContext（8 成员）。
-// 出处：ITool = 24 §8.2.1（D-270：8 个成员，24-b L511 的"10"是笔误）；IToolContext = 23 L357（逐字）。
+// 出处：ITool = 24 §8.2.1（D-270：8 个成员；24-b v1.2 起 §4.4 已改为 8，旧稿的"10"是笔误）；IToolContext = 23 L357（逐字）。
 // 成员数：ITool 8 / IToolContext 8——反射断言钉住（ContractShapeTests）。
 // 默认值口径（spec §4.2 / D-274）：禁 required；非空 string = string.Empty；列表 = Array.Empty<T>()。
 

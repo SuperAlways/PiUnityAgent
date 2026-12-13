@@ -143,6 +143,25 @@ public sealed class ContractShapeTests
         => Assert.Equal(typeof(System.Text.Json.Nodes.JsonObject),
             typeof(ToolInfo).GetProperty("ParameterSchema")!.PropertyType);
 
+    // 24-b §4.3 / 19 A.4d：6 字段。P5.0 终审发现它是唯一一处"24-b 有、代码没有"的类型
+    // （39 曾误记"Ai 的 Retry.cs 直接用"，那份形状是 Enabled/MaxRetries/BaseDelayMs/MaxAgentDelayMs）。
+    // 补上之后 RetryableError 才有消费者；PiSettings 要不要加它这一个是 P5.1 的事（TODO #53）。
+    [Fact]
+    public void RetryPolicy_has_6_fields_with_4_retryable_errors_by_default()
+    {
+        Assert.Equal(6, typeof(RetryPolicy)
+            .GetProperties(BindingFlags.Public | BindingFlags.Instance).Length);
+
+        var p = new RetryPolicy();
+        Assert.True(p.Enabled);
+        Assert.Equal(3, p.MaxAttempts);
+        // 默认集是"语义默认"：正好这四类，不多不少（AuthError / BadRequest / NotFound 故意不在枚举里）。
+        Assert.Equal(
+            new[] { RetryableError.RateLimit, RetryableError.ServerError,
+                    RetryableError.Timeout, RetryableError.NetworkError }.OrderBy(e => e),
+            p.RetryOn.OrderBy(e => e));
+    }
+
     // —— Task 6：三面接口（23 / 23 / 9）——
 
     // DeclaredOnly 是必须的：不带它会连 object 的 ToString / Equals / GetHashCode / GetType 一起数进来。

@@ -44,11 +44,55 @@ public sealed record QueuedTrigger(
     long EnqueuedAtUtcTicks);
 
 /// <summary>待消费队列的只读快照（19 B.6.4）：给 UI 画"还有几句排着"。</summary>
-/// <remarks>与 <see cref="QueuedTrigger"/> 分工：这个只有"说了什么 + 在哪个队列"，不带触发源对象。</remarks>
+/// <remarks>
+/// <para>与 <see cref="QueuedTrigger"/> 分工：这个只有"说了什么 + 在哪个队列"，不带触发源对象。</para>
+/// <para><b>本层没有消费者</b>：唯一的 <c>GetPendingMessagesAsync</c> 已由 D-266 判"不补"，
+/// <c>GetQueued</c> 返回的是 <see cref="QueuedTrigger"/>。保留它是为 UI 画队列（<c>19</c> A.3），
+/// 若 P5.4 发现没有 UI 需要，连类型一起删。</para>
+/// </remarks>
 public sealed record PendingMessage(
     string Text,
     QueueKind Kind,
     DateTimeOffset EnqueuedAt);
+
+/// <summary>重试策略（<c>24-b</c> §4.3 / <c>19</c> A.4d，<b>6 个字段</b>）。</summary>
+/// <remarks>
+/// <para><b>为什么在 P5.0 补上</b>：终审发现它是全分支唯一一处"<c>24-b</c> 有、代码没有"的类型——
+/// <c>24-b</c> §4.3 列了它、<c>19</c> A.4d 给了完整定义、<c>23</c> L1368 说它要进 <c>PiSettings</c>，
+/// 而 <c>39</c> 曾误记"`Ai` 的 <c>Retry.cs</c> 直接用"（那份形状是 `Enabled` / `MaxRetries` /
+/// `BaseDelayMs` / `MaxAgentDelayMs`，**不是同一个东西**）。补上之后 <see cref="RetryableError"/> 才有消费者。</para>
+/// <para><b>本层还没有字段引用它</b>：`PiSettings` 目前是 4 字段（<c>18</c>），要不要加第 5 个
+/// <c>RetryPolicy RetryPolicy</c> 是 <b>P5.1 装配</b>的决定（<c>23</c> L1368 说"进 `PiSettings`（per-root）"），
+/// 已挂 <c>TODO</c> #53。**形状先冻结，接线后置**——这正是 ③ 代该做的事。</para>
+/// <para><b><see cref="RetryOn"/> 的默认值是共享的可变实例</b>（照抄 <c>19</c> A.4d）：
+/// <c>HashSet</c> 被 <c>IReadOnlyCollection</c> 包着，调用方仍可能把它强转回 <c>HashSet</c> 去改。
+/// 四类错误的默认集是"语义默认"，改它等于改契约；实现期（P5.8）要按 <c>ToImmutable</c> 的思路复制一份再交出去。</para>
+/// </remarks>
+public sealed record RetryPolicy
+{
+    /// <summary>总开关；<c>false</c> = 首次失败就报错。</summary>
+    public bool Enabled { get; init; } = true;
+
+    /// <summary>最多尝试几次（含首次）。</summary>
+    public int MaxAttempts { get; init; } = 3;
+
+    /// <summary>首次退避；之后按 <see cref="Multiplier"/> 递增。</summary>
+    public int BaseDelayMs { get; init; } = 1000;
+
+    /// <summary>退避倍数。</summary>
+    public float Multiplier { get; init; } = 2f;
+
+    /// <summary>退避上限（30 秒）——再久就不如直接报错让玩家重来。</summary>
+    public int MaxDelayMs { get; init; } = 30_000;
+
+    /// <summary>只有这四类可重试（<c>19</c> A.4d）；401/403/400/404 不在枚举里，重试只会烧钱。</summary>
+    public IReadOnlyCollection<RetryableError> RetryOn { get; init; }
+        = new HashSet<RetryableError>
+        {
+            RetryableError.RateLimit, RetryableError.ServerError,
+            RetryableError.Timeout, RetryableError.NetworkError,
+        };
+}
 
 /// <summary><c>InjectMessageAsync</c> 的入参（19 A.4e）。</summary>
 /// <remarks>
