@@ -1,6 +1,6 @@
 # 24-b · DTO 汇总：被 55 行签名引用的全部类型（2026-12-13）
 
-> **状态**：**v1.3（2026-12-13，A6 收口；v1.2 补 `ResourceErrorCount`=int 与 `ToolInfo`=11 字段；v1.3 改 `ITool`=8 成员并澄清"8 个实现面"）**。本文是 `24` 的第二次交付——`24-a`（骨架表：名字 / 签名 / 面 / 层 / 形态 / 委托目标）+ **本文 `24-b`**（被签名引用的类型的形状）。
+> **状态**：**v1.4（2026-12-13，P5.0 收口）**。**v1.4 改动**：§4.1 的 `SessionInfoEntry` 裁决按 **D-268⑦** 回改——原写"state-only 不带 `ParentId`"（D-241），现为"继承 `SessionEntry` + `ParentId` 可空恒 null + 投影按 `EntryKind` 跳过"，`TODO` #40 关账；§三 的"净变化 27→29"补时代注（D-267① 后是 31）。原状态行：**v1.3（2026-12-13，A6 收口；v1.2 补 `ResourceErrorCount`=int 与 `ToolInfo`=11 字段；v1.3 改 `ITool`=8 成员并澄清"8 个实现面"）**。本文是 `24` 的第二次交付——`24-a`（骨架表：名字 / 签名 / 面 / 层 / 形态 / 委托目标）+ **本文 `24-b`**（被签名引用的类型的形状）。
 > **性质**：**冻结**。P5 实现期照抄本文；本文写错的字段就是代码里写错的字段。
 > **上游**：`19`（附录 A 的类型定义）、`20`（11 种 entry）、`21`（24 种事件）、`23`（运行期类型）、`24` §八（待补清单）、`35`（扩展形状）、`36`（R16–R18 的 5 个类型）、`29` §七（`IResourceSource`）。
 > **本文不改 `Core`、不改 `Ai`、不改 55 个对外成员、不改 24 种事件、不改 11 种 entry 类型。** 它只做三件事：**抄**（形状已定的逐字抄）、**裁**（同名不同形的裁决）、**挂**（零形状的判"该不该现在定"）。
@@ -133,7 +133,7 @@ A6 不是"抄写"，因为**有四处同名不同形**。逐个裁决，每条�
 4. **`ActiveToolNames` 保持**（L174 + B.6.6 一致）。
 5. **`IsIdle` 以 L174 为准**（含 `!HasUnresolvedQuarantine`）。
 
-**净变化**：`AgentStatus` 从"27 存值 + 3 派生"变成 **29 存值 + 3 派生**（`ContextPercent` / `HasPendingCommandOutput` 两个新字段，`ContextBudget` → `ContextWindow` 是改名不是新增）。
+**净变化**：`AgentStatus` 从"27 存值 + 3 派生"变成 **29 存值 + 3 派生**（`ContextPercent` / `HasPendingCommandOutput` 两个新字段，`ContextBudget` → `ContextWindow` 是改名不是新增）。**（v1.2 之后又到 31——`ResourceErrorCount` 算存值，D-267①；以 §3.4 的 31 为准，本句是 A6 当时的净变化。）**
 
 > **为什么 L174 会漏这两项**：`19` §四 的标题"27 个存值"是 v5.6 的数，v5.6 之后 B.6.3 / B.6.4 各自补了字段，**但没回头改 §四**。这和 §四 自己那句"这里一次列全，以后只认这一份"是矛盾的——**它没有真的"一次列全"**。
 
@@ -368,13 +368,15 @@ public sealed record AgentStatus
 | 6 | `ModelChange` | `ModelChangeEntry` | `required string Provider` / `required string ModelId` |
 | 7 | `Usage` | `UsageEntry` | `required string Kind` / `required string Provider` / `required string Model` / `required Usage Usage` / `string? Note` |
 | 8 | `Label` | `LabelEntry` | `required string TargetId` / `string? Label` |
-| 9 | `SessionInfo` | `SessionInfoEntry` | `string? Name`（**state-only，不带 `ParentId`**——`19` B.6.1："不带 `ParentId`，不参与会话树"） |
+| 9 | `SessionInfo` | `SessionInfoEntry` | `string? Name`（**v1.4 修正**：§4.1 末尾的 D-241 裁决已被 **D-268⑦** 取代——`SessionInfoEntry : SessionEntry`，`ParentId` 可空恒 null，投影按 `EntryKind.SessionInfo` 跳过。实际形状见 `EntryKinds.cs`） |
 | 10 | `Custom` | `CustomEntry` | `required string CustomType` / `JsonNode? Data` |
 | 11 | `ContextEdit` | `ContextEditEntry` | `required string TargetId` / `ContextEditReplacement? Replacement`（`{ required JsonNode Content }`） |
 
 **`EntryKind` 枚举**（`19` L1526，11 个值）：`Message, CustomMessage, BranchSummary, Compaction, ThinkingLevelChange, ModelChange, Usage, Label, SessionInfo, Custom, ContextEdit`。**顺序与 `20` §4 的表不同**（`20` 按 pi 的顺序、`19` 按用途分组）——**以 `19` 的枚举顺序为准**（它是代码里实际会写的顺序），记进 §十 待定第 4 条。
 
 > **`SessionInfoEntry` 的 `ParentId` 矛盾**：`19` B.6.1 说"改成 **state-only entry**（不带 `ParentId`）"，而源码里它 `: SessionEntry` **继承了必填的 `ParentId`**。**裁决（D-241）：以 `19` B.6.1 的论证为准**——"pi 的 `session_info` 带 `parentId`，会让'改名'变成一个树节点，污染 `navigateTree`"。实现期要么让它不继承 `SessionEntry`，要么给 `ParentId` 一个"不参与树"的标记。**这是 A6 发现的新矛盾，记进 `TODO` #40。**
+>
+> **🗄 这条裁决已被推翻（v1.4，D-268⑦）**：`SessionInfoEntry` **照常继承 `SessionEntry`**，`ParentId` 定为**可空**且恒为 null；"不参与树"由**投影按 `EntryKind.SessionInfo` 跳过**实现，不需要额外标记，也不必不继承。理由：不继承会让它跌出"11 种 entry"，而 11 是契约数；`ParentId` 可空是本层早已有的事实（根节点就是 null）。**`TODO` #40 关账，代码按本段落地。**
 
 ### 4.2 24 个事件 payload（`21` §4.2 → 补成真 record）
 
@@ -580,7 +582,7 @@ public enum RetryKind { ModelRequest, Compaction, BranchSummary }
 | 3 | ~~`AgentStatus.ResourceErrorCount`（int）是不是第 30 个漏抄字段~~ ✅ **已收口（D-267）**：算，类型 `int`，**存值 31** | — |
 | 4 | `EntryKind` 枚举顺序：`19`（按用途分组）vs `20` §4（按 pi 顺序） | 只影响可读性，不影响语义 |
 | 5 | `CompactionStartedPayload` 的第一个字段：`21` 写 `Reason` 但没给类型，本文按 `CompactionMode` 定 | 若 `21` 本意是别的枚举，要改 |
-| 6 | `SessionInfoEntry` 的 `ParentId`（§4.1 的 D-241）——"state-only 不带 `ParentId`"与"继承 `SessionEntry`"怎么共存 | 落盘格式；**`TODO` #40** |
+| 6 | ~~`SessionInfoEntry` 的 `ParentId`~~ ✅ **已收口（D-268⑦）**：继承 `SessionEntry` + `ParentId` 可空恒 null + 投影按 `EntryKind` 跳过；`TODO` #40 关账 | — |
 | 7 | ~~§六 的五处新漂移怎么收（尤其第 2 条会改 54）~~ ✅ **第 2 条已收口（D-266 → 55）**；其余四条已在 A10 / `38` 处理 | — |
 | 8 | `MessageRole`（§4.2.1）与 `Ai.Types` 四类消息的关系——**另立一套**（本文）还是**复用 `Ai` 的判别方式** | 只影响实现选择，不影响契约 |
 

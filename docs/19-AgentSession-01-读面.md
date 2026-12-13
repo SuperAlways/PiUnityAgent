@@ -1,6 +1,7 @@
 # 19 · AgentSession 对外面：38 项读 + 角色接口划分（2026-11-29）
 
-> **状态**：**v5.37**。读面逐条重审完成；附录 A 角色接口（5 使用面 + 6 实现面 + 76 完整映射）；**附录 B 逐面定稿 A~I 全部完成（9 面收口）**。**对外成员 `Read 23 + Control 23 + Admin 9 = 55`**。
+> **状态**：**v5.38**。**v5.38 改动**：B.6.1 的 `SessionInfoEntry` 补时代注——D-268⑦ 推翻"不带 `ParentId`"，改为继承 + `ParentId` 可空恒 null + 投影跳过。
+> **v5.37**。读面逐条重审完成；附录 A 角色接口（5 使用面 + 6 实现面 + 76 完整映射）；**附录 B 逐面定稿 A~I 全部完成（9 面收口）**。**对外成员 `Read 23 + Control 23 + Admin 9 = 55`**。
 > **v5.36 改动（2026-12-13，D-266，收口 `TODO` #43）**：**`RunToolAsync` 从 B.6.6 的 `IToolCatalogRead` 移到 A.4 的 Control 面「工具集」组**——它执行工具、可能写世界，按面的判据（Read = 不改任何状态）它不能留在 Read。**对外成员 54 → 55**（`Control 22 → 23`，自造 9 → 10）。**这是 A1 之后第一次改 54。**
 > **v5.35 改动（2026-12-13，A8/A9/A10 / `38`）**：① **§四 `AgentStatus.SessionKey` 的"A9 待判"注释改为已收口**（D-256，业务键是 `string`）；② **B.6.6 `RunToolAsync` 的返回类型 `ToolResult` → `AgentToolResult`**（D-263）；③ A.4a 的 `IAgentTrigger` 定义未动（`21` / `27` 的"零定义"待定已标为过期）。
 > **v5.34 改动（2026-12-13，A7 / `37`）**：**四个窄接口的三处重复定义合一** —— `IModelCatalog`（A.9 的 3 成员 vs B.6.5 的 4 成员，**取 4 成员但不是 B.6.5 那 4 个**：`GetAvailableAsync` 取代 `GetThinkingLevels`）、`ICredentialStore`（A.5b 同步 vs A.9 异步，**取异步 + `modelId` 参数 + `ProbeResult`**）、`IModelCatalogAdmin`（A.5b 4 成员 vs A.9 3 成员，**取 4 成员**，`UpsertCustomModel` 必需）。**A.9 那一份已删**（顺手修掉它"没开围栏就闭合"的格式 bug）；**B.6.5 的 `IModelCatalog` 改为指针**。`getAvailableThinkingLevels` 的对账行改回 `GetAvailableThinkingLevels()`（`TODO` #8 已判）。**本轮含一处自我推翻**：上一轮判"B.6.5 的 4 成员版是对的"——错，见 B.6.5 的 v5.34 说明。**54 / 24 事件 / 11 entry 不变。**
@@ -170,7 +171,7 @@ pi 的成员建立在「单线程、进程内、可直接读字段」上。我�
 
 ---
 
-## 四、`AgentStatus`：29 个存值 + 3 个派生（**唯一权威**）
+## 四、`AgentStatus`：31 个存值 + 3 个派生（**唯一权威**）
 
 > **v5.33 重数与裁决（A6 / D-236）。** 本文原有**四处** `AgentStatus` 定义（§四 / B.6.3 / B.6.4 / B.6.5），**互相冲突**。已按"谁的论证更硬"裁决，**附录 B 三处改为指针**（只留推导过程，不再给 `record`），**本节是唯一形状来源**。
 >
@@ -1394,7 +1395,7 @@ WorldId（存档）          ← pi 没有：一个进程一个工作目录
 | pi | 处置 | 说明 |
 |---|---|---|
 | `sessionId` | 留 | 语义不变 |
-| `sessionName` | 留，**改存储形态** | 改成 **state-only entry**（不带 `ParentId`），不参与会话树——pi 的 `session_info` 带 `parentId`，会让"改名"变成一个树节点，污染 `navigateTree` |
+| `sessionName` | 留，**改存储形态** | 改成 **state-only entry**（不带 `ParentId`），不参与会话树——pi 的 `session_info` 带 `parentId`，会让"改名"变成一个树节点，污染 `navigateTree`。**（v5.38 修正：改为继承 `SessionEntry`、`ParentId` 可空恒 null、投影按 `EntryKind.SessionInfo` 跳过——D-268⑦ 推翻了本条，见 `24-b` §4.1 末。）** |
 | `sessionFile` | 改 | 路径结构变（按存档隔离 + 按 key 命名）；**保留懒创建** |
 | — | 增 `SessionKey` | 业务键，`GetOrCreateSessionAsync` 的入参 |
 | — | 增 `WorldId` | 存档隔离；**契约要求：同一存档每次启动返回同一值** |

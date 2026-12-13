@@ -70,7 +70,7 @@
 | 仓库 / 文件夹 | `PiUnityAgent` |
 | 解决方案 | `PiUnityAgent.slnx` |
 | 程序集 / 命名空间 | `PiUnityAgent.Ai` / `PiUnityAgent.Core` / `PiUnityAgent.Runtime` / `PiUnityAgent.Hosts.*` |
-| 扩展接口 | `PiUnityAgent.Core.Extensions.IExtension` |
+| 扩展接口 | `PiUnityAgent.Runtime.Contracts.IExtension`（mod 实现）/ `IExtensionHost`（框架提供） |
 
 理由：文件夹名负责"一眼知道"，代码命名空间负责"少打字"。
 
@@ -130,7 +130,9 @@ PiUnityAgent/
 
 ---
 
-## 八、当前状态（2026-11-07）
+## 八、当前状态（2026-11-07 的里程碑快照；**2026-12-13 已大幅推进**）
+
+> **看最新状态请去 [`docs/PROGRESS.md`](docs/PROGRESS.md)。** 下面这份是 11 月的里程碑记录，留着是为了看"当时走到哪"——`S4` 之后的 `S5`–`S12` 实际已按 [`docs/05`](docs/05-教学阶段路线.md) 走完（`Ai` / `Core` 对齐上游 v1.8，1400+ 单测），**`Runtime` 的契约层也已在 12-13 落地**（P5.0：55 成员 / 24 事件 / 11 entry 冻结，零实现 class）。
 
 - ✅ 需求与边界（`docs/00`）、C# 生态调研（`docs/01`）、Pi.NET 复用评估（`docs/02`）
 - ✅ **S1 消息与内容模型**（已合 `main`）
