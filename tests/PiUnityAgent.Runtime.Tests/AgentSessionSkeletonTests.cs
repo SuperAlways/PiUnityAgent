@@ -1,0 +1,111 @@
+using System.Reflection;
+using PiUnityAgent.Runtime.Contracts;
+using PiUnityAgent.Runtime.Host;
+using PiUnityAgent.Runtime.Host.Assembly;
+
+namespace PiUnityAgent.Runtime.Tests;
+
+// 对外收口对象（P5.1 Task 4）：这一阶段它只有形状——55 个成员里 54 个 throw，唯一真行为是 DisposeAsync。
+// 三件断言：① 四个面都实现了、且对外成员正好 55 个（23 + 23 + 9）；② 每个 throw 都写明归属阶段——
+// 否则 P5.2–P5.8 会把"还没轮到"当成 bug 修；③ DisposeAsync 幂等、且真把五个部件释放了。
+public sealed class AgentSessionSkeletonTests
+{
+    [Fact]
+    public void Implements_the_three_faces()
+    {
+        var t = typeof(AgentSession);
+        Assert.True(typeof(IAgentSessionRead).IsAssignableFrom(t));
+        Assert.True(typeof(IAgentSessionControl).IsAssignableFrom(t));
+        Assert.True(typeof(IAgentSessionAdmin).IsAssignableFrom(t));
+        Assert.True(typeof(IAsyncDisposable).IsAssignableFrom(t));
+
+        // 23（Read）+ 23（Control）+ 9（Admin）= 55。DisposeAsync 由 Admin 与 IAsyncDisposable 合并成一个
+        // 实现要求，C# 只让它出现一次——所以这里数出来正好 55，不是 56。
+        Assert.Equal(55, PublicMembers(t).Length);
+
+        // 两个 internal 属性不进 55（internal 不算对外面），但 Task 5/6 要靠它们：
+        // Key 给 SessionHost 断言"同 key 同对象"，Options 给工厂与测试回读。
+        var (session, options) = NewSkeletonWithOptions();
+        Assert.Equal("k", session.Key);
+        Assert.Same(options, session.Options);
+    }
+
+    // 每个成员体只有一句 throw，且 message 写明归属阶段（spec §4.3）——
+    // 否则 P5.2–P5.8 会把这句当成 bug 而不是"还没轮到"。
+    [Fact]
+    public void Every_member_throws_with_its_owning_stage()
+    {
+        var members = PublicMembers(typeof(AgentSession))
+            .Where(m => m.Name != nameof(IAsyncDisposable.DisposeAsync))
+            .ToArray();
+
+        // 55 减掉唯一有真行为的 DisposeAsync = 54 个 throw。
+        Assert.Equal(54, members.Length);
+        foreach (var m in members)
+        {
+            var ex = Assert.Throws<TargetInvocationException>(() => m.Invoke(NewSkeleton(), BuildArgs(m)));
+            var inner = Assert.IsType<NotImplementedException>(ex.InnerException);
+            Assert.Matches(@"^P5\.[2-8]:", inner.Message);
+
+            // message 里点名的是成员自己（属性访问器去掉 get_ 前缀）——防"整段复制后忘改名字"。
+            var name = m.Name.StartsWith("get_", StringComparison.Ordinal) ? m.Name[4..] : m.Name;
+            Assert.Contains(name, inner.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task DisposeAsync_is_idempotent_and_disposes_parts()
+    {
+        var host = new TestHost();
+        var facts = SessionFacts.Open(null);
+        var ctx = new ContextAssembler(facts, null);
+        var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>());
+        var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), null, host);
+        var ext = new ExtensionHost(facts, ctx, tools);
+        var session = new AgentSession("k", facts, ctx, tools, loop, ext, new AgentSessionOptions("k", "", Array.Empty<ITool>()));
+
+        await session.DisposeAsync();
+        await session.DisposeAsync();   // 幂等：第二次直接 return，不抛也不重拆
+
+        // 五个部件的 Dispose 只是"置 _disposed + 清字段"，没有可观测的对外状态——只能看私有位。
+        foreach (var part in new object[] { ext, loop, tools, ctx, facts })
+        {
+            var flag = part.GetType().GetField("_disposed", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.True((bool)flag!.GetValue(part)!, part.GetType().Name + " 没被 DisposeAsync 释放");
+        }
+    }
+
+    // 55 个成员的"对外面"：方法（不含属性访问器这类特殊名）+ 属性本身。
+    // 过滤器与 Every_member_throws_with_its_owning_stage 共用，避免两处各写一遍再漂移。
+    private static MethodInfo[] PublicMembers(Type t) =>
+        t.GetMethods(BindingFlags.Public | BindingFlags.Instance)
+            .Where(m => !m.IsSpecialName && m.DeclaringType == t)
+            .Concat(t.GetProperties(BindingFlags.Public | BindingFlags.Instance)
+                .Where(p => p.DeclaringType == t)
+                .Select(p => p.GetMethod!))
+            .ToArray();
+
+    // 反射调用只需要"凑够参数"：成员体一句 throw，永远读不到这些值。
+    private static object?[] BuildArgs(MethodInfo m) =>
+        m.GetParameters().Select(p => DefaultOf(p.ParameterType)).ToArray();
+
+    // string → ""、值类型（int / enum / CancellationToken）→ default、引用类型 → null。
+    private static object? DefaultOf(Type t) =>
+        t == typeof(string) ? string.Empty
+        : t.IsValueType ? Activator.CreateInstance(t)
+        : null;
+
+    private static AgentSession NewSkeleton() => NewSkeletonWithOptions().Session;
+
+    private static (AgentSession Session, AgentSessionOptions Options) NewSkeletonWithOptions()
+    {
+        var host = new TestHost();
+        var facts = SessionFacts.Open(null);
+        var ctx = new ContextAssembler(facts, null);
+        var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>());
+        var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), null, host);
+        var ext = new ExtensionHost(facts, ctx, tools);
+        var opts = new AgentSessionOptions("k", "", Array.Empty<ITool>());
+        return (new AgentSession("k", facts, ctx, tools, loop, ext, opts), opts);
+    }
+}

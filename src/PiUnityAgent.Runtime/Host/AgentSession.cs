@@ -1,0 +1,344 @@
+using System;
+using System.Collections.Generic;
+using System.Text.Json.Nodes;
+using System.Threading;
+using System.Threading.Tasks;
+using PiUnityAgent.Ai.Types;
+using PiUnityAgent.Core.Tools;
+using PiUnityAgent.Runtime.Contracts;
+using PiUnityAgent.Runtime.Entries;
+using PiUnityAgent.Runtime.Events;
+using PiUnityAgent.Runtime.Host.Assembly;
+using PiUnityAgent.Runtime.Types;
+
+namespace PiUnityAgent.Runtime.Host;
+
+// 第 ⑦ 步的收口对象（18 §二 L86-119 / spec §4.3）：六步装配完，mod 只能看到这一个 public 类型。
+// P5.1 只交付"能构造"：54 个成员一句 throw，1 个成员（DisposeAsync）真释放。
+// 每个 throw 的 message 形如 "P5.4: RunAsync / 19 A.4"——阶段号取自 39 的归属表（spec §4.3 明写"x 是该成员在 39 里的
+// 归属阶段"），斜杠后是文档坐标，给 P5.2–P5.8 的 implementer 当入口索引。
+// 每个成员体只有一句 throw：不留待办标记、不返回默认值、不写空实现（反目标 §2.3——"看起来能跑"比"明确没写"贵得多）。
+
+/// <summary>会话的对外对象（<c>19</c> A.9b / <c>18</c> §二 第 ⑦ 步，<b>55 个成员</b>）。</summary>
+/// <remarks>
+/// <para><b>P5.1 的空壳</b>：55 个成员里 54 个 <c>throw new NotImplementedException("P5.x: ...")</c>，
+/// 唯一有真实行为的是 <see cref="DisposeAsync"/>（按装配倒序释放五个部件）。它是"<b>能构造</b>的收口对象"，
+/// 不是能跑的会话——<c>RunAsync</c> 要到 P5.4 才通。</para>
+/// <para><b>message 里的阶段号是契约，不是注释</b>（spec §4.3）：P5.2–P5.8 的 implementer 靠它分清"这里还没轮到"
+/// 与"这里写错了"。裸的 <see cref="NotImplementedException"/> 会被当成 bug 修，带阶段号的会被当成进度。</para>
+/// <para><b>构造函数 <c>internal</c></b>（spec §7.3）：<c>public</c> 类不给 mod 开构造口——mod 只能经
+/// <see cref="ISessionHost"/> 拿实例。装配的七个入参这一阶段还是"猜的形状"，一公开就成了要记账的契约；
+/// 而 <c>internal</c> 构造函数配 <c>public</c> 类不触发 CS0051，正好是"外部看得见类型、看不见入口"。</para>
+/// <para><b>本类只声明这 55 个成员</b>：多一个 public 成员就多一条冻结的对外承诺（<c>19</c> A.9b 的账只能在
+/// P5.2–P5.8 里逐个还，不许在收口对象上开旁路）。两个 <c>internal</c> 属性不进 public 面，也不算在这 55 个里。</para>
+/// </remarks>
+public sealed class AgentSession : IAgentSession
+{
+    // 装配顺序是 facts → context → tools → loop → extensions（依赖在下），释放必须倒着来：
+    // 先摘掉挂在别人身上的，再拆被挂的。
+    private readonly SessionFacts _facts;
+    private readonly ContextAssembler _context;
+    private readonly ToolRegistry _tools;
+    private readonly AgentLoop _loop;
+    private readonly ExtensionHost _extensions;
+
+    private bool _disposed;
+
+    /// <summary>第 ⑦ 步的唯一入口：只存引用，一个都不解引用、不校验。</summary>
+    /// <remarks><c>internal</c> 的理由见类型 remarks（spec §7.3）；测试靠 <c>InternalsVisibleTo</c> 进来。</remarks>
+    internal AgentSession(
+        string key,
+        SessionFacts facts,
+        ContextAssembler context,
+        ToolRegistry tools,
+        AgentLoop loop,
+        ExtensionHost extensions,
+        AgentSessionOptions options)
+    {
+        Key = key;
+        _facts = facts;
+        _context = context;
+        _tools = tools;
+        _loop = loop;
+        _extensions = extensions;
+        Options = options;
+    }
+
+    /// <summary>业务键（<c>GetOrCreate</c> 的键，D-257）；<c>SessionHost</c> 用它断言"同 key 同对象"。</summary>
+    /// <remarks><b>不算 55 个对外成员</b>：<c>internal</c> 不进 public 面，只给同程序集的容器与测试看。</remarks>
+    internal string Key { get; }
+
+    /// <summary>装配时用的那份 options（<c>SessionHost</c> 与测试都要回读它）。</summary>
+    /// <remarks>存的是<b>传进来那一个引用</b>，不是拷贝——options 是 <c>init</c> 属性的不可变 record，回读必须同源。</remarks>
+    internal AgentSessionOptions Options { get; }
+
+    // —— 快照 · 每帧一个引用（19 A.3）——
+
+    /// <inheritdoc />
+    public AgentStatus Status => throw new NotImplementedException("P5.4: Status / 19 A.3");
+
+    /// <inheritdoc />
+    public IReadOnlyList<Message> Messages => throw new NotImplementedException("P5.4: Messages / 19 A.3");
+
+    // —— 只读值（19 A.3）——
+
+    /// <inheritdoc />
+    public string SessionId => throw new NotImplementedException("P5.4: SessionId / 19 A.3");
+
+    /// <inheritdoc />
+    public string? SessionFile => throw new NotImplementedException("P5.2: SessionFile / 19 A.3");
+
+    /// <inheritdoc />
+    public string? SessionName => throw new NotImplementedException("P5.2: SessionName / 19 A.3");
+
+    /// <inheritdoc />
+    public string? DisplayName => throw new NotImplementedException("P5.4: DisplayName / 19 A.3");
+
+    // —— 同步查询 · 本地队列（19 A.3）——
+
+    /// <inheritdoc />
+    public IReadOnlyList<QueuedTrigger> GetQueued() => throw new NotImplementedException("P5.4: GetQueued / 19 A.3");
+
+    // —— 查询 · async（19 A.3）——
+
+    /// <inheritdoc />
+    public Task<IReadOnlyList<ModelInfo>> ListAvailableModelsAsync(CancellationToken ct)
+        => throw new NotImplementedException("P5.5: ListAvailableModelsAsync / 19 A.3");
+
+    /// <inheritdoc />
+    public Task<HistoryPage> GetHistoryAsync(HistoryQuery q, CancellationToken ct)
+        => throw new NotImplementedException("P5.2: GetHistoryAsync / 19 A.3");
+
+    /// <inheritdoc />
+    public IReadOnlyList<SessionEntry> GetRecentEntries(int max = 50, IReadOnlyCollection<EntryKind>? kinds = null)
+        => throw new NotImplementedException("P5.2: GetRecentEntries / 19 A.3");
+
+    /// <inheritdoc />
+    public Task<ResourceCatalog> GetResourceCatalogAsync(CancellationToken ct)
+        => throw new NotImplementedException("P5.6: GetResourceCatalogAsync / 19 A.3");
+
+    /// <inheritdoc />
+    public Task<IReadOnlyList<ToolInfo>> GetToolCatalogAsync(CancellationToken ct)
+        => throw new NotImplementedException("P5.5: GetToolCatalogAsync / 19 A.3");
+
+    /// <inheritdoc />
+    public Task<IReadOnlyList<ForkPoint>> GetForkPointsAsync(CancellationToken ct)
+        => throw new NotImplementedException("P5.2: GetForkPointsAsync / 19 A.3");
+
+    /// <inheritdoc />
+    public Task<SessionStats> GetSessionStatsAsync(CancellationToken ct)
+        => throw new NotImplementedException("P5.8: GetSessionStatsAsync / 19 B.6.3");
+
+    /// <inheritdoc />
+    public Task<ContextUsage> GetContextUsageAsync(CancellationToken ct)
+        => throw new NotImplementedException("P5.6: GetContextUsageAsync / 19 B.6.3");
+
+    /// <inheritdoc />
+    public Task<ContextPreview> BuildContextPreviewAsync(CancellationToken ct)
+        => throw new NotImplementedException("P5.6: BuildContextPreviewAsync / 19 B.6.3");
+
+    /// <inheritdoc />
+    public Task<Message?> GetCurrentPartialAsync(CancellationToken ct)
+        => throw new NotImplementedException("P5.4: GetCurrentPartialAsync / 19 A.3");
+
+    /// <inheritdoc />
+    public Task<HealthReport> GetHealthAsync(CancellationToken ct)
+        => throw new NotImplementedException("P5.8: GetHealthAsync / 19 B.6.10");
+
+    /// <inheritdoc />
+    public Task<IReadOnlyList<CrashRecord>> GetCrashesAsync(CancellationToken ct)
+        => throw new NotImplementedException("P5.8: GetCrashesAsync / 19 B.6.10");
+
+    /// <inheritdoc />
+    public IReadOnlyList<ThinkingLevel> GetAvailableThinkingLevels()
+        => throw new NotImplementedException("P5.5: GetAvailableThinkingLevels / 19 A.4b");
+
+    // —— 听 · 唯一有副作用的读面成员（19 A.3b）——
+
+    /// <inheritdoc />
+    public IDisposable Subscribe(
+        Action<AgentSessionEvent> listener,
+        IReadOnlyCollection<AgentSessionEventKind>? kinds = null)
+        => throw new NotImplementedException("P5.3: Subscribe / 19 A.3b");
+
+    // —— 窄接口 · 能力不是零件（19 A.3）——
+
+    /// <inheritdoc />
+    public IModelCatalog ModelCatalog => throw new NotImplementedException("P5.5: ModelCatalog / 19 A.3");
+
+    /// <inheritdoc />
+    public ILlmGateway LlmGateway => throw new NotImplementedException("P5.5: LlmGateway / 19 A.3");
+
+    // —— 运行（19 A.4）——
+
+    /// <inheritdoc />
+    public Task<RunResult> RunAsync(IAgentTrigger trigger, CancellationToken ct)
+        => throw new NotImplementedException("P5.4: RunAsync / 19 A.4");
+
+    /// <inheritdoc />
+    public EnqueueDisposition EnqueueSteer(IAgentTrigger trigger)
+        => throw new NotImplementedException("P5.4: EnqueueSteer / 19 A.4");
+
+    /// <inheritdoc />
+    public EnqueueDisposition EnqueueFollowUp(IAgentTrigger trigger)
+        => throw new NotImplementedException("P5.4: EnqueueFollowUp / 19 A.4");
+
+    /// <inheritdoc />
+    public IReadOnlyList<QueuedTrigger> ClearQueue()
+        => throw new NotImplementedException("P5.4: ClearQueue / 19 A.4");
+
+    /// <inheritdoc />
+    public Task<AbortResult> AbortAsync(AbortReason reason = AbortReason.Caller)
+        => throw new NotImplementedException("P5.4: AbortAsync / 19 A.4");
+
+    /// <inheritdoc />
+    public Task WaitForIdleAsync(CancellationToken ct)
+        => throw new NotImplementedException("P5.4: WaitForIdleAsync / 19 A.4");
+
+    // —— 工具集（19 A.4）——
+
+    /// <inheritdoc />
+    public IReadOnlyList<string> SetActiveTools(IReadOnlyList<string> names)
+        => throw new NotImplementedException("P5.5: SetActiveTools / 19 A.4");
+
+    /// <inheritdoc />
+    public Task<AgentToolResult> RunToolAsync(string name, JsonNode args, CancellationToken ct)
+        => throw new NotImplementedException("P5.5: RunToolAsync / 19 A.4");
+
+    // —— 模型与推理（19 A.4b）——
+
+    /// <inheritdoc />
+    public ModelChangeOutcome SetModel(ModelRef model)
+        => throw new NotImplementedException("P5.5: SetModel / 19 A.4b");
+
+    /// <inheritdoc />
+    public ThinkingLevel SetThinkingLevel(ThinkingLevel level)
+        => throw new NotImplementedException("P5.5: SetThinkingLevel / 19 A.4b");
+
+    /// <inheritdoc />
+    public GenerationParams SetGenerationParams(GenerationParams p)
+        => throw new NotImplementedException("P5.5: SetGenerationParams / 19 A.4b");
+
+    /// <inheritdoc />
+    public IReadOnlyList<ModelRef> SetModelScope(IReadOnlyList<ModelRef> scope)
+        => throw new NotImplementedException("P5.5: SetModelScope / 19 A.4b");
+
+    /// <inheritdoc />
+    public QueuePolicy SetQueuePolicy(QueuePolicy policy)
+        => throw new NotImplementedException("P5.4: SetQueuePolicy / 19 A.4");
+
+    // —— 压缩与分支（19 A.4c）——
+
+    /// <inheritdoc />
+    public Task<CompactionResult> CompactAsync(
+        CompactionMode mode = CompactionMode.AfterRun,
+        CompactionParameters? p = null,
+        CancellationToken ct = default)
+        => throw new NotImplementedException("P5.6: CompactAsync / 19 A.4c");
+
+    /// <inheritdoc />
+    public Task AbortCompactionAsync()
+        => throw new NotImplementedException("P5.6: AbortCompactionAsync / 19 A.4c");
+
+    /// <inheritdoc />
+    public Task AbortBranchSummaryAsync()
+        => throw new NotImplementedException("P5.6: AbortBranchSummaryAsync / 19 A.4c");
+
+    /// <inheritdoc />
+    public bool SetAutoCompactionEnabled(bool enabled)
+        => throw new NotImplementedException("P5.6: SetAutoCompactionEnabled / 19 A.4c");
+
+    /// <inheritdoc />
+    public Task NavigateTreeAsync(string targetId, NavigateOptions opts, CancellationToken ct)
+        => throw new NotImplementedException("P5.6: NavigateTreeAsync / 19 A.4c");
+
+    // —— 重试与命名（19 A.4d）——
+
+    /// <inheritdoc />
+    public bool SetAutoRetryEnabled(bool enabled)
+        => throw new NotImplementedException("P5.8: SetAutoRetryEnabled / 19 A.4d");
+
+    /// <inheritdoc />
+    public Task AbortRetryAsync()
+        => throw new NotImplementedException("P5.8: AbortRetryAsync / 19 A.4d");
+
+    /// <inheritdoc />
+    public void SetSessionName(string name)
+        => throw new NotImplementedException("P5.2: SetSessionName / 19 A.4d");
+
+    // —— 缓存预热（19 A.4e2）——
+
+    /// <inheritdoc />
+    public CacheWarmingMode SetCacheWarmingMode(CacheWarmingMode mode)
+        => throw new NotImplementedException("P5.8: SetCacheWarmingMode / 19 A.4e2");
+
+    // —— 消息注入（19 A.4e）——
+
+    /// <inheritdoc />
+    public Task InjectMessageAsync(InjectedMessage msg, CancellationToken ct)
+        => throw new NotImplementedException("P5.8: InjectMessageAsync / 19 A.4e");
+
+    // —— 扩展与重载（19 A.5 / A.5c）——
+
+    /// <inheritdoc />
+    public Task RegisterExtensionAsync(IExtension ext, CancellationToken ct)
+        => throw new NotImplementedException("P5.7: RegisterExtensionAsync / 19 A.5");
+
+    /// <inheritdoc />
+    public Task ReloadAsync(ReloadScope scope, CancellationToken ct)
+        => throw new NotImplementedException("P5.7: ReloadAsync / 19 A.5c");
+
+    /// <inheritdoc />
+    public bool HasExtensionHandlers(AgentSessionEventKind kind)
+        => throw new NotImplementedException("P5.7: HasExtensionHandlers / 19 A.5");
+
+    // —— 导出、诊断、隔离（19 A.5 / 23 §七）——
+
+    /// <inheritdoc />
+    public Task<string> ExportJsonlAsync(string? outputPath, CancellationToken ct)
+        => throw new NotImplementedException("P5.2: ExportJsonlAsync / 19 A.5");
+
+    /// <inheritdoc />
+    public Task<Diagnostics> BuildDiagnosticsAsync(CancellationToken ct)
+        => throw new NotImplementedException("P5.8: BuildDiagnosticsAsync / 19 A.5");
+
+    /// <inheritdoc />
+    public Task ResolveQuarantineAsync(string inputId, QuarantineVerdict verdict, string? note, CancellationToken ct)
+        => throw new NotImplementedException("P5.8: ResolveQuarantineAsync / 23 §七");
+
+    // —— 两个窄接口 · 写 key / 改目录（19 A.5b）——
+
+    /// <inheritdoc />
+    public ICredentialStore Credentials => throw new NotImplementedException("P5.5: Credentials / 19 A.5b");
+
+    /// <inheritdoc />
+    public IModelCatalogAdmin ModelCatalogAdmin
+        => throw new NotImplementedException("P5.5: ModelCatalogAdmin / 19 A.5b");
+
+    // —— 销毁（23 附二）——
+
+    /// <summary>按装配倒序释放五个部件（<b>本类唯一有真实行为的成员</b>）。</summary>
+    /// <remarks>
+    /// <para><b>倒序，不是正序</b>：装配是 facts → context → tools → loop → extensions（依赖在下），
+    /// 拆的时候先摘挂在别人身上的（extensions 挂着 facts/context/tools），最后才拆被挂的 facts。
+    /// 正序拆会让扩展在 <c>Dispose</c> 里摸到已经 <c>null</c> 的聚合——P5.7 起这就是 bug。</para>
+    /// <para><b>重复调用直接返回</b>：<c>_disposed</c> 先置位再拆，所以第二次进来既不解引用也不重拆。
+    /// 五个部件的 <c>Dispose</c> 本身也幂等（P5.1 空壳的约定），但本类不靠它们兜底。</para>
+    /// <para><b>两个接口要求合并成一个实现</b>：<see cref="IAgentSessionAdmin.DisposeAsync"/> 与
+    /// <see cref="IAsyncDisposable.DisposeAsync"/> 签名相同（<c>ValueTask DisposeAsync()</c>），C# 只要求一个实现。</para>
+    /// </remarks>
+    public ValueTask DisposeAsync()
+    {
+        if (_disposed) return default;
+        _disposed = true;
+
+        // 1 extensions（挂着 facts / context / tools）→ 2 loop（挂着它们 + host）→ 3 tools → 4 context → 5 facts。
+        _extensions.Dispose();
+        _loop.Dispose();
+        _tools.Dispose();
+        _context.Dispose();
+        _facts.Dispose();
+
+        return default;
+    }
+}
