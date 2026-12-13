@@ -19,3 +19,9 @@ Thumbs.db
 *.log
 *.tmp
 node_modules/
+
+# Git worktrees（本地分支工作区，不跟踪）
+.worktrees/
+
+# 工作区记忆（.workbuddy 是本地项目数据，不跟踪）
+.workbuddy/
