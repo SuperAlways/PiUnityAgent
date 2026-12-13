@@ -6,18 +6,22 @@ using PiUnityAgent.Runtime.Types;
 
 namespace PiUnityAgent.Runtime.Host;
 
-// 装配输入：单会话的 options（18 §二，11 个位置参数） + 每 mod root 一份的 PiSettings（18 §PiSettings）
-// + 健康阈值 HealthPolicy（18 / 19 §B.6.10，D-268⑦） + 会话存储的实现面 ISessionStore（有意为空，TODO #16）。
-// 默认值口径（spec §4.2 / D-274）：禁 required；非空 string = string.Empty；"没指定"用 null（null 表达"这个 mod 没有"，
-// 空实现表达"有但是空的"——框架要能分辨并填默认值，所以四个可选集合 / 接口用 null，不编空实现）。
+// 装配输入：单会话的 options（18 §二 L216-232，3 个位置参数 + 8 个 init 属性 = 11 字段）
+// + 每 mod root 一份的 PiSettings（18 §PiSettings）+ 健康阈值 HealthPolicy（18 / 19 §B.6.10，D-268⑦）
+// + 会话存储的实现面 ISessionStore（有意为空，TODO #16）。
+// 默认值口径（spec §4.2 / D-274）：禁 required；非空 string = string.Empty；"没指定"用 null——18 §二 L232：
+// `null` 表达"这个 mod 没有"，空实现表达"有但是空的"；前者能被框架分辨并填默认值，后者不能。
 
-/// <summary>单会话的装配输入（18 §二，<b>11 个位置参数</b>，D-269①）。</summary>
+/// <summary>单会话的装配输入（18 §二 L216-232，<b>3 个位置参数 + 8 个 init 属性 = 11 字段</b>，D-269①）。</summary>
 /// <remarks>
-/// <para><b>为什么是位置参数而不是 <c>required</c></b>（18 §二）：<c>required</c> 是 C# 11，而 mod 的代码在 Unity 内置编译器
-/// （C# 9）里编。位置参数同样由编译器检查"三个必填 + 顺序"，而且 C# 9 就有。</para>
-/// <para><b>为什么可选的四项是 <c>null</c> 而不是空实现</b>（18 §二）：<c>null</c> 表达"这个 mod 没有"，空实现表达
-/// "有但是空的"——前者能被框架分辨并填默认值，后者不能。</para>
-/// <para><b><see cref="DisplayName"/> 是第 11 个</b>（D-269①）：<c>18</c> 的十字段漏了它，而 <c>24</c> §3.1 把静态显示名归 R3。
+/// <para><b>只有三个必填是位置参数</b>（18 §二）：<c>required</c> 是 C# 11，mod 的代码在 Unity 内置编译器（C# 9）里编，
+/// 编不过；位置参数同样由编译器检查"<b>三个必填</b> + 顺序"，而且是 C# 9 就有。</para>
+/// <para><b>八个可选是 <c>init</c> 属性，不是位置参数</b>：mod 只写自己关心的那一项——
+/// <c>new AgentSessionOptions(key, prompt, tools) { DisplayName = "药老" }</c>，不必给其余七项补位。</para>
+/// <para><b>可选值用 <c>null</c> 而不是空实现</b>（18 §二 L232）：<c>null</c> 表达"这个 mod 没有"，空实现表达"有但是空的"——
+/// 前者能被框架分辨并填默认值，后者不能。所以 <see cref="SaveRoot"/> 是 <c>string?</c>（<c>null</c> = 默认目录），
+/// <b>不是</b> <c>""</c>——空串是一个"合法的根目录参数"，不是"没指定"。</para>
+/// <para><b><see cref="DisplayName"/> 是第 11 个字段</b>（D-269①）：<c>18</c> 的十字段原缺它，而 <c>24</c> §3.1 把静态显示名归 R3。
 /// <b>不能从 <see cref="SessionKey"/> 派生</b>：<c>SessionKey</c> 的形态是框架定的（<c>20</c> §10.2），拿它派生显示名等于
 /// 把存储约定变成 UI 契约。</para>
 /// </remarks>
@@ -25,17 +29,34 @@ public sealed record AgentSessionOptions(
     // —— 1–3 必填：位置参数，编译器检查 ——
     string SessionKey,                                 // 1  会话标识，GetOrCreate 的键（业务键，D-256）
     string SystemPrompt,                               // 2  人设正文，不是路径
-    IReadOnlyList<ITool> Tools,                        // 3  与内置 6 个合并，同名覆盖（D-045）
+    IReadOnlyList<ITool> Tools)                        // 3  与内置 6 个合并，同名覆盖（D-045）
+{
+    // —— 4–11 可选：init 属性，null = 不指定（18 §二）——
 
-    // —— 4–11 可选：位置参数带默认值（D-274 禁 required） ——
-    ModelOptions? Model = null,                        // 4  null = 用全局默认模型
-    string SaveRoot = "",                              // 5  空串 = persistentDataPath/PiUnityAgent（本层不用 null 表达"不指定"，D-274）
-    ISessionStore? Store = null,                       // 6  null = 由 SaveRoot 造 JsonlSessionStore（D-043 seam）
-    ThinkingLevel ThinkingLevel = ThinkingLevel.Medium, // 7  推理强度
-    IReadOnlyList<IToolGuard>? Guards = null,          // 8  null = 无护栏
-    IResourceSource? Resources = null,                 // 9  null = 只有人设，无世界书 / 技能
-    IReadOnlyList<IExtension>? Extensions = null,      // 10 null = 无扩展
-    string? DisplayName = null);                       // 11 null = UI 用 SessionKey 末段兜底
+    /// <summary>模型策略（默认模型 + 权威 + 生成参数 + 恢复策略）；<c>null</c> = 用全局默认模型。</summary>
+    public ModelOptions? Model { get; init; }
+
+    /// <summary>会话文件根目录；<c>null</c> = <c>persistentDataPath/PiUnityAgent</c>（<b>不是</b> <c>""</c>：空串不是"没指定"）。</summary>
+    public string? SaveRoot { get; init; }
+
+    /// <summary>会话存储实现；<c>null</c> = 由 <see cref="SaveRoot"/> 造 <c>JsonlSessionStore</c>（D-043 seam）。</summary>
+    public ISessionStore? Store { get; init; }
+
+    /// <summary>推理强度（默认 <c>Medium</c>）。</summary>
+    public ThinkingLevel ThinkingLevel { get; init; } = ThinkingLevel.Medium;
+
+    /// <summary>写保护链；<c>null</c> = 无护栏。</summary>
+    public IReadOnlyList<IToolGuard>? Guards { get; init; }
+
+    /// <summary>人设 / 世界书 / 技能从哪读；<c>null</c> = 只有人设，无世界书与技能。</summary>
+    public IResourceSource? Resources { get; init; }
+
+    /// <summary>扩展实例（注册工具 / 钩子 / 填点位）；<c>null</c> = 无扩展。</summary>
+    public IReadOnlyList<IExtension>? Extensions { get; init; }
+
+    /// <summary>给人看的名字（"药老"，不是 <c>yaolao/chat</c>）；<c>null</c> = UI 用 <see cref="SessionKey"/> 末段兜底。</summary>
+    public string? DisplayName { get; init; }
+}
 
 /// <summary>Host 级配置（18 §<c>PiSettings</c>，<b>4 个字段</b>）：每个 mod root 一份。</summary>
 /// <remarks>
