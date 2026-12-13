@@ -1,6 +1,6 @@
 # 24-b · DTO 汇总：被 55 行签名引用的全部类型（2026-12-13）
 
-> **状态**：**v1.4（2026-12-13，P5.0 收口）**。**v1.4 改动**：§4.1 的 `SessionInfoEntry` 裁决按 **D-268⑦** 回改——原写"state-only 不带 `ParentId`"（D-241），现为"继承 `SessionEntry` + `ParentId` 可空恒 null + 投影按 `EntryKind` 跳过"，`TODO` #40 关账；§三 的"净变化 27→29"补时代注（D-267① 后是 31）。原状态行：**v1.3（2026-12-13，A6 收口；v1.2 补 `ResourceErrorCount`=int 与 `ToolInfo`=11 字段；v1.3 改 `ITool`=8 成员并澄清"8 个实现面"）**。本文是 `24` 的第二次交付——`24-a`（骨架表：名字 / 签名 / 面 / 层 / 形态 / 委托目标）+ **本文 `24-b`**（被签名引用的类型的形状）。
+> **状态**：**v1.5（2026-12-13，P5.1 开工前）**。**v1.5 改动**：§4.4 的标题与正文按 **D-280** 拆开——"8 个实现面类型 = 6 接口 + 2 record"，"mod 实现面 = 7 个"。原写"这 8 个是 mod 实现的"把 record 也算成了实现面。**v1.4（2026-12-13，P5.0 收口）**。**v1.4 改动**：§4.1 的 `SessionInfoEntry` 裁决按 **D-268⑦** 回改——原写"state-only 不带 `ParentId`"（D-241），现为"继承 `SessionEntry` + `ParentId` 可空恒 null + 投影按 `EntryKind` 跳过"，`TODO` #40 关账；§三 的"净变化 27→29"补时代注（D-267① 后是 31）。原状态行：**v1.3（2026-12-13，A6 收口；v1.2 补 `ResourceErrorCount`=int 与 `ToolInfo`=11 字段；v1.3 改 `ITool`=8 成员并澄清"8 个实现面"）**。本文是 `24` 的第二次交付——`24-a`（骨架表：名字 / 签名 / 面 / 层 / 形态 / 委托目标）+ **本文 `24-b`**（被签名引用的类型的形状）。
 > **性质**：**冻结**。P5 实现期照抄本文；本文写错的字段就是代码里写错的字段。
 > **上游**：`19`（附录 A 的类型定义）、`20`（11 种 entry）、`21`（24 种事件）、`23`（运行期类型）、`24` §八（待补清单）、`35`（扩展形状）、`36`（R16–R18 的 5 个类型）、`29` §七（`IResourceSource`）。
 > **本文不改 `Core`、不改 `Ai`、不改 55 个对外成员、不改 24 种事件、不改 11 种 entry 类型。** 它只做三件事：**抄**（形状已定的逐字抄）、**裁**（同名不同形的裁决）、**挂**（零形状的判"该不该现在定"）。
@@ -508,9 +508,9 @@ public enum RetryKind { ModelRequest, Compaction, BranchSummary }
 | `QueuedTrigger` | `IAgentTrigger Trigger` / `QueueSlot Slot` / `long EnqueuedAtUtcTicks` | `23` L754 |
 | `ContextEditReplacement` | `required JsonNode Content` | 源码 |
 
-### 4.4 8 个实现面接口（`24` §8.2 / §8.3 已定稿，逐字抄）
+### 4.4 §八 的 8 个实现面类型（6 接口 + 2 record；`24` §8.2 / §8.3 已定稿，逐字抄）
 
-`ITool`（**8 成员**）/ `IContextSection`（4）/ `ICompactionStrategy`（2，返回类型改 `CompactionOutput`）/ `IPromptTemplate`（5）/ `IToolGuard`（1）/ `CommandDefinition`（4）/ `VirtualModelDefinition`（**7，见下方注**）/ `IExtension`（2）——**这 8 个是 mod 实现的**。
+`ITool`（**8 成员**）/ `IContextSection`（4）/ `ICompactionStrategy`（2，返回类型改 `CompactionOutput`）/ `IPromptTemplate`（5）/ `IToolGuard`（1）/ `CommandDefinition`（4）/ `VirtualModelDefinition`（**7，见下方注**）/ `IExtension`（2）——**这 8 个是 mod 接触的**：其中 **6 个要 mod 写 `class X : IY`**，`CommandDefinition` 与 `VirtualModelDefinition` 是 mod **构造**的 record（不实现）。**"实现面"这个词不要再当"8"用**，见下方 v1.5 注。
 
 另外两个**不是实现面**，是框架提供 / 辅助：`IContextSectionContext`（3，`IContextSection.Build` 的入参）、`IExtensionHost`（19，框架给扩展的宿主）。
 
@@ -518,7 +518,7 @@ public enum RetryKind { ModelRequest, Compaction, BranchSummary }
 > ① **`ITool` 是 8 个成员**，不是"10"——`24` §8.2.1 的代码块数出来是 8（`Name` / `Description` / `Parameters` / `SideEffect` / `ExecutionMode` / `PrepareArguments` / `ExecuteAsync` / `ReconcileAsync`）。原写的"10"是笔误。
 > ② **"8 个实现面接口"与列出的 10 个名字不矛盾**：实现面 = mod 实现的 8 个；`IContextSectionContext` 与 `IExtensionHost` 是**框架提供**的，列在这里只是为了"抄写时一次找齐"。
 >
-> **`VirtualModelDefinition` 按本节（7 字段 / `Task`）为准**，`24` §8.3.3 那版（4 字段 / `ValueTask` / `MaxTokens`）是 P4.1 的早期稿，已被 `19` A.4e3 取代——**这条不改文档，因为 `24` §8.3.3 的定位是"待定"，而 `24-b` 是"冻结"。**
+> **v1.5 更正（D-280，P5.1 开工前）**：**"实现面"拆成三类，不要再用"8 个实现面"指代 mod 要写实现的那一组**——① **mod 实现面 = 7 个**（`ITool` / `IToolGuard` / `IContextSection` / `ICompactionStrategy` / `IPromptTemplate` / `IExactToolRepeatPolicy`（R16）/ `IExtension`）；② **mod 构造参数 = 2 个**（`CommandDefinition` / `VirtualModelDefinition`）；③ **框架内建 = 2 个**（`IArtifactStore` / `IContextSectionContext`）。原因：本节标题的那个 8 是 R16 之前的清点，混了三种性质，导致 `39` §三之二 里同时存在三版。> **`VirtualModelDefinition` 按本节（7 字段 / `Task`）为准**，`24` §8.3.3 那版（4 字段 / `ValueTask` / `MaxTokens`）是 P4.1 的早期稿，已被 `19` A.4e3 取代——**这条不改文档，因为 `24` §8.3.3 的定位是"待定"，而 `24-b` 是"冻结"。**
 
 **`ICompactionStrategy` 是唯一被 A6 改动的**：返回类型 `CompactionResult` → **`CompactionOutput`**（D-234）。
 
