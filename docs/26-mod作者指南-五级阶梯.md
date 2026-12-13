@@ -158,7 +158,7 @@ public sealed class RelationshipGuard : IExtension
         BeforeToolCallContext ctx, CancellationToken ct)
             => ctx.ToolCall.Name.StartsWith("give_")
                 ? _ledger.CheckAsync(ctx, ct)                        // 拦或放；理由回给模型
-                : ValueTask.FromResult<BeforeToolCallResult?>(null); // null = 放行
+                : new ValueTask<BeforeToolCallResult?>(null); // null = 放行
 }
 ```
 
