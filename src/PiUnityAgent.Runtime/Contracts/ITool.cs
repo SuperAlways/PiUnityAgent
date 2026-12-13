@@ -19,9 +19,8 @@ namespace PiUnityAgent.Runtime.Contracts;
 /// <para><b>判据</b>（24 §8.2）：mod 只实现这一个接口，能不能做成一件事——能，工具是唯一"单独就能做事"的实现面。</para>
 /// <para><b>没有 <c>Label</c> / <c>PromptSnippet</c> / <c>PromptGuidelines</c></b>：那三项是 <c>ToolInfo</c>（目录项）上的，
 /// 由 <c>RegisterTool</c> 时从 <see cref="ToolInfo"/> 补齐，不是工具作者要实现的。</para>
-/// <para><b><c>ReconcileAsync</c> 在文档里带默认实现</b>（<c>24</c> §8.2.1 的函数体返回 <c>Unknown</c>）。本层<b>不写默认体</b>：
-/// 默认接口实现在 Unity 的 IL2CPP 上不可靠（P5.0 只写契约、不赌运行时），改由 R2 的适配器在工具不实现时补
-/// <see cref="ToolReconcile"/>(<see cref="ReconcileVerdict.Unknown"/>, <c>null</c>)——语义不变：框架不替你查世界。</para>
+/// <para><b><c>ReconcileAsync</c> 带默认实现</b>（<c>24</c> §8.2.1 的函数体）：默认返回 <c>Unknown</c>，所以工具作者
+/// <b>不必</b>实现它。这是契约的一部分——"可选"降级为"必选"是 ① 层的设计变更，不是写法（详见该成员的 remarks）。</para>
 /// </remarks>
 public interface ITool
 {
@@ -52,12 +51,24 @@ public interface ITool
         CancellationToken ct);
 
     /// <summary>恢复时"查回执"（23 §5.1，可选）：这个调用到底落没落地。</summary>
-    /// <remarks><b>默认语义是 <c>Unknown</c></b>——框架不替你查世界，直接进隔离区让人裁决；
-    /// <c>Accumulative</c> 的工具建议实现它，否则崩溃后要人裁决（23 §5.2）。</remarks>
+    /// <remarks>
+    /// <para><b>默认体是契约，不是便利</b>（<c>24</c> §8.2.1）：实现 <see cref="ITool"/> 的 mod <b>不必</b>实现
+    /// <c>ReconcileAsync</c>。默认返回 <see cref="ReconcileVerdict.Unknown"/>，含义是
+    /// <b>"框架不替你查世界，直接隔离"</b>——不确定的写进隔离区让人裁决，而不是猜。</para>
+    /// <para><b>没有默认体就变成必选</b>：每个 mod 都得写一个只会返回 <c>Unknown</c> 的方法，<c>Accumulative</c> 的作者还会
+    /// 以为"框架会替我查"。那是另一个契约——"可选 → 必选"是 ① 层的决定，P5.0 无权改。</para>
+    /// <para><c>Accumulative</c> 的工具<b>建议</b>覆盖它，否则崩溃后要人裁决（23 §5.2）。</para>
+    /// <para><b>IL2CPP 对默认接口实现的支持要在 P5.9（Unity 真机阶段）实测</b>：Unity 2021.2+ 官方支持 DIM，但本库未实测。
+    /// 若届时确实不可用，修法是<b>把 <c>ReconcileAsync</c> 拆成独立的可选接口</b>（如 <c>IReconcilableTool</c>），
+    /// <b>不是</b>把它改成必选——"可选"是设计意图，换写法不能换语义。</para>
+    /// </remarks>
     ValueTask<ToolReconcile> ReconcileAsync(
         ToolInvocation invocation,
         IToolContext ctx,
-        CancellationToken ct);
+        CancellationToken ct)
+        // 写法挤压（同 D-276 的先例）：`24` §8.2.1 写 `ValueTask.FromResult(...)`，但 `ValueTask.FromResult`
+        // 是 .NET 5 才有的静态方法，netstandard2.1 没有——用等价的构造函数，语义一字不差。
+        => new ValueTask<ToolReconcile>(new ToolReconcile(ReconcileVerdict.Unknown, null));
 }
 
 /// <summary>工具执行时拿到的窄视图（23 L357，<b>8 个成员</b>）。</summary>
