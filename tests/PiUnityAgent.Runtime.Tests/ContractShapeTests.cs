@@ -102,4 +102,42 @@ public sealed class ContractShapeTests
             .ToArray();
         Assert.Equal(19, payloads.Length);
     }
+
+    // —— Task 5：剩余 DTO（四个文件）——
+
+    [Theory]
+    [InlineData(typeof(HistoryQuery))]
+    [InlineData(typeof(HistoryPage))]
+    [InlineData(typeof(ForkPoint))]
+    [InlineData(typeof(ContextUsage))]
+    [InlineData(typeof(SessionStats))]
+    [InlineData(typeof(RunResult))]
+    [InlineData(typeof(AbortResult))]
+    [InlineData(typeof(QueuedTrigger))]
+    [InlineData(typeof(InjectedMessage))]
+    [InlineData(typeof(NavigateOptions))]
+    [InlineData(typeof(CompactionResult))]
+    [InlineData(typeof(CompactionOutput))]
+    [InlineData(typeof(ToolInfo))]
+    [InlineData(typeof(ToolInvocation))]
+    [InlineData(typeof(ResourceCatalog))]
+    [InlineData(typeof(ModelInfo))]
+    [InlineData(typeof(GenerationParams))]
+    [InlineData(typeof(ModelChangeOutcome))]
+    [InlineData(typeof(VirtualModelDefinition))]
+    [InlineData(typeof(ModelContextSnapshot))]
+    [InlineData(typeof(StorageKey))]
+    [InlineData(typeof(ContextPreview))]
+    [InlineData(typeof(Diagnostics))]
+    public void Type_exists(Type t) => Assert.NotNull(t);
+
+    [Fact]
+    public void ToolInfo_has_11_properties()
+        => Assert.Equal(11, typeof(ToolInfo).GetProperties(BindingFlags.Public | BindingFlags.Instance)
+            .Where(p => p.SetMethod is not null).Count());
+
+    [Fact]
+    public void ToolInfo_ParameterSchema_is_JsonObject()
+        => Assert.Equal(typeof(System.Text.Json.Nodes.JsonObject),
+            typeof(ToolInfo).GetProperty("ParameterSchema")!.PropertyType);
 }
