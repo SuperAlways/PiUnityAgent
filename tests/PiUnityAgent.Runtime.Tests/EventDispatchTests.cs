@@ -120,24 +120,27 @@ public sealed class EventDispatchTests
     }
 
     // T10：成功一次就把「连续失败」清账——4 抛 + 1 成 + 4 抛 ≠ 退订，累计 9 次调用一次都没断。
+    // 起步必须就抛（review I1）：若第一批 4 条全成功，「连续」从没接近过 5，删掉重置行也没人喊。
     [Fact]
     public void A_success_resets_the_failure_streak()
     {
         var d = new EventDispatcher("k");
         var calls = 0;
-        var flip = false;
-        using var s = d.Subscribe(_ => { calls++; if (flip) throw new InvalidOperationException(); }, null);
+        var shouldThrow = true;                       // 起步就抛
+        using var s = d.Subscribe(_ => { calls++; if (shouldThrow) throw new InvalidOperationException(); }, null);
 
         for (var i = 0; i < 4; i++) d.Publish(AgentSessionEventKind.TurnStarted, null);
-        d.Drain();                                  // 抛 4 次
-        flip = false;                               // 成功一次
+        d.Drain();                                    // 抛 4 次 → ConsecutiveFailures == 4（差一次就被退订）
+
+        shouldThrow = false;                          // 成功一次 → 必须重置到 0
         d.Publish(AgentSessionEventKind.TurnStarted, null);
         d.Drain();
-        flip = true;                                // 再抛 4 次
+
+        shouldThrow = true;                           // 再抛 4 次 → 若没重置，这次第 1 条就会触发 5 次上限
         for (var i = 0; i < 4; i++) d.Publish(AgentSessionEventKind.TurnStarted, null);
         d.Drain();
 
-        Assert.Equal(9, calls);                     // 一次都没被退订
+        Assert.Equal(9, calls);                       // 一次都没被退订
         Assert.Equal(1, d.SubscriberCount);
     }
 
@@ -151,8 +154,11 @@ public sealed class EventDispatchTests
 
         foreach (AgentSessionEventKind kind in Enum.GetValues(typeof(AgentSessionEventKind)))
             d.Publish(kind, null);
-        d.Drain();
+        var delivered = d.Drain();
 
+        // 关键（review I2）：Drain 的返回值也必须按「有人匹配的事件」算——24 条里只有 ToolEnded 有订阅者。
+        // 若 `anyMatched = true` 挪到内层循环开头（进循环就置位），这里会变成 24。
+        Assert.Equal(1, delivered);
         Assert.Single(got);
         Assert.Equal(AgentSessionEventKind.ToolEnded, got[0].Kind);
     }
