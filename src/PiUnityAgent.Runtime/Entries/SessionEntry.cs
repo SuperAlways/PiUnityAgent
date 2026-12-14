@@ -13,7 +13,7 @@ public abstract record SessionEntry
     /// <summary>8 位 hex，session 内唯一（20 §2.1：随机 + 碰撞重试，不加 <c>seq</c>——顺序由文件给）。</summary>
     public string Id { get; init; } = string.Empty;
 
-    /// <summary>父条目 id；<c>null</c> = 根，也用于 state-only entry（20 §2.2 / D-268⑦）。</summary>
+    /// <summary>父条目 id；<c>null</c> = 根（只有第一条），其余一律写「写入那一刻的 leaf」（D-282）。</summary>
     public string? ParentId { get; init; }
 
     /// <summary>UTC ticks（20 §2.3：<c>long</c>，不用 ISO 字符串）。</summary>

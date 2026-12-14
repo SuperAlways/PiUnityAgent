@@ -4,7 +4,7 @@ using PiUnityAgent.Ai.Types;
 namespace PiUnityAgent.Runtime.Entries;
 
 // 11 种 entry，字段逐个抄 24-b §4.1 的表（两处按裁决修正：CompactionEntry.FirstKeptEntryId 非空、TokensBefore 是 long —— D-237；
-// SessionInfoEntry 不加"不参与树"的标记 —— D-268⑦）。
+// SessionInfoEntry 不加"不参与树"的标记 —— D-268⑦；它照常写 parentId —— D-282）。
 // 不写探针的 FileEntry："根 → 中间抽象"那层是 P5.2 序列化的脚手架，这里只有基类 + 11 种。
 // 本文件零 JSON 特性（[JsonDerivedType] / [JsonPropertyName] 都在 P5.2）。
 // 默认值口径（spec §4.2 / Review Focus #5）：非空 string 给 = string.Empty——唯一例外是
@@ -140,10 +140,12 @@ public sealed record LabelEntry : SessionEntry
 
 /// <summary>第 9 种 · <c>SessionInfo</c>：会话改名（<c>SetSessionName</c> 追加一条）。投影产出 <c>[]</c>（20 §6.4）。</summary>
 /// <remarks>
-/// <b>state-only</b>：它继承 <see cref="SessionEntry"/>，但 <see cref="SessionEntry.ParentId"/> 恒为 <c>null</c>，
-/// 不参与会话树——投影按 <c>EntryKind.SessionInfo</c> 分支跳过（D-268⑦ / 19 B.6.1）。
+/// <b>不参与会话树，但 <see cref="SessionEntry.ParentId"/> 照常写当前 leaf</b>（<b>D-282</b>）：
+/// 「不参与树」靠在 <c>EntryIndex.Path</c>（leaf→root）与投影里按 <c>EntryKind.SessionInfo</c> 跳过实现，
+/// <b>不是</b>把 <c>ParentId</c> 置 null——它是末条时 <c>leafId</c> 会落在它身上、<c>Path</c> 只剩自己，
+/// <b>改名后重开游戏历史全丢</b>（D-268⑦ 只判了"可空"，v5.38/`24-b` v1.4 的"恒 null"是转述过强）。
 /// <b>不加"不参与树"的标记字段</b>：pi 的 <c>session_info</c> 带 <c>parentId</c> 会让"改名"变成一个树节点，
-/// 污染 <c>navigateTree</c>——用 Kind 判断就够，加字段等于把策略写进落盘格式。
+/// 污染 <c>navigateTree</c>——按 Kind 跳过就够，加字段等于把策略写进落盘格式。
 /// </remarks>
 public sealed record SessionInfoEntry : SessionEntry
 {
