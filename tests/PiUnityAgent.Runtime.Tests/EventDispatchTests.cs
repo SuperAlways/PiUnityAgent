@@ -92,4 +92,33 @@ public sealed class EventQueueTests
         Assert.Empty(q.Take(-3));
         Assert.Equal(136, q.Count);
     }
+
+    // 21 §7.2：本条是「Seq 与入队同锁」唯一有牙的断言——前四条全是单线程，锁内锁外分配在单线程下**可观测等价**，
+    // 把 _seq++ 挪出锁（普通 ++ 或 Interlocked.Increment）它们 4 条照样全绿。
+    // ① 抓「不原子」：普通 ++ 会丢更新 → 号重复且不全；② 抓「原子但锁外」：号唯一了，但可能 101 排到 100 前面。
+    // Parallel.For 是确定性的线程启动（不是 Task.Delay 那种时序依赖），容量 100_000 保证全程不触发丢弃。
+    [Fact]
+    public void Seq_stays_unique_and_ordered_under_concurrent_enqueue()
+    {
+        var q = new EventQueue("k", capacity: 100_000);      // 足够大，不触发丢弃
+        const int perThread = 2000;
+
+        Parallel.For(0, 2, _ =>
+        {
+            for (var i = 0; i < perThread; i++) q.Enqueue(AgentSessionEventKind.TurnStarted, null);
+        });
+
+        var batch = q.Take(100_000);
+        Assert.Equal(perThread * 2, batch.Count);
+
+        // ① 不重复、不空缺：4000 条应恰好是 1..4000
+        var seqs = batch.Select(e => e.Seq).OrderBy(s => s).ToArray();
+        Assert.Equal(Enumerable.Range(1, perThread * 2).Select(i => (long)i), seqs);
+
+        // ② 队列内部没有乱序：抽出的顺序必须严格递增
+        //    （`Interlocked` 能保证唯一但不保证入队顺序 —— 这条抓的就是它）
+        for (var i = 1; i < batch.Count; i++)
+            Assert.True(batch[i - 1].Seq < batch[i].Seq,
+                $"乱序：位置 {i - 1} 是 {batch[i - 1].Seq}，位置 {i} 是 {batch[i].Seq}");
+    }
 }
