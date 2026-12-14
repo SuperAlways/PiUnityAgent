@@ -38,8 +38,8 @@ public sealed class SessionHost : ISessionHost
 {
     private readonly IPiUnityHost _host;
 
-    // P5.1 不用它（健康阈值 / 冷存 / 并发上限都是 P5.4+ 的产物），但它是构造输入、每 mod root 一份，
-    // 现在收下并留住引用，P5.4 起从它读 MaxConcurrentRuns / ColdAfter / IdleThreadTimeout（18 §PiSettings）。
+    // 本阶段不用它（健康阈值 / 冷存 / 并发上限都还没接线），但它是构造输入、每 mod root 一份，
+    // 现在收下并留住引用；真正读它的字段（AbortTimeout / MaxConcurrentRuns / ColdAfter / IdleThreadTimeout，18 §PiSettings）归后续阶段。
     private readonly PiSettings _settings;
 
     // 生产路径为 null（零开销）：关闭五步的 ①②③ 只往这里记名字，没有别的观测口（spec §4.1）。
@@ -388,7 +388,7 @@ public sealed class SessionHost : ISessionHost
     private void TraceCloseSteps()
     {
         _trace?.Step("close:mark");   // ① 标记 closing（P5.4：closing 只拒收新触发）——本阶段只记名
-        _trace?.Step("close:abort");  // ② Abort（P5.4）——占位：AgentSession.AbortAsync 现在 throw，调了必红
+        _trace?.Step("close:abort");  // ② Abort（P5.4 已接线：AgentSession.AbortAsync 转发 AgentLoop.AbortAsync；真正的 abort 在 DisposeAsync 内部）
         _trace?.Step("close:flush");  // ③ flush（P5.2 已接线）——名字先记，真正的 flush 在调用点（CloseLiveAsync / DisposeAsync）
     }
 

@@ -49,6 +49,16 @@ internal sealed class AgentLoop : IDisposable
     /// <summary>单 runner 锁（spec §4.2 ②）：一次 run 一个，第二个 run 排队等它。</summary>
     private readonly SemaphoreSlim _gate = new SemaphoreSlim(1, 1);
 
+    /// <summary>队列快照刷新的门（终审 Finding B）：把「读 <c>Queue.Policy</c> / <c>Queue.Count</c> → 写 <c>Status</c>」压成一段。</summary>
+    /// <remarks>主线程（<see cref="Enqueue"/> / <see cref="ClearQueue"/> / <see cref="SetQueuePolicy"/>）与 loop 线程
+    /// （<see cref="TakeQueuedMessages"/> / ⑧ 的 <see cref="TriggerQueue.Clear"/>）都走 <see cref="RefreshQueueState"/>：
+    /// 没有这把门时，旧快照会在另一次刷新之后写回，<c>PendingMessageCount</c> 停在错的值。</remarks>
+    private readonly object _queueStateGate = new object();
+
+    /// <summary>本阶段唯一能拿到的健康阈值（spec §7.6：<c>AgentSessionOptions</c> 里没有 <c>PiSettings</c>，读不到 mod 配的那份）。</summary>
+    /// <remarks>不可变 record，字段只有默认值——每次 <c>new</c> 一份与共享一份等价，共享省掉重复分配。</remarks>
+    private static readonly HealthPolicy DefaultPolicy = new HealthPolicy();
+
     private SessionFacts? _facts;
     private ContextAssembler? _context;
     private ToolRegistry? _tools;
@@ -58,7 +68,9 @@ internal sealed class AgentLoop : IDisposable
     private EventDispatcher? _dispatcher;
     private IModelPort? _models;
     private volatile bool _closing;
-    private bool _disposed;
+
+    /// <summary>销毁状态：<c>0</c> = 未拆，<c>1</c> = 已拆（<see cref="Interlocked.Exchange"/> 原子置位，终审 Finding D）。</summary>
+    private int _disposed;
 
     /// <summary>当前活跃的 run（§4.7 ① 的快照对象）或 <c>null</c>。写：loop 线程（持门，并在放门之前清）；读：<see cref="AbortAsync"/>（任意线程）。</summary>
     private ActiveRun? _activeRun;
@@ -202,11 +214,21 @@ internal sealed class AgentLoop : IDisposable
             : pending.OrderBy(item => item.EnqueuedAtUtcTicks).ToArray();
 
     /// <summary>把队列现状写进 <see cref="State"/>（<c>QueuePolicy</c> + <c>PendingMessageCount</c>），并叫醒空闲等待者（§4.4 #15 / #29）。</summary>
-    /// <remarks>每次入队 / 出队 / 清空之后各调一次（离散点，不在每帧重算）。<see cref="SignalIdle"/> 是 Task 7 交下来的约束：
-    /// 队列空了但 run 还没收尾时，<see cref="WaitForIdleAsync"/> 的等待者要靠它醒来重查五项。</remarks>
+    /// <remarks>
+    /// <para>每次入队 / 出队 / 清空之后各调一次（离散点，不在每帧重算）。<see cref="SignalIdle"/> 是 Task 7 交下来的约束：
+    /// 队列空了但 run 还没收尾时，<see cref="WaitForIdleAsync"/> 的等待者要靠它醒来重查五项。</para>
+    /// <para><b>读队列与写 <see cref="State"/> 在同一把 <see cref="_queueStateGate"/> 里（终审 Finding B）</b>：
+    /// 两个线程交错时，A 读到的旧 <see cref="TriggerQueue.Count"/> 可能盖掉 B 刚写的新值——
+    /// <c>PendingMessageCount</c> 停在非 0 会让 <c>IsIdle</c> 永假，<c>WaitForIdleAsync</c> 等到下一次队列操作才醒。
+    /// <see cref="SignalIdle"/> 留在锁外：它只碰空闲信号，不参与读—改—写。</para>
+    /// </remarks>
     private void RefreshQueueState()
     {
-        State.SetQueueState(Queue.Policy, Queue.Count);
+        lock (_queueStateGate)
+        {
+            State.SetQueueState(Queue.Policy, Queue.Count);
+        }
+
         SignalIdle();
     }
 
@@ -442,6 +464,11 @@ internal sealed class AgentLoop : IDisposable
                                     TotalTokens = usage.TotalTokens + assistantMessage.Usage.TotalTokens,
                                 };
                             }
+
+                            // ⑤ 定稿之后回 Thinking（spec §4.4 的图：Streaming ──MessageEnd / TurnEnd──▶ Thinking）。
+                            // 上面的 AppendAsync 是 await 的：不在这里迁，磁盘写期间 IsStreaming 会一直为 true 而 Partial 已 null。
+                            // TurnEnd 的那次 SetPhase(AgentPhase.Thinking) 对同值是空操作，自然早退。
+                            State.SetPhase(AgentPhase.Thinking);
                             break;
                         }
 
@@ -576,7 +603,7 @@ internal sealed class AgentLoop : IDisposable
 
         // ③ 等一次收口：run 完成或 AbortTimeout 先到，不无限等；超时也继续往下（§4.7 ③）。
         //    AbortTimeout 只能取默认值（§7.6：AgentSessionOptions 里没有 PiSettings，读不到 mod 配的那份）。
-        var timeout = new HealthPolicy().AbortTimeout;
+        var timeout = DefaultPolicy.AbortTimeout;
         using (var delayCts = new CancellationTokenSource())
         {
             var delay = Task.Delay(timeout, delayCts.Token);
@@ -644,7 +671,7 @@ internal sealed class AgentLoop : IDisposable
         await AbortAsync(AbortReason.SessionClosing).ConfigureAwait(false);
 
         // ②′ 等门排空：带超时（② 超时了 run 还活着、门还在它手里，这里无超时就是死锁）。
-        var acquired = await _gate.WaitAsync(new HealthPolicy().AbortTimeout).ConfigureAwait(false);
+        var acquired = await _gate.WaitAsync(DefaultPolicy.AbortTimeout).ConfigureAwait(false);
         if (acquired) _gate.Release();
     }
 
@@ -726,11 +753,12 @@ internal sealed class AgentLoop : IDisposable
     /// <para><b>置 <c>_closing</c></b>：拆完之后的 loop 是一个"指向空"的对象，此时 <c>RunAsync</c> 必须明确拒绝
     /// （<c>InvalidOperationException</c>），而不是在 ⑤ 上 <c>NullReferenceException</c>。规范的五步
     /// （<c>DisposeAsync</c> 先标 closing、再 abort、再等门）归 §4.9，其中 ①②②′ 是 <see cref="QuiesceAsync"/>。</para>
+    /// <para><b>幂等守卫用 <see cref="Interlocked.Exchange(ref int, int)"/>（终审 Finding D）</b>：先读后置的检查
+    /// 会让两个并发 <c>Dispose</c> 都认为自己是第一个，各自去置空同一组字段。</para>
     /// </remarks>
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _closing = true;
 
         _facts = null;

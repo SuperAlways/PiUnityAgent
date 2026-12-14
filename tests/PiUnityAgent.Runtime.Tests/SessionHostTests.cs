@@ -490,6 +490,41 @@ public sealed class SessionHostTests
         await waiting;
     }
 
+    /// <summary>终审 Finding C：导出要求空闲——慢流 run 进行中 <c>ExportJsonlAsync</c> 抛 <see cref="InvalidOperationException"/>；空闲时照常成功。</summary>
+    [Fact]
+    public async Task ExportJsonl_requires_idle()
+    {
+        var files = new MemoryFileStore();
+        var port = SlowPort();
+        await using var h = NewModelHost(port, files);
+        var session = await h.GetOrCreateSessionAsync("k", null, default);
+
+        // 先跑完一轮（落过盘、有内容）再在空闲时导出：照常成功
+        port.Faux.SetResponses(Reply("ok"));
+        await session.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+
+        var idlePath = await session.ExportJsonlAsync("World_w1/sessions/export-idle.jsonl", CancellationToken.None);
+        Assert.Equal("World_w1/sessions/export-idle.jsonl", idlePath);
+        Assert.True(files.Snapshot().ContainsKey(idlePath));
+
+        // 慢流 run 进行中：Phase != Idle → 抛
+        port.Faux.SetResponses(Reply(new string('e', 200)));
+        var run = session.RunAsync(new UserTrigger("again"), CancellationToken.None);
+        await WaitUntil(() => session.Status.Phase == AgentPhase.Streaming);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => session.ExportJsonlAsync("World_w1/sessions/export-inflight.jsonl", CancellationToken.None));
+        Assert.False(files.Snapshot().ContainsKey("World_w1/sessions/export-inflight.jsonl"));
+
+        await session.AbortAsync();
+        Assert.Equal(RunStatus.Aborted, (await run).Status);
+
+        // 收尾回到空闲：再导出照常成功
+        var afterPath = await session.ExportJsonlAsync("World_w1/sessions/export-after.jsonl", CancellationToken.None);
+        Assert.Equal("World_w1/sessions/export-after.jsonl", afterPath);
+        Assert.True(files.Snapshot().ContainsKey(afterPath));
+    }
+
     // —— P5.4 Task 10：DisposeAsync 五步 + SessionHost.CloseLiveAsync（spec §4.9 / 23 附二）——
 
     /// <summary>§4.9 / 23 附二：flush 必须在关闸 → abort → 等门<b>之后</b>——它是最后一条 store 调用，之后不再有 append。</summary>
@@ -601,6 +636,38 @@ public sealed class SessionHostTests
         var callsAfterSecond = store.Calls.Length;
         await ((IAsyncDisposable)session).DisposeAsync();
         Assert.Equal(callsAfterSecond, store.Calls.Length);   // 第三次连 store 都不碰
+    }
+
+    /// <summary>终审 Finding D：并发 <c>DisposeAsync</c> 只能进去一次——<c>Interlocked.Exchange</c> 守卫下 flush 恰好 1 次、全部调用不抛。</summary>
+    /// <remarks>竞态窗口在「读状态 → 置位」几条指令之间：用起跑闸门把 8 个调用同时放行、重复 20 轮加宽覆盖。
+    /// 单核 / 低争用机器上可能不命中，但 check-then-set 的旧实现一旦被打中就会多进几次、flush 计数 &gt; 1。</remarks>
+    [Fact]
+    public async Task Concurrent_DisposeAsync_flushes_exactly_once()
+    {
+        for (var round = 0; round < 20; round++)
+        {
+            var files = new MemoryFileStore();
+            var port = new FauxModelPort();
+            var store = new RecordingStore(new JsonlSessionStore(files, SessionPath));
+            await using var h = NewModelHost(port, files);
+            var opts = new AgentSessionOptions("k", string.Empty, Array.Empty<ITool>()) { Store = store };
+            var session = await h.GetOrCreateSessionAsync("k", opts, default);
+
+            port.Faux.SetResponses(Reply("ok"));
+            await session.RunAsync(new UserTrigger("hi"), CancellationToken.None);   // 落过盘，flush 真的会碰 store
+
+            var start = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var disposers = Enumerable.Range(0, 8).Select(_ => Task.Run(async () =>
+            {
+                await start.Task.ConfigureAwait(false);
+                await ((IAsyncDisposable)session).DisposeAsync().ConfigureAwait(false);
+            })).ToArray();
+
+            start.SetResult(true);
+            await Task.WhenAll(disposers);   // 任一调用抛都会在这里炸
+
+            Assert.Equal(1, store.Calls.Count(c => c == "flush"));
+        }
     }
 
     /// <summary>回归：换档把旧会话关掉——<c>_live</c> 空、旧会话不可再 Run、在飞的 run 被 abort。</summary>

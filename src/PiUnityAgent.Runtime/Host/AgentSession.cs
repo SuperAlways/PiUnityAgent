@@ -60,7 +60,8 @@ public sealed class AgentSession : IAgentSession
     // 把 Subscribe / Publish 转发给它，以及在 DisposeAsync 里作废它（订阅随会话走）。
     private readonly EventDispatcher _dispatcher;
 
-    private bool _disposed;
+    /// <summary>销毁状态：<c>0</c> = 未拆，<c>1</c> = 已拆（<see cref="Interlocked.Exchange(ref int, int)"/> 原子置位，终审 Finding D）。</summary>
+    private int _disposeState;
 
     /// <summary>第 ⑦ 步的唯一入口：只存引用，一个都不解引用、不校验。</summary>
     /// <remarks><c>internal</c> 的理由见类型 remarks（spec §7.3）；测试靠 <c>InternalsVisibleTo</c> 进来。</remarks>
@@ -215,7 +216,7 @@ public sealed class AgentSession : IAgentSession
 
     /// <inheritdoc />
     /// <remarks><b>纯转发</b>（spec §4.5）：「已作废」的守卫在 <see cref="EventDispatcher.Subscribe"/> 的<b>锁内</b>，
-    /// 本类不再判 <c>_disposed</c>——在这里判会留下「读到 false → 别的线程清表 → 订进空表」的窗口。
+    /// 本类不再判 <c>_disposeState</c>——在这里判会留下「读到 false → 别的线程清表 → 订进空表」的窗口。
     /// 本成员只拦一件：<paramref name="listener"/> 为 <c>null</c>。</remarks>
     public IDisposable Subscribe(
         Action<AgentSessionEvent> listener,
@@ -378,10 +379,18 @@ public sealed class AgentSession : IAgentSession
     // —— 导出、诊断、隔离（19 A.5 / 23 §七）——
 
     /// <inheritdoc />
-    /// <remarks><b>纯转发</b>：只导<b>当前分支</b>与"拒写回源文件"两条（Ruling 11）都在
-    /// <see cref="SessionFacts.ExportAsync"/>；"要求空闲"的判定归 P5.4（<c>RunAsync</c> 现在还是 throw，天然空闲）。</remarks>
+    /// <remarks><b>先查空闲、再转发</b>（spec §4.8 / 终审 Finding C）：<see cref="Status"/>.Phase 不是
+    /// <see cref="AgentPhase.Idle"/> 就抛 <see cref="InvalidOperationException"/>——P5.4 有了真的 in-flight run，
+    /// 在它中途导出会得到半截分支。通过之后纯转发：只导<b>当前分支</b>与"拒写回源文件"两条（Ruling 11）都在
+    /// <see cref="SessionFacts.ExportAsync"/>。</remarks>
+    /// <exception cref="InvalidOperationException">会话不空闲（<see cref="Status"/>.Phase != Idle）。</exception>
     public Task<string> ExportJsonlAsync(string? outputPath, CancellationToken ct)
-        => _facts.ExportAsync(outputPath, ct);
+    {
+        if (_loop.State.Status.Phase != AgentPhase.Idle)
+            throw new InvalidOperationException("导出要求会话空闲（Phase != Idle：有 run 在跑或尚未收尾）");
+
+        return _facts.ExportAsync(outputPath, ct);
+    }
 
     /// <inheritdoc />
     public Task<Diagnostics> BuildDiagnosticsAsync(CancellationToken ct)
@@ -422,13 +431,15 @@ public sealed class AgentSession : IAgentSession
     /// 正序拆会让扩展在 <c>Dispose</c> 里摸到已经 <c>null</c> 的聚合——P5.7 起这就是 bug。</para>
     /// <para><b>每步独立（<c>23</c> 附二）</b>：<i>任何一步抛异常都不能中断后续步骤</i>（pi 的原话：
     /// <i>Dispose must succeed even if an abort hook throws</i>）。所以 flush 与五件的 <c>Dispose</c> 各自包一层
-    /// try/catch，第一个异常记下来、继续走；<b>八步走完再把第一个异常原样上抛</b>（不换类型、不吞）。
+    /// try/catch，第一个异常记下来、继续走；<b>五步走完再把第一个异常原样上抛</b>（不换类型、不吞）。
     /// 反过来写（flush 一抛就跳过五件）的后果是"对象已 disposed、资源一个没放、而且重试被幂等守卫挡住"——
     /// 一次 IO 失败换来整条会话的永久泄漏。</para>
     /// <para><b>作废订阅在拆件之前</b>（P5.3 / spec §4.6 的第 ③ 步）：<c>extensions</c> 拆卸时可能发事件（P5.7 的
     /// 销毁钩子），先作废它们就<b>静默丢弃</b>而不是"入队后永不投递"——后者会让 <c>Count</c> 在关闭后还涨。
     /// <see cref="EventDispatcher.Dispose"/> 不抛，所以它既不包 try/catch 也不进 <c>failure</c> 链。</para>
-    /// <para><b>重复调用直接返回</b>：<c>_disposed</c> 先置位再 flush / 拆，所以第二次进来既不再 flush 也不重拆。
+    /// <para><b>重复调用直接返回</b>：<c>_disposeState</c> 用 <see cref="Interlocked.Exchange(ref int, int)"/> 先置位再 flush / 拆
+    /// （终审 Finding D：先读后置的检查会让两个并发 <see cref="DisposeAsync"/> 都进来各自 flush / 拆；第二个还可能先返回，
+    /// 让 <c>SessionHost.DeleteAsync</c> 在第一个还在 flush 时就删文件）。所以第二次进来既不再 flush 也不重拆。
     /// 五个部件的 <c>Dispose</c> 本身也幂等（P5.1 空壳的约定），但本类不靠它们兜底。<b>守卫必须在 flush 之前</b>：
     /// 放到后面的话"flush 抛了"就等于"下次还能再来一遍"，幂等就变成了重试语义——而重试不是这个方法的事。</para>
     /// <para><b>两个接口要求合并成一个实现</b>：<see cref="IAgentSessionAdmin.DisposeAsync"/> 与
@@ -436,8 +447,7 @@ public sealed class AgentSession : IAgentSession
     /// </remarks>
     public async ValueTask DisposeAsync()
     {
-        if (_disposed) return;
-        _disposed = true;
+        if (Interlocked.Exchange(ref _disposeState, 1) != 0) return;
 
         // 第一个失败的步骤原样留着（23 附二：全部走完再汇总异常）。只记第一个，后面的不覆盖。
         Exception? failure = null;

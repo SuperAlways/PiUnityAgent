@@ -445,8 +445,8 @@ internal sealed class SessionFacts : IDisposable
     /// 不知道"源是谁"（Task 4 review 的原话）。</para>
     /// <para><b>Location 为 null 时不在这里拦</b>：内存 store 没有物理位置，那是 <see cref="JsonlExporter"/> 自己的
     /// <see cref="InvalidOperationException"/>（"必须给 outputPath"）——同一件事只该有一处判定。</para>
-    /// <para><b>要求空闲</b>的判定归 P5.4（<c>// P5.4: 检查 Phase != Running</c>）：P5.2 的 <c>RunAsync</c> 还是 throw，
-    /// 天然空闲（spec §4.8）。</para>
+    /// <para><b>要求空闲</b>的守卫在 <see cref="Host.AgentSession.ExportJsonlAsync"/>（P5.4 起：<c>Phase != Idle</c> 时抛
+    /// <see cref="InvalidOperationException"/>，spec §4.8）——事实层不认识运行态，它只认索引与 store，所以不在这里判。</para>
     /// </remarks>
     /// <exception cref="InvalidOperationException">没有 <see cref="ISessionStore"/> / 没有 <see cref="IFileStore"/>。</exception>
     /// <exception cref="ArgumentException"><paramref name="outputPath"/> 指向源会话文件。</exception>

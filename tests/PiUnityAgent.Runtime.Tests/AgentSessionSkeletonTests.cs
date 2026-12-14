@@ -108,11 +108,11 @@ public sealed class AgentSessionSkeletonTests
         await session.DisposeAsync();
         await session.DisposeAsync();   // 幂等：第二次直接 return，不抛也不重拆
 
-        // 五个部件的 Dispose 只是"置 _disposed + 清字段"，没有可观测的对外状态——只能看私有位。
+        // 五个部件的 Dispose 只是"置销毁位 + 清字段"，没有可观测的对外状态——只能看私有位。
+        // 终审 Finding D 起 AgentLoop 的销毁位是 int（Interlocked.Exchange 原子置位），其余三件仍是 bool。
         foreach (var part in new object[] { ext, loop, tools, ctx, facts })
         {
-            var flag = part.GetType().GetField("_disposed", BindingFlags.Instance | BindingFlags.NonPublic);
-            Assert.True((bool)flag!.GetValue(part)!, part.GetType().Name + " 没被 DisposeAsync 释放");
+            Assert.True(IsDisposed(part), part.GetType().Name + " 没被 DisposeAsync 释放");
         }
     }
 
@@ -148,8 +148,7 @@ public sealed class AgentSessionSkeletonTests
         // 五件全部拆了（一个都没因为上面的异常被跳过）
         foreach (var part in new object[] { ext, loop, tools, ctx, facts })
         {
-            var flag = part.GetType().GetField("_disposed", BindingFlags.Instance | BindingFlags.NonPublic);
-            Assert.True((bool)flag!.GetValue(part)!, part.GetType().Name + " 没被 DisposeAsync 释放");
+            Assert.True(IsDisposed(part), part.GetType().Name + " 没被 DisposeAsync 释放");
         }
 
         await session.DisposeAsync();   // 幂等：守卫在 flush 之前，第二次直接返回（不抛也不重拆）
@@ -173,6 +172,15 @@ public sealed class AgentSessionSkeletonTests
         public Task FlushAsync(CancellationToken ct) => throw new IOException("测试注入的 flush 失败");
 
         public Task DeleteAsync(CancellationToken ct) => _inner.DeleteAsync(ct);
+    }
+
+    // 读一个部件的私有"已销毁"位：AgentLoop 用 int `_disposed`（终审 Finding D：Interlocked.Exchange），其余部件是 bool `_disposed`。
+    private static bool IsDisposed(object part)
+    {
+        var flag = part.GetType().GetField("_disposed", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(flag);
+        var value = flag!.GetValue(part);
+        return value is bool disposed ? disposed : (int)value! == 1;
     }
 
     // 55 个成员的"对外面"：方法（不含属性访问器这类特殊名）+ 属性本身。

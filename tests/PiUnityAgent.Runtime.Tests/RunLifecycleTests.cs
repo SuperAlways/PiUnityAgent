@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
@@ -1141,6 +1142,48 @@ public sealed class RunLifecycleTests
             new[] { "先到", "后到" },
             result.PendingAtEnd.Select(q => ((UserTrigger)q.Trigger).Text));
         Assert.Equal(new[] { QueueSlot.FollowUp, QueueSlot.Steer }, result.PendingAtEnd.Select(q => q.Slot));
+    }
+
+    // —— 终审 fix wave：队列状态刷新的并发回归（Finding B）——
+
+    /// <summary>回归（终审 Finding B）：<c>RefreshQueueState</c> 的「读队列 → 写 <c>Status</c>」在同一把锁里，才不会被旧快照盖回去。</summary>
+    /// <remarks>
+    /// <para><b>打什么</b>：一个线程循环 <see cref="AgentLoop.Enqueue"/>（主线程写者），另一个线程循环调
+    /// <see cref="AgentLoop.TakeQueuedMessages"/>（loop 线程出队；它是私有方法，经反射调用——这是唯一同时出队 + 刷新的路径）。
+    /// 两边都结束之后，最后一次刷新读到的 <see cref="TriggerQueue.Count"/> 就是终值，<c>Status.PendingMessageCount</c> 必须与它一致；
+    /// 无锁实现下旧快照可能后写回，导致队列空而 <c>PendingMessageCount</c> 非 0（<c>IsIdle</c> 永假、<c>WaitForIdleAsync</c> 永久等）。</para>
+    /// <para><b>单核局限</b>：竞态窗口只有「读 <c>Queue.Count</c> → 写 <c>State</c>」两条语句，单核（或调度恰好错开）时可能一次都不命中，
+    /// 所以这条在单核机器上是"可能空转的回归"；多核上靠持续争用（出队方跑 N 轮、入队方不停入队）大概率命中。</para>
+    /// </remarks>
+    [Fact]
+    public async Task Concurrent_enqueue_and_take_leave_PendingMessageCount_in_sync_with_the_queue()
+    {
+        var (loop, _, _, _) = TestLoop.Create();
+        var take = typeof(AgentLoop).GetMethod("TakeQueuedMessages", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        // 50 轮 × 每轮出队 200 次：单轮里「旧的最后一次刷新盖掉新的」窗口很窄，拆成多轮让轮末断言有更多命中机会。
+        for (var round = 0; round < 50; round++)
+        {
+            var stop = 0;
+
+            var enqueuer = Task.Run(() =>
+            {
+                while (Volatile.Read(ref stop) == 0)
+                    loop.Enqueue(new UserTrigger("x"), QueueSlot.Steer);
+            });
+
+            var dequeuer = Task.Run(() =>
+            {
+                for (var i = 0; i < 200; i++)
+                    _ = take.Invoke(loop, new object[] { QueueSlot.Steer, QueueMode.OneAtATime });
+
+                Volatile.Write(ref stop, 1);
+            });
+
+            await Task.WhenAll(enqueuer, dequeuer);
+
+            Assert.Equal(loop.Queue.Count, loop.State.Status.PendingMessageCount);
+        }
     }
 
     // —— 帮手 ——

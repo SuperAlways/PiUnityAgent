@@ -25,7 +25,8 @@ namespace PiUnityAgent.Runtime.Facts;
 
 /// <summary>会话树的内存索引：父链、leaf、尾部、名字、分叉点（spec §4.5）。<b>不碰 IO</b>。</summary>
 /// <remarks>
-/// <para><b>只有一份输入</b>：构造时给的那份 entry 列表（一次全量扫的结果）。之后只有 <see cref="Append"/> 会长大它——
+/// <para><b>只有一份输入</b>：构造时给的那份 entry 列表（一次全量扫的结果）。之后只有 <see cref="Append"/> 与
+/// <see cref="AppendFresh{T}"/>（改名那条路：盖章 + 进索引一次做完）会长大它——
 /// 先更索引、后落盘是 <c>SessionFacts</c> 的顺序（spec §4.7），索引只管自己这一半。</para>
 /// <para><b>不校验父链以外的任何东西</b>：id 重复、时间倒流、kind 未知的子类都不在本阶段的约定里
 /// （文件是 append-only 的，id 由 <see cref="NewId"/> 随机发）。唯一被认真处理的是"父 id 不存在"——

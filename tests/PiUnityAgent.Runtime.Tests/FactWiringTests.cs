@@ -873,8 +873,9 @@ public class FactWiringTests
 
         foreach (var session in sessions)
         {
-            var flag = typeof(AgentSession).GetField("_disposed", BindingFlags.Instance | BindingFlags.NonPublic);
-            Assert.True((bool)flag!.GetValue(session)!, "有一个会话的 ④ 被前一个会话的 flush 异常跳过了");
+            // 终审 Finding D：AgentSession 的销毁位是 int `_disposeState`（Interlocked.Exchange 原子置位），1 = 已拆。
+            var flag = typeof(AgentSession).GetField("_disposeState", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.True((int)flag!.GetValue(session)! == 1, "有一个会话的 ④ 被前一个会话的 flush 异常跳过了");
         }
     }
 
