@@ -1,12 +1,15 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using PiUnityAgent.Ai.Providers;
 using PiUnityAgent.Ai.Types;
 using PiUnityAgent.Runtime.Contracts;
 using PiUnityAgent.Runtime.Entries;
+using PiUnityAgent.Runtime.Events;
 using PiUnityAgent.Runtime.Host;
 using PiUnityAgent.Runtime.Host.Assembly;
 using PiUnityAgent.Runtime.Types;
@@ -15,8 +18,9 @@ namespace PiUnityAgent.Runtime.Tests;
 
 /// <summary><c>AgentLoop.RunAsync</c> 的主通路：投影 → <c>Core.AgentLoop.RunAsync</c> → <c>RunResult</c>（spec §4.2 / §4.6.1）。</summary>
 /// <remarks>
-/// <para><b>只钉本 task 交的那一段</b>：事件映射（7 种 + Phase 迁移）、abort / waitidle、队列消费与
-/// <c>PendingAtEnd</c> 分别是后续 task 的事——所以这里一条事件断言都没有，<c>PendingAtEnd</c> 只断言"恒空"。</para>
+/// <para><b>钉两段</b>：Task 5 的主通路（投影 / RunResult 算法）与 Task 6 的事件接线（§4.6 的 7 种 + Phase 迁移 +
+/// 流式 partial + <c>DroppedEventCount</c>）。abort / waitidle、队列消费与 <c>PendingAtEnd</c> 是后续 task 的事——
+/// 所以 <c>PendingAtEnd</c> 只断言"恒空"。</para>
 /// <para><b>模型的来路是 <see cref="FauxModelPort"/></b>（包 <c>Ai.Providers.FauxProvider</c>）：P5.4 没有生产
 /// <c>IModelPort</c> 实现，测试里它是唯一的模型来源。</para>
 /// <para><b>断言看两个面</b>：<see cref="AgentLoop.State"/>（<c>Messages</c> / <c>Status</c>）与
@@ -181,7 +185,8 @@ public sealed class RunLifecycleTests
             Assert.IsType<MessageContent.Text>(Assert.IsType<SystemMessage>(messages[0]).Content).Value);
     }
 
-    /// <summary>每次 run 开头清掉上一次的尾巴：<c>TurnIndex</c> 归零、半成品清空（Task 3 的两条裁决）。</summary>
+    /// <summary>每次 run 开头清掉上一次的尾巴：<c>TurnIndex</c> 先归零（本 run 随后由 TurnStart 重新数到 1）、半成品清空（Task 3 的两条裁决）。</summary>
+    /// <remarks>Task 6 起 <c>TurnStart</c> 会 <c>BeginTurn</c>：预置的旧值 1 若没被清掉会变成 2，所以结果是 1 就证明"先清零、再数本轮"。</remarks>
     [Fact]
     public async Task Run_clears_turn_index_and_partial_before_it_starts()
     {
@@ -193,7 +198,7 @@ public sealed class RunLifecycleTests
         await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
 
         Assert.Null(loop.State.Partial);
-        Assert.Equal(0, loop.State.Status.TurnIndex);
+        Assert.Equal(1, loop.State.Status.TurnIndex);   // 清零后第一轮 TurnStart +1（§4.4 #4 / T6）
     }
 
     /// <summary>投影刻意跳过的 kind 要落一条诊断（<c>Projector</c> 是纯函数，落账归 loop，spec §4.5）。</summary>
@@ -213,7 +218,324 @@ public sealed class RunLifecycleTests
         Assert.Equal(DiagnosticSeverity.Warning, diagnostic.Severity);
     }
 
+    // —— Task 6：事件与状态接线（spec §4.6）——
+
+    /// <summary>T5：一次单轮 run 的十步有序子集，且 <c>Seq</c> 严格递增（spec §9.1 T5）。</summary>
+    /// <remarks>不钉"恰好 10 条"：中间还会插 <c>Thinking→Streaming</c> / <c>Streaming→Thinking</c> 两条 <c>PhaseChanged</c>，
+    /// 那两条由 <see cref="Phase_walks_idle_thinking_streaming_thinking_idle"/> 单独钉。</remarks>
+    [Fact]
+    public async Task Run_emits_the_ten_events_in_this_order()
+    {
+        var (loop, port, events, facts) = TestLoop.Create();
+        port.Faux.SetResponses(Reply("faux reply"));
+        var got = new List<AgentSessionEvent>();
+        using var _ = events.Subscribe(got.Add, kinds: null);
+        var trigger = new UserTrigger("hi");
+
+        var result = await loop.RunAsync(trigger, CancellationToken.None);
+        events.Drain();
+
+        var entries = MessageEntries(facts);
+        Assert.Equal(2, entries.Length);
+        var userId = entries[0].Id;
+        var assistantId = entries[1].Id;
+
+        AssertOrderedSubset(
+            got,
+            ("RunStarted", e => e.Kind == AgentSessionEventKind.RunStarted),
+            ("PhaseChanged(Idle→Thinking)", e => IsPhase(e, AgentPhase.Idle, AgentPhase.Thinking)),
+            ("TurnStarted", e => e.Kind == AgentSessionEventKind.TurnStarted),
+            ("MessageEnded(user)", e => IsMessageEnded(e, MessageRole.User)),
+            ("EntryAppended(user)", e => IsEntryAppended(e, userId)),
+            ("MessageEnded(assistant)", e => IsMessageEnded(e, MessageRole.Assistant)),
+            ("EntryAppended(assistant)", e => IsEntryAppended(e, assistantId)),
+            ("TurnEnded", e => e.Kind == AgentSessionEventKind.TurnEnded),
+            ("RunEnded", e => e.Kind == AgentSessionEventKind.RunEnded),
+            ("PhaseChanged(→Idle)", e => e.Kind == AgentSessionEventKind.PhaseChanged
+                && e.Payload is PhaseChangedPayload p && p.To == AgentPhase.Idle));
+
+        // Seq 严格递增（21 §五：订阅者靠空洞检测丢事件）
+        for (var i = 1; i < got.Count; i++)
+        {
+            Assert.True(got[i].Seq > got[i - 1].Seq, $"Seq 不是严格递增：第 {i} 条 = {got[i].Seq}");
+        }
+
+        // 载荷的三个形状：RunStarted 带触发源与 Direct 槽；TurnStarted 带 ModelRef 而不是 Model 对象；RunEnded 是 RunResult。
+        var started = Assert.IsType<RunStartedPayload>(got.First(e => e.Kind == AgentSessionEventKind.RunStarted).Payload);
+        Assert.Same(trigger, started.Trigger);
+        Assert.Equal(QueueSlot.Direct, started.Slot);
+
+        var turnStarted = Assert.IsType<TurnStartedPayload>(
+            got.First(e => e.Kind == AgentSessionEventKind.TurnStarted).Payload);
+        Assert.Equal(1, turnStarted.TurnIndex);
+        Assert.Equal(new ModelRef(Faux.DefaultProvider, Faux.DefaultModelId), turnStarted.Model);
+
+        var runEnded = Assert.IsType<RunResult>(got.First(e => e.Kind == AgentSessionEventKind.RunEnded).Payload);
+        Assert.Same(result, runEnded);
+        Assert.Equal(RunStatus.Completed, runEnded.Status);
+    }
+
+    /// <summary>T7：四条边各一次（<c>Idle→Thinking→Streaming→Thinking→Idle</c>）；慢流保证 <c>Streaming</c> 真的到过。</summary>
+    [Fact]
+    public async Task Phase_walks_idle_thinking_streaming_thinking_idle()
+    {
+        var (loop, port, events, _) = TestLoop.Create(models: SlowPort());
+        port.Faux.SetResponses(Reply(new string('x', 20)));
+        var got = new List<AgentSessionEvent>();
+        using var _ = events.Subscribe(got.Add, kinds: null);
+
+        await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        events.Drain();
+
+        var walk = got
+            .Where(e => e.Kind == AgentSessionEventKind.PhaseChanged)
+            .Select(e => Assert.IsType<PhaseChangedPayload>(e.Payload))
+            .Select(p => (p.From, p.To))
+            .ToArray();
+
+        Assert.Equal(
+            new[]
+            {
+                (AgentPhase.Idle, AgentPhase.Thinking),
+                (AgentPhase.Thinking, AgentPhase.Streaming),
+                (AgentPhase.Streaming, AgentPhase.Thinking),
+                (AgentPhase.Thinking, AgentPhase.Idle),
+            },
+            walk);
+        Assert.Equal(AgentPhase.Idle, loop.State.Status.Phase);
+    }
+
+    /// <summary>T23：慢流中 <c>Partial</c> 看得见，run 之后它归 null（定稿走 <c>Messages</c>）。</summary>
+    [Fact]
+    public async Task Partial_is_visible_during_streaming_and_null_after()
+    {
+        var (loop, port, _, _) = TestLoop.Create(models: SlowPort());
+        port.Faux.SetResponses(Reply(new string('a', 60)));
+
+        var runTask = loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+
+        // 轮询到第一段非空文本（TextStart 那个空 partial 不算）：慢流每块之间有真实延迟，轮询能稳稳抓到。
+        AssistantMessage? seen = null;
+        while (!runTask.IsCompleted && seen is null)
+        {
+            if (loop.State.Partial is AssistantMessage current
+                && current.Content.OfType<TextContent>().Any(t => t.Text.Length > 0))
+            {
+                seen = current;
+                break;
+            }
+
+            await Task.Delay(5);
+        }
+
+        var result = await runTask;
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        Assert.NotNull(seen);
+        Assert.Null(loop.State.Partial);
+    }
+
+    /// <summary>T：<c>MessageEndedPayload.MessageId</c> 必须是落盘那条的 <c>Id</c>，角色对；<c>MessageEnded</c> 早于 <c>EntryAppended</c>。</summary>
+    [Fact]
+    public async Task MessageEnded_carries_the_entry_id_and_role()
+    {
+        var (loop, port, events, facts) = TestLoop.Create();
+        port.Faux.SetResponses(Reply("faux reply"));
+        var got = new List<AgentSessionEvent>();
+        using var _ = events.Subscribe(got.Add, kinds: null);
+
+        await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        events.Drain();
+
+        var entries = MessageEntries(facts);
+        Assert.Equal(2, entries.Length);
+
+        var ended = got
+            .Where(e => e.Kind == AgentSessionEventKind.MessageEnded)
+            .Select(e => Assert.IsType<MessageEndedPayload>(e.Payload))
+            .ToArray();
+        Assert.Equal(2, ended.Length);
+        Assert.Equal(entries[0].Id, ended[0].MessageId);
+        Assert.Equal(MessageRole.User, ended[0].Role);
+        Assert.False(ended[0].HasToolCalls);
+        Assert.Equal(entries[1].Id, ended[1].MessageId);
+        Assert.Equal(MessageRole.Assistant, ended[1].Role);
+        Assert.False(ended[1].HasToolCalls);
+
+        var appended = got
+            .Where(e => e.Kind == AgentSessionEventKind.EntryAppended)
+            .Select(e => Assert.IsType<EntrySummary>(e.Payload))
+            .ToArray();
+        Assert.Equal(2, appended.Length);
+        Assert.Equal(entries[0].Id, appended[0].EntryId);
+        Assert.Equal(entries[1].Id, appended[1].EntryId);
+        Assert.All(appended, s => Assert.Equal(EntryKind.Message, s.Kind));
+        Assert.Equal(entries[0].TimestampUtcTicks, appended[0].TimestampUtcTicks);
+        Assert.Equal(entries[1].TimestampUtcTicks, appended[1].TimestampUtcTicks);
+
+        // 同一轮消息的 MessageEnded 必须严格早于 EntryAppended（两者都在落盘之后，但 Seq 有先后）
+        var endedSeqs = got.Where(e => e.Kind == AgentSessionEventKind.MessageEnded).Select(e => e.Seq).ToArray();
+        var appendedSeqs = got.Where(e => e.Kind == AgentSessionEventKind.EntryAppended).Select(e => e.Seq).ToArray();
+        Assert.True(endedSeqs[0] < appendedSeqs[0]);
+        Assert.True(endedSeqs[1] < appendedSeqs[1]);
+    }
+
+    /// <summary>T：两轮 Faux → <c>RunEnded</c> 里的 <c>Usage</c> 是两轮 <c>TurnEnded</c> 用量之和。</summary>
+    /// <remarks>用一条带 <c>toolCall</c> 的响应把 Core 的循环推进到第二轮：没有注册工具 → 工具结果是一条错误，
+    /// <c>Terminate=false</c> → <c>hasMoreToolCalls</c> 为 true → 第二个 <c>TurnStart</c>。</remarks>
+    [Fact]
+    public async Task RunEnded_carries_the_aggregated_usage()
+    {
+        var (loop, port, events, _) = TestLoop.Create();
+        port.Faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage(Faux.ToolCall("missing_tool", new JsonObject()))),
+            new FauxResponseStep.Response(Faux.AssistantMessage("done")),
+        });
+        var got = new List<AgentSessionEvent>();
+        using var _ = events.Subscribe(got.Add, kinds: null);
+
+        var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        events.Drain();
+
+        var started = got
+            .Where(e => e.Kind == AgentSessionEventKind.TurnStarted)
+            .Select(e => Assert.IsType<TurnStartedPayload>(e.Payload))
+            .ToArray();
+        Assert.Equal(new[] { 1, 2 }, started.Select(s => s.TurnIndex));
+
+        var turns = got
+            .Where(e => e.Kind == AgentSessionEventKind.TurnEnded)
+            .Select(e => Assert.IsType<TurnEndedPayload>(e.Payload))
+            .ToArray();
+        Assert.Equal(2, turns.Length);
+        Assert.True(turns[0].Usage.TotalTokens > 0);
+        Assert.True(turns[1].Usage.TotalTokens > 0);
+        Assert.Equal("stop", turns[0].StopReason);      // ToWire 的公开扩展
+        Assert.Equal("stop", turns[1].StopReason);
+
+        var ended = Assert.IsType<RunResult>(got.Single(e => e.Kind == AgentSessionEventKind.RunEnded).Payload);
+        Assert.Same(result, ended);
+        Assert.Equal(RunStatus.Completed, ended.Status);
+        Assert.Equal(turns[0].Usage.Input + turns[1].Usage.Input, ended.Usage.Input);
+        Assert.Equal(turns[0].Usage.Output + turns[1].Usage.Output, ended.Usage.Output);
+        Assert.Equal(turns[0].Usage.TotalTokens + turns[1].Usage.TotalTokens, ended.Usage.TotalTokens);
+        Assert.Equal(ended.Usage, result.Usage);
+
+        // HasToolCalls 只对 assistant 为 true，且看的是 Content 里有没有 ToolCall。
+        var assistantEnds = got
+            .Where(e => e.Kind == AgentSessionEventKind.MessageEnded)
+            .Select(e => Assert.IsType<MessageEndedPayload>(e.Payload))
+            .Where(p => p.Role == MessageRole.Assistant)
+            .ToArray();
+        Assert.Equal(2, assistantEnds.Length);
+        Assert.True(assistantEnds[0].HasToolCalls);
+        Assert.False(assistantEnds[1].HasToolCalls);
+    }
+
+    /// <summary>T26：塞满事件队列后 <c>Status.DroppedEventCount</c> 非 0（dispatch 的丢弃计数接进 Status）。</summary>
+    [Fact]
+    public async Task DroppedEventCount_reaches_Status()
+    {
+        var faux = new FauxModelPort();
+        faux.Faux.SetResponses(Reply("ok"));
+        var events = new EventDispatcher("k", capacity: 4);   // 一次 run 发的事件远超 4 条 → 必然丢弃
+        var loop = CreateLoop(events, faux);
+
+        await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+
+        Assert.True(events.DroppedCount > 0);
+        Assert.True(loop.State.Status.DroppedEventCount > 0);
+        Assert.Equal((int)events.DroppedCount, loop.State.Status.DroppedEventCount);
+    }
+
+    /// <summary>T28：<c>AppendAsync</c> 必抛（store 坏了）→ <c>Status=Failed</c> + <c>LastError</c> 非空 + <b>不向调用方抛</b>（§4.6）。</summary>
+    [Fact]
+    public async Task Append_failure_returns_Failed_without_throwing()
+    {
+        var (loop, port, _, _) = TestLoop.Create(store: new ThrowingSessionStore());
+        port.Faux.SetResponses(Reply("never"));
+
+        var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+
+        Assert.Equal(RunStatus.Failed, result.Status);
+        Assert.False(string.IsNullOrEmpty(loop.State.Status.LastError));
+        Assert.Contains("disk full", loop.State.Status.LastError);
+        Assert.Equal(AgentPhase.Idle, loop.State.Status.Phase);   // 失败也走完收尾，不把 Phase 留在 Thinking
+    }
+
     // —— 帮手 ——
+
+    /// <summary>慢速 Faux 端口：每块 1 个字符、每秒 100 块 → 流式持续几百毫秒，够轮询抓 partial / 稳定进入 Streaming。</summary>
+    private static FauxModelPort SlowPort()
+        => new FauxModelPort(new FauxProvider(new FauxProviderOptions
+        {
+            TokensPerSecond = 100,
+            MinTokenSize = 1,
+            MaxTokenSize = 1,
+        }));
+
+    /// <summary>装一个指定分发器（容量可小）与模型端口的 loop：<see cref="TestLoop.Create"/> 不收 <see cref="EventDispatcher"/>。</summary>
+    private static AgentLoop CreateLoop(EventDispatcher events, IModelPort models, ISessionStore? store = null)
+    {
+        var facts = SessionFacts.Create(store, "w", "k", null);
+        return new AgentLoop(
+            facts,
+            new ContextAssembler(facts, null),
+            new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>()),
+            Array.Empty<IToolGuard>(),
+            new AgentSessionOptions("k", "sys", Array.Empty<ITool>()),
+            new TestHost(),
+            events,
+            models);
+    }
+
+    /// <summary>断言 <paramref name="expected"/> 按顺序出现在 <paramref name="events"/> 里（有序子集，中间允许有别的条目）。</summary>
+    private static void AssertOrderedSubset(
+        IReadOnlyList<AgentSessionEvent> events,
+        params (string Label, Func<AgentSessionEvent, bool> Match)[] expected)
+    {
+        var cursor = 0;
+        foreach (var evt in events)
+        {
+            if (cursor < expected.Length && expected[cursor].Match(evt)) cursor++;
+        }
+
+        Assert.True(
+            cursor == expected.Length,
+            "有序子集缺了或次序不对：" + (cursor < expected.Length ? expected[cursor].Label : "(none)")
+            + "；实际序列：" + string.Join(", ", events.Select(e => e.Kind)));
+    }
+
+    private static bool IsPhase(AgentSessionEvent e, AgentPhase from, AgentPhase to)
+        => e.Kind == AgentSessionEventKind.PhaseChanged
+           && e.Payload is PhaseChangedPayload p && p.From == from && p.To == to;
+
+    private static bool IsMessageEnded(AgentSessionEvent e, MessageRole role)
+        => e.Kind == AgentSessionEventKind.MessageEnded
+           && e.Payload is MessageEndedPayload p && p.Role == role;
+
+    private static bool IsEntryAppended(AgentSessionEvent e, string entryId)
+        => e.Kind == AgentSessionEventKind.EntryAppended
+           && e.Payload is EntrySummary s && s.EntryId == entryId;
+
+    /// <summary>一条记录都不落得下去、<c>AppendAsync</c> 必抛的 store（T28）。</summary>
+    private sealed class ThrowingSessionStore : ISessionStore
+    {
+        public string? Location => "throwing.jsonl";
+
+        public bool Exists => false;
+
+        public Task AppendAsync(FileEntry entry, CancellationToken ct)
+            => throw new IOException("disk full");
+
+        public Task<IReadOnlyList<FileEntry>> ReadAllAsync(CancellationToken ct)
+            => Task.FromResult<IReadOnlyList<FileEntry>>(Array.Empty<FileEntry>());
+
+        public Task FlushAsync(CancellationToken ct) => Task.CompletedTask;
+
+        public Task DeleteAsync(CancellationToken ct) => Task.CompletedTask;
+    }
 
     /// <summary>一条 faux 的定稿响应。</summary>
     private static FauxResponseStep[] Reply(string text)

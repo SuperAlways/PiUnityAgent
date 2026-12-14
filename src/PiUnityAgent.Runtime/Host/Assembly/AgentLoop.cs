@@ -7,6 +7,7 @@ using PiUnityAgent.Ai.Types;
 using PiUnityAgent.Core.Tools;
 using PiUnityAgent.Runtime.Contracts;
 using PiUnityAgent.Runtime.Entries;
+using PiUnityAgent.Runtime.Events;
 using PiUnityAgent.Runtime.Types;
 
 // 只为消歧：本文件的类叫 AgentLoop，Core 里那个 static partial class 也叫 AgentLoop。
@@ -20,8 +21,8 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 // 且是 internal——不写 using PiUnityAgent.Core.Agent; 就不会有歧义。内部件，不进公共 API。
 //
 // P5.4 起它真的会跑：RunAsync 的九步是 spec §4.2（顺序即契约），RunResult 的算法是 §4.6.1。
-// 本段只交主通路——投影 → 调 Core.AgentLoop.RunAsync → 算 RunResult。事件映射（§4.6 的 7 种 + Phase 迁移）、
-// AbortAsync / WaitForIdleAsync（§4.7 / §4.8）、队列消费与 PendingAtEnd（§4.6.1 末行）都还没接，
+// 事件与状态接线（§4.6 的 7 种事件、Phase 迁移、流式 partial、DroppedEventCount）在 ⑥ / ⑧ 与 EmitAsync 里；
+// AbortAsync / WaitForIdleAsync（§4.7 / §4.8）、队列消费与 PendingAtEnd（§4.6.1 末行）还没接，
 // 各处的注释写明"哪一步留给了谁"。
 
 /// <summary>智能体循环：一个会话的运行件（<c>18</c> §二 第 ⑤ 步；spec §4.2 的九步）。</summary>
@@ -134,6 +135,7 @@ internal sealed class AgentLoop : IDisposable
 
             var facts = _facts!;
             var options = _options!;
+            var dispatcher = _dispatcher!;
 
             // ③ 本次 run 的取消源。本段没有任何东西会取消它（AbortAsync 归 §4.7），所以它不是"能中止的 run"，
             //    而是"④–⑧ 拿到的 token 从第一天起就是本次 run 的"——不能拿调用方的 ct：ct 只取消等门（§4.11），
@@ -192,8 +194,12 @@ internal sealed class AgentLoop : IDisposable
             State.SetModel(model.Id, model.Provider, model.ContextWindow);
             State.SetThinkingLevel(projection.ThinkingLevel);
 
-            // ⑥ RunStarted{Trigger, Slot=Direct} 与 Phase→Thinking 不在这里做：事件生产与 Phase 迁移归 §4.6 的接线，
-            //    本段的 emit 只写 entry（不 Publish）。所以一次 run 结束后 Status.Phase 仍是 Idle。
+            // ⑥ RunStarted{Trigger, Slot=Direct} → PhaseChanged(Idle→Thinking)（§4.6 的第一行）。先发事件再迁移：
+            //    订阅者在 RunStarted 回调里读到的还是"开始之前"的 Idle，紧接着的 PhaseChanged 才宣告 Thinking。
+            dispatcher.Publish(
+                AgentSessionEventKind.RunStarted,
+                new RunStartedPayload { Trigger = trigger, Slot = QueueSlot.Direct });
+            State.SetPhase(AgentPhase.Thinking);
 
             // ⑦ 调 Core 的循环。prompts 只调一次 ToMessages()（D-275）：调两次会让一条 prompt 变成两条消息。
             var prompts = trigger.ToMessages();
@@ -215,33 +221,109 @@ internal sealed class AgentLoop : IDisposable
             var usage = new Usage();
             Exception? failure = null;
 
-            // emit：Core 每定稿一条消息就调一次。本段只做 §4.6 四个动作里的前两个（发布 + 落盘）。
+            // emit：Core 的节拍 → spec §4.6 的事件表（TurnStart / MessageUpdate / MessageEnd / TurnEnd）。
+            // 这个委托里抛出的任何异常（最要紧的是 AppendAsync 的落盘失败）都由下面 RunAsync 的 catch 接住，
+            // 变成 RunResult.Failed —— 不逃出 RunAsync（§4.6「emit 抛了怎么办」）。
             async Task EmitAsync(CoreAgent.AgentEvent @event)
             {
-                // 属性模式顺带挡住 Message 为 null 的坏数据（模式不匹配，不抛）。
-                if (@event is not CoreAgent.AgentEvent.MessageEnd { Message: { } message }) return;
-
-                // ① COW 发布：UI 立刻看得见这条定稿消息（§7.3：①② 的顺序不能反，先让 UI 看到再落盘）。
-                State.AppendMessage(message);
-
-                // ② 落盘拿 id。★ 一律 CancellationToken.None（§7.10）：AppendAsync 开头就 ThrowIfCancellationRequested，
-                //    传 run 的 token 会让已经定稿的消息在写盘前抛出——"停在一个干净的地方"就变成"停在半条消息上"。
-                await facts.AppendAsync(new MessageEntry { Message = message }, CancellationToken.None)
-                    .ConfigureAwait(false);
-
-                // 本 run 的用量与"最后一条 assistant"都从这条流上取（而不是取 RunAsync 的返回值）：
-                // 循环中途抛时没有返回值，而 RunResult 仍然要给出一份用量与一个终态。
-                if (message is AssistantMessage assistant)
+                switch (@event)
                 {
-                    lastAssistant = assistant;
-                    usage = usage with
+                    // RunStarted / RunEnded 不来自 Core（在 ⑥ / ⑧ 发）；AgentStart / AgentEnd 不映射（Core 的内部节拍）；
+                    // ToolExecution* 归 P5.5；MessageStart 不发事件（它也不是流式开始的判据）。
+
+                    case CoreAgent.AgentEvent.TurnStart:
+                        // TurnIndex 每次 TurnStart +1（§4.4 #4）；载荷读回同一个值（与 AgentStatus.TurnIndex 同义）。
+                        State.BeginTurn();
+                        dispatcher.Publish(
+                            AgentSessionEventKind.TurnStarted,
+                            new TurnStartedPayload
+                            {
+                                TurnIndex = State.Status.TurnIndex,
+                                // ModelRef 是 (Provider, ModelId) 的值记录，不是 Model 对象本身（§4.6）。
+                                Model = new ModelRef(model.Provider, model.Id),
+                            });
+                        break;
+
+                    // 属性模式顺带挡住 Message 为 null 的坏数据（模式不匹配，不抛）。
+                    case CoreAgent.AgentEvent.MessageUpdate { Message: { } update }:
+                        // 只有 delta 才进入 Streaming（§4.4）：MessageStart 不算——初始 prompt 也会 MessageStart。
+                        // SetPhase 对同值是空操作（不发事件、不换引用），所以 PhaseChanged 只在第一条 delta 上发一次。
+                        State.SetPartial(update);
+                        State.SetPhase(AgentPhase.Streaming);
+                        break;
+
+                    case CoreAgent.AgentEvent.MessageEnd { Message: { } message }:
                     {
-                        // 只累加 §4.6.1 点名的三个字段：RunResult 是"这次 run 花了多少"的口径，不是会话总账
-                        // （总账在 SessionState.AddUsage，那是另一件事）。
-                        Input = usage.Input + assistant.Usage.Input,
-                        Output = usage.Output + assistant.Usage.Output,
-                        TotalTokens = usage.TotalTokens + assistant.Usage.TotalTokens,
-                    };
+                        // ① COW 发布：UI 立刻看得见这条定稿消息（§7.3：①② 的顺序不能反，先让 UI 看到再落盘）。
+                        State.AppendMessage(message);
+
+                        // ② 落盘拿 id。★ 一律 CancellationToken.None（§7.10）：AppendAsync 开头就 ThrowIfCancellationRequested，
+                        //    传 run 的 token 会让已经定稿的消息在写盘前抛出——"停在一个干净的地方"就变成"停在半条消息上"。
+                        var entry = await facts.AppendAsync(new MessageEntry { Message = message }, CancellationToken.None)
+                            .ConfigureAwait(false);
+
+                        // ③ 两个事件都在落盘之后发：MessageId / EntryId 都要用盖过章的 entry.Id（§7.3），
+                        //    且 MessageEnded 严格早于 EntryAppended（21 §五 的 Seq 连续性）。
+                        var role = RoleOf(message);
+                        if (role.HasValue)
+                        {
+                            dispatcher.Publish(
+                                AgentSessionEventKind.MessageEnded,
+                                new MessageEndedPayload
+                                {
+                                    MessageId = entry.Id,
+                                    Role = role.Value,
+                                    // 有无工具调用只对 assistant 有意义；其余消息恒 false（§4.6）。
+                                    HasToolCalls = message is AssistantMessage assistant
+                                        && assistant.Content.OfType<ToolCall>().Any(),
+                                });
+                        }
+
+                        dispatcher.Publish(
+                            AgentSessionEventKind.EntryAppended,
+                            new EntrySummary
+                            {
+                                EntryId = entry.Id,
+                                Kind = EntryKind.Message,
+                                TimestampUtcTicks = entry.TimestampUtcTicks,
+                            });
+
+                        // ④ 定稿之后半成品清空（§4.6 的 MessageEnd 四步）。放在发事件之后：订阅者读 partial 时它还是这条。
+                        State.SetPartial(null);
+
+                        // 本 run 的用量与"最后一条 assistant"都从这条流上取（而不是取 RunAsync 的返回值）：
+                        // 循环中途抛时没有返回值，而 RunResult 仍然要给出一份用量与一个终态。
+                        if (message is AssistantMessage assistantMessage)
+                        {
+                            lastAssistant = assistantMessage;
+                            usage = usage with
+                            {
+                                // 只累加 §4.6.1 点名的三个字段：RunResult 是"这次 run 花了多少"的口径，不是会话总账
+                                // （总账在 SessionState.AddUsage，那是另一件事）。
+                                Input = usage.Input + assistantMessage.Usage.Input,
+                                Output = usage.Output + assistantMessage.Usage.Output,
+                                TotalTokens = usage.TotalTokens + assistantMessage.Usage.TotalTokens,
+                            };
+                        }
+                        break;
+                    }
+
+                    case CoreAgent.AgentEvent.TurnEnd { Message: { } turnMessage }:
+                        // 会话总账（跨 run 累加）；本 run 的 RunResult.Usage 已在 assistant 的 MessageEnd 上累过，不在这里重复。
+                        State.AddUsage(turnMessage.Usage);
+
+                        // 先发 TurnEnded 再回 Thinking（§4.4：Streaming 的出口是 TurnEnd），与 ⑧ 的 RunEnded → Idle 同序。
+                        dispatcher.Publish(
+                            AgentSessionEventKind.TurnEnded,
+                            new TurnEndedPayload
+                            {
+                                TurnIndex = State.Status.TurnIndex,
+                                Usage = turnMessage.Usage,
+                                // ToWire 是 Ai 的公开扩展方法：载荷里是字符串，不是枚举（§4.6）。
+                                StopReason = turnMessage.StopReason.ToWire(),
+                            });
+                        State.SetPhase(AgentPhase.Thinking);
+                        break;
                 }
             }
 
@@ -258,7 +340,7 @@ internal sealed class AgentLoop : IDisposable
                 failure = error;
             }
 
-            // ⑧ 收尾：算 RunResult（§4.6.1 的三档）。RunEnded / Phase→Idle 归 §4.6 的接线；
+            // ⑧ 收尾：算 RunResult（§4.6.1 的三档）→ 发 RunEnded → Phase→Idle → 同步丢弃计数。
             //    清队列 + PendingAtEnd 归 §4.6.1 的末行——本段**不**清队列：清了却报空，等于把排队的句子静默丢掉。
             var status =
                 run.IsCancellationRequested || lastAssistant?.StopReason == StopReason.Aborted ? RunStatus.Aborted
@@ -270,8 +352,16 @@ internal sealed class AgentLoop : IDisposable
 
             State.SetLastUsedModel(model.Id);
 
+            var result = new RunResult(status, FinalText(lastAssistant), usage, Array.Empty<QueuedTrigger>());
+            dispatcher.Publish(AgentSessionEventKind.RunEnded, result);
+            State.SetPhase(AgentPhase.Idle);
+
+            // DroppedEventCount 在离散点同步（§4.4 #27）：run 收尾是"这一轮事件都发完了"的时刻。
+            // 放在 Phase→Idle 之后读，才把最后一次 PhaseChanged 可能带来的丢弃也数进去。
+            State.SetDroppedEventCount((int)dispatcher.DroppedCount);
+
             // ⑨ 返回。PendingAtEnd 本段恒空（队列消费还没接）。
-            return new RunResult(status, FinalText(lastAssistant), usage, Array.Empty<QueuedTrigger>());
+            return result;
         }
         finally
         {
@@ -287,6 +377,16 @@ internal sealed class AgentLoop : IDisposable
         => lastAssistant is null
             ? null
             : string.Concat(lastAssistant.Content.OfType<TextContent>().Select(text => text.Text));
+
+    /// <summary>消息 → <see cref="MessageRole"/>；<see cref="SystemMessage"/> 返回 <c>null</c>（枚举只有四档，没有 System——D-267③）。</summary>
+    /// <remarks>返回 <c>null</c> 的调用方（<c>MessageEnd</c>）跳过 <c>MessageEnded</c>：角色没有对应值时不编一个"最接近的"。</remarks>
+    private static MessageRole? RoleOf(Message message) => message switch
+    {
+        UserMessage => MessageRole.User,
+        AssistantMessage => MessageRole.Assistant,
+        ToolResultMessage => MessageRole.ToolResult,
+        _ => null,
+    };
 
     /// <summary>幂等（重复调用不抛）：把八个字段置 <c>null</c>、置 <c>_disposed</c>，并<b>关闸</b>。</summary>
     /// <remarks>
