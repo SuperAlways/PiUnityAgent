@@ -20,8 +20,10 @@ public abstract record SessionEntry : FileEntry
     /// <summary>父条目 id；<c>null</c> = 根（只有第一条），其余一律写「写入那一刻的 leaf」（D-282）。</summary>
     public string? ParentId { get; init; }
 
-    /// <summary>UTC ticks（20 §2.3：<c>long</c>，不用 ISO 字符串）。</summary>
-    /// <remarks>线名是 <c>timestamp</c>（20 §1.3 的示例），<b>不是</b> <c>timestampUtcTicks</c>：
+    /// <summary>Unix <b>毫秒</b>（<c>20</c> §2.3 的代码是 <c>ToUnixTimeMilliseconds()</c>）。
+    /// <b>名字里的 Ticks 是历史遗留</b>——不要用 <c>new DateTime(ticks)</c> / <c>TimeSpan.FromTicks</c>，
+    /// 换算只用 <c>DateTimeOffset.FromUnixTimeMilliseconds</c>。</summary>
+    /// <remarks>线名是 <c>timestamp</c>（<c>20</c> §1.3 的示例），<b>不是</b> <c>timestampUtcTicks</c>：
     /// camelCase 策略覆盖不到"名字本身就换了"的这一个，所以单独标。</remarks>
     [JsonPropertyName("timestamp")]
     public long TimestampUtcTicks { get; init; }

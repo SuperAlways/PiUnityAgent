@@ -56,6 +56,8 @@ internal static class EntrySerializer
     /// </remarks>
     internal static FileEntry? TryDeserialize(string line)
     {
+        if (line is null) return null;   // 上游可能给 null；读侧语义是一律不抛
+
         try
         {
             return JsonSerializer.Deserialize<FileEntry>(line, Json);
