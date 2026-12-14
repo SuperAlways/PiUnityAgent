@@ -1,6 +1,7 @@
 # 19 · AgentSession 对外面：38 项读 + 角色接口划分（2026-11-29）
 
-> **状态**：**v5.39**。**v5.39 改动（P5.2 开工前）**：B.6.1 的 `SessionInfoEntry` **把「`ParentId` 恒 null」改成「可空，实现写当前 leaf，`Path` 跳过」**——恒 null 会让它是末条时 `leafId` 落在它身上、`Path` 只剩自己，**改名后重开游戏历史全丢**（**D-282**）。
+> **状态**：**v5.40**。**v5.40 改动（P5.3 Task 1）**：**§四 `AgentStatus` 加第 32 个存值 `DroppedEventCount`**（`int`，`21` §7.3「丢事件必须可观测」一直要求，P5.0 按 `24-b` 冻结时漏了，**D-285**）；**B.6.10 的 `HealthIssue` 加第 7 个值 `EventBacklog`**（**追加在末尾**，不动已有顺序；同一决策）。
+> **v5.39 改动（P5.2 开工前）**：B.6.1 的 `SessionInfoEntry` **把「`ParentId` 恒 null」改成「可空，实现写当前 leaf，`Path` 跳过」**——恒 null 会让它是末条时 `leafId` 落在它身上、`Path` 只剩自己，**改名后重开游戏历史全丢**（**D-282**）。
 > **v5.38 改动**：B.6.1 的 `SessionInfoEntry` 补时代注——D-268⑦ 推翻「不带 `ParentId`」，改为继承 + 投影跳过。
 > **v5.37**。读面逐条重审完成；附录 A 角色接口（5 使用面 + 6 实现面 + 76 完整映射）；**附录 B 逐面定稿 A~I 全部完成（9 面收口）**。**对外成员 `Read 23 + Control 23 + Admin 9 = 55`**。
 > **v5.36 改动（2026-12-13，D-266，收口 `TODO` #43）**：**`RunToolAsync` 从 B.6.6 的 `IToolCatalogRead` 移到 A.4 的 Control 面「工具集」组**——它执行工具、可能写世界，按面的判据（Read = 不改任何状态）它不能留在 Read。**对外成员 54 → 55**（`Control 22 → 23`，自造 9 → 10）。**这是 A1 之后第一次改 54。**
@@ -172,7 +173,7 @@ pi 的成员建立在「单线程、进程内、可直接读字段」上。我�
 
 ---
 
-## 四、`AgentStatus`：31 个存值 + 3 个派生（**唯一权威**）
+## 四、`AgentStatus`：32 个存值 + 3 个派生（**唯一权威**）
 
 > **v5.33 重数与裁决（A6 / D-236）。** 本文原有**四处** `AgentStatus` 定义（§四 / B.6.3 / B.6.4 / B.6.5），**互相冲突**。已按"谁的论证更硬"裁决，**附录 B 三处改为指针**（只留推导过程，不再给 `record`），**本节是唯一形状来源**。
 >
@@ -184,7 +185,7 @@ pi 的成员建立在「单线程、进程内、可直接读字段」上。我�
 >
 > **两处保持 v5.6**：`ActiveToolNames`（附录 B.6.4 的 `ActiveToolCalls` 是 pi `state.pendingToolCalls` 的推导残留）、`IsIdle` 含 `!HasUnresolvedQuarantine`（`23` §七 要求有未裁决隔离时不算空闲；B.6.4 那版是 v5.6 之前的）。
 >
-> **存值 27 → 31**。v5.37 核准：`ContextPercent` / `HasPendingCommandOutput` 是 v5.33 补的两个确证漏抄；`ResourceErrorCount`（`int`，B.6.7 已定决策 3）是第三个。**代码块实际数 = 31**——此前标题写"29"、`24-b` 写"29 或 30"，**两处都比各自列出的少 1**（漏数是「三个计数」那组实际有 4 个字段：`PendingMessageCount` / `PendingInjectedCount` / `PendingWriteCount` / `UnresolvedQuarantineCount`）。**冻结形状见 [`24-b`](24-b-DTO汇总.md) §3.4。**
+> **存值 27 → 31**。v5.37 核准：`ContextPercent` / `HasPendingCommandOutput` 是 v5.33 补的两个确证漏抄；`ResourceErrorCount`（`int`，B.6.7 已定决策 3）是第三个。**代码块实际数 = 31**——此前标题写"29"、`24-b` 写"29 或 30"，**两处都比各自列出的少 1**（漏数是「三个计数」那组实际有 4 个字段：`PendingMessageCount` / `PendingInjectedCount` / `PendingWriteCount` / `UnresolvedQuarantineCount`）。**冻结形状见 [`24-b`](24-b-DTO汇总.md) §3.4。** **v5.40 再补第 32 个：`DroppedEventCount`（`int`，`21` §7.3）**——「丢了要能看见」否则「UI 有时候不刷新」会变成玄学 bug（**D-285**）。
 
 ```csharp
 public sealed record AgentStatus
@@ -226,6 +227,7 @@ public sealed record AgentStatus
     // —— 健康（I 面）——
     public long          LastHeartbeatTicks  { get; init; }
     public int           ConsecutiveFailures { get; init; }
+    public int           DroppedEventCount   { get; init; }   // v5.40 补（21 §7.3）：因队列满丢的事件数，单调只增；订阅者看 Seq 空洞也能自己算
     public long?         NextRetryAtTicks    { get; init; }   // 非空 = 正在退避，UI 算倒计时
 
     // —— 三个计数（派生谓词的输入，也是 UI 直接要的数字）——
@@ -2055,7 +2057,8 @@ public enum HealthVerdict { Healthy, Degraded, Stuck, Faulted }
 public enum HealthIssue
 {
     None, NoHeartbeat, MainThreadBlocked,
-    RepeatedFailure, UnresolvedQuarantine, CrashDetected
+    RepeatedFailure, UnresolvedQuarantine, CrashDetected,
+    EventBacklog          // v5.40 补（21 §7.3）：队列积压/丢事件——只能追加在末尾，插中间会改掉已有枚举值（D-285）
 }
 
 public sealed record HealthReport

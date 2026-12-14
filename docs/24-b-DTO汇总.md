@@ -1,6 +1,7 @@
 # 24-b · DTO 汇总：被 55 行签名引用的全部类型（2026-12-13）
 
-> **状态**：**v1.6（2026-12-14，P5.2 开工前）**。**v1.6 改动**：§4.1 的 `SessionInfoEntry` 把「`ParentId` 可空**恒 null**」改成「可空，**实现写当前 leaf**」，`Path` 与投影都按 `EntryKind.SessionInfo` 跳过（**D-282**）——恒 null 会让它是末条时 `leafId` 落在它身上、`Path` 只剩自己，**改名后重开游戏历史全丢**。另：§三 的 `TODO` #40 行同步。
+> **状态**：**v1.7（2026-12-14，P5.3 Task 1）**。**v1.7 改动**：补两个漏抄的可观测载体（**D-285**）——§3.4 的 `AgentStatus` 加第 **32** 个存值 `DroppedEventCount`（`int`，`21` §7.3）；§4.3 的 `HealthIssue` 加第 **7** 个值 `EventBacklog`（**追加在末尾**，不插中间——枚举值与本文书写顺序绑定）。`21` §7.3 早就要求「丢事件必须可观测」，P5.0 按本文冻结时漏了这两个载体。
+> **v1.6（2026-12-14，P5.2 开工前）**。**v1.6 改动**：§4.1 的 `SessionInfoEntry` 把「`ParentId` 可空**恒 null**」改成「可空，**实现写当前 leaf**」，`Path` 与投影都按 `EntryKind.SessionInfo` 跳过（**D-282**）——恒 null 会让它是末条时 `leafId` 落在它身上、`Path` 只剩自己，**改名后重开游戏历史全丢**。另：§三 的 `TODO` #40 行同步。
 > **v1.5（2026-12-13，P5.1 开工前）**。**v1.5 改动**：§4.4 的标题与正文按 **D-280** 拆开——"8 个实现面类型 = 6 接口 + 2 record"，"mod 实现面 = 7 个"。原写"这 8 个是 mod 实现的"把 record 也算成了实现面。**v1.4（2026-12-13，P5.0 收口）**。**v1.4 改动**：§4.1 的 `SessionInfoEntry` 裁决按 **D-268⑦** 回改——原写"state-only 不带 `ParentId`"（D-241），现为"继承 `SessionEntry` + `ParentId` 可空恒 null + 投影按 `EntryKind` 跳过"，`TODO` #40 关账；§三 的"净变化 27→29"补时代注（D-267① 后是 31）。原状态行：**v1.3（2026-12-13，A6 收口；v1.2 补 `ResourceErrorCount`=int 与 `ToolInfo`=11 字段；v1.3 改 `ITool`=8 成员并澄清"8 个实现面"）**。本文是 `24` 的第二次交付——`24-a`（骨架表：名字 / 签名 / 面 / 层 / 形态 / 委托目标）+ **本文 `24-b`**（被签名引用的类型的形状）。
 > **性质**：**冻结**。P5 实现期照抄本文；本文写错的字段就是代码里写错的字段。
 > **上游**：`19`（附录 A 的类型定义）、`20`（11 种 entry）、`21`（24 种事件）、`23`（运行期类型）、`24` §八（待补清单）、`35`（扩展形状）、`36`（R16–R18 的 5 个类型）、`29` §七（`IResourceSource`）。
@@ -134,7 +135,7 @@ A6 不是"抄写"，因为**有四处同名不同形**。逐个裁决，每条�
 4. **`ActiveToolNames` 保持**（L174 + B.6.6 一致）。
 5. **`IsIdle` 以 L174 为准**（含 `!HasUnresolvedQuarantine`）。
 
-**净变化**：`AgentStatus` 从"27 存值 + 3 派生"变成 **29 存值 + 3 派生**（`ContextPercent` / `HasPendingCommandOutput` 两个新字段，`ContextBudget` → `ContextWindow` 是改名不是新增）。**（v1.2 之后又到 31——`ResourceErrorCount` 算存值，D-267①；以 §3.4 的 31 为准，本句是 A6 当时的净变化。）**
+**净变化**：`AgentStatus` 从"27 存值 + 3 派生"变成 **29 存值 + 3 派生**（`ContextPercent` / `HasPendingCommandOutput` 两个新字段，`ContextBudget` → `ContextWindow` 是改名不是新增）。**（v1.2 之后又到 31——`ResourceErrorCount` 算存值，D-267①；v1.7 再到一个 32——`DroppedEventCount`，D-285；以 §3.4 的 32 为准，本句是 A6 当时的净变化。）**
 
 > **为什么 L174 会漏这两项**：`19` §四 的标题"27 个存值"是 v5.6 的数，v5.6 之后 B.6.3 / B.6.4 各自补了字段，**但没回头改 §四**。这和 §四 自己那句"这里一次列全，以后只认这一份"是矛盾的——**它没有真的"一次列全"**。
 
@@ -322,6 +323,7 @@ public sealed record AgentStatus
     // —— 健康（I 面）——
     public long   LastHeartbeatTicks            { get; init; }
     public int    ConsecutiveFailures           { get; init; }
+    public int    DroppedEventCount             { get; init; }   // v1.7 补：因队列满丢的事件数，单调只增（21 §7.3）
     public long?  NextRetryAtTicks              { get; init; }   // 非空 = 正在退避，UI 算倒计时
 
     // —— 三个计数（派生谓词的输入，也是 UI 直接要的数字）——
@@ -349,7 +351,7 @@ public sealed record AgentStatus
 
 > **✅ 已收口（v1.2，2026-12-13，D-267）**：`ResourceErrorCount` **算 `AgentStatus` 的存值字段，类型 `int`**。依据：`19` B.6.7 的"已定决策 3"明确写了 `Status.ResourceErrorCount`（`int`）、`24-b` 已把它写进冻结形状、`19` §四 已补上它。
 >
-> **存值合计 = 31**。此前 `19` §四 标题写"27 → 29"、本文写"29 或 30"，**两处都比各自列出的少 1**——漏数是「三个计数」那组实际有 **4** 个字段（`PendingMessageCount` / `PendingInjectedCount` / `PendingWriteCount` / `UnresolvedQuarantineCount`）。**31 是代码块数出来的数，不是推算的。**
+> **存值合计 = 32**（v1.7 起；此前 31）。此前 `19` §四 标题写"27 → 29"、本文写"29 或 30"，**两处都比各自列出的少 1**——漏数是「三个计数」那组实际有 **4** 个字段（`PendingMessageCount` / `PendingInjectedCount` / `PendingWriteCount` / `UnresolvedQuarantineCount`）。**31 是代码块数出来的数，不是推算的。** v1.7 加的 `DroppedEventCount` 是第 32 个：`21` §7.3 明写"丢事件必须可观测：`Status.DroppedEventCount`"，P5.0 按本文冻结时漏了（**D-285**）。
 
 ---
 
@@ -508,6 +510,8 @@ public enum RetryKind { ModelRequest, Compaction, BranchSummary }
 | `PendingMessage` | `string Text` / `QueueKind Kind` / `DateTimeOffset EnqueuedAt` | `19` B.6.4 |
 | `QueuedTrigger` | `IAgentTrigger Trigger` / `QueueSlot Slot` / `long EnqueuedAtUtcTicks` | `23` L754 |
 | `ContextEditReplacement` | `required JsonNode Content` | 源码 |
+
+**`HealthIssue` 的七个值**（`19` B.6.10 的六个 + `21` §7.3 的第七个，**书写顺序即枚举值**）：`None` / `NoHeartbeat` / `MainThreadBlocked` / `RepeatedFailure` / `UnresolvedQuarantine` / `CrashDetected` / `EventBacklog`。**`EventBacklog` 只能追加在末尾**——插中间会改掉已有成员的枚举值（**D-285**，`ContractShapeTests.cs` 旁的 `EventDispatchTests.HealthIssue_has_EventBacklog_as_its_last_value` 钉住这一条）。
 
 ### 4.4 §八 的 8 个实现面类型（6 接口 + 2 record；`24` §8.2 / §8.3 已定稿，逐字抄）
 

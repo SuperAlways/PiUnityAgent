@@ -27,12 +27,12 @@ public sealed class ContractShapeTests
     }
 
     [Fact]
-    public void AgentStatus_has_31_stored_properties()
+    public void AgentStatus_has_32_stored_properties()
     {
         var props = typeof(AgentStatus).GetProperties(BindingFlags.Public | BindingFlags.Instance)
             .Where(p => p.CanWrite || p.SetMethod is not null)
             .Count();
-        Assert.Equal(31, props);
+        Assert.Equal(32, props);
     }
 
     [Fact]

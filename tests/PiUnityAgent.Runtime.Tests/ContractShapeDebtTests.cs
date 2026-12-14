@@ -26,15 +26,15 @@ public sealed class ContractShapeDebtTests
          .OrderBy(n => n, StringComparer.Ordinal)
          .ToArray();
 
-    // ═══ A · AgentStatus 的 31 个字段（欠账 1，Task 2）═══
+    // ═══ A · AgentStatus 的 32 个字段（欠账 1，Task 2；P5.3 补第 32 个）═══
 
-    // 只数个数抓不到"改回 bool"或"重命名一个字段"——两者都还是 31。这里逐个钉名字。
+    // 只数个数抓不到"改回 bool"或"重命名一个字段"——两者都还是 32。这里逐个钉名字。
     // 排序用 Ordinal（不随 culture 变），下面这个数组已按 Ordinal 排好。
     private static readonly string[] AgentStatusFields =
     {
         "ActiveToolNames", "AutoCompactionEnabled", "AutoRetryEnabled", "ConsecutiveFailures",
         "ContextPercent", "ContextTokens", "ContextWindow", "CurrentTool",
-        "HasPendingCommandOutput", "IsCommandRunning", "IsCompacting", "IsRetrying",
+        "DroppedEventCount", "HasPendingCommandOutput", "IsCommandRunning", "IsCompacting", "IsRetrying",
         "LastError", "LastHeartbeatTicks", "LastUsedModel", "ModelName",
         "ModelScope", "NextRetryAtTicks", "PendingInjectedCount", "PendingMessageCount",
         "PendingWriteCount", "Phase", "ProviderName", "QueuePolicy",
@@ -43,7 +43,7 @@ public sealed class ContractShapeDebtTests
     };
 
     [Fact]
-    public void A1_AgentStatus_has_exactly_these_31_field_names()
+    public void A1_AgentStatus_has_exactly_these_32_field_names()
     {
         var actual = typeof(AgentStatus).GetProperties(BindingFlags.Public | BindingFlags.Instance)
             .Where(p => p.SetMethod is not null)
@@ -53,10 +53,10 @@ public sealed class ContractShapeDebtTests
         Assert.Equal(AgentStatusFields, actual);
     }
 
-    // 31 个字段的**类型**逐个钉住：A1 管名字，这里管类型。原版只钉了 9 个"高风险"字段，
+    // 32 个字段的**类型**逐个钉住：A1 管名字，这里管类型。原版只钉了 9 个"高风险"字段，
     // review 实测 ConsecutiveFailures int→long 全绿——逐条写，失败信息直接点名是哪个字段。
     [Fact]
-    public void A2_AgentStatus_has_exactly_these_31_field_types()
+    public void A2_AgentStatus_has_exactly_these_32_field_types()
     {
         static Type T(string name) => typeof(AgentStatus).GetProperty(name)!.PropertyType;
 
@@ -86,6 +86,7 @@ public sealed class ContractShapeDebtTests
         Assert.Equal(typeof(int), T("ResourceErrorCount"));        // 24-b §3.4：int，不是 bool（D-267①）
         Assert.Equal(typeof(long), T("LastHeartbeatTicks"));       // ticks 一律 long
         Assert.Equal(typeof(int), T("ConsecutiveFailures"));
+        Assert.Equal(typeof(int), T("DroppedEventCount"));          // 21 §7.3：丢事件必须可观测
         Assert.Equal(typeof(long?), T("NextRetryAtTicks"));
         Assert.Equal(typeof(int), T("PendingMessageCount"));
         Assert.Equal(typeof(int), T("PendingInjectedCount"));

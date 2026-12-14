@@ -289,7 +289,7 @@ public enum HealthVerdict
     Faulted,
 }
 
-/// <summary>健康问题的六个取值（19 L2053）。</summary>
+/// <summary>健康问题的七个取值（19 L2053 + 21 §7.3 的 EventBacklog）。</summary>
 public enum HealthIssue
 {
     None,
@@ -298,6 +298,7 @@ public enum HealthIssue
     RepeatedFailure,
     UnresolvedQuarantine,
     CrashDetected,
+    EventBacklog,       // 事件队列积压/丢事件（21 §7.3）
 }
 
 /// <summary>资源诊断的严重度（19 L1949）。</summary>

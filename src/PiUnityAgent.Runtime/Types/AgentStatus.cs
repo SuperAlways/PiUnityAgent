@@ -15,7 +15,7 @@ public sealed record QueuePolicy(
     QueueMode FollowUp = QueueMode.OneAtATime);
 
 /// <summary>
-/// 会话状态的只读快照：31 个存值 + 3 个派生（24-b §3.4，D-236 / D-267①；冻结形状）。
+/// 会话状态的只读快照：32 个存值 + 3 个派生（24-b §3.4，D-236 / D-267① / D-285；冻结形状）。
 /// </summary>
 /// <remarks>
 /// <para>三条规则（19 §四）：不可变（<c>record</c> + <c>init</c>）、不含对象引用、不含 Unity 类型。</para>
@@ -90,6 +90,8 @@ public sealed record AgentStatus
     public long LastHeartbeatTicks { get; init; }
     /// <summary>连续失败次数。</summary>
     public int ConsecutiveFailures { get; init; }
+    /// <summary>因队列满而被丢弃的事件数（<c>21</c> §7.3）。<b>单调只增</b>；订阅者看事件的 <c>Seq</c> 空洞也能自己算。</summary>
+    public int DroppedEventCount { get; init; }
     /// <summary>非空 = 正在退避，UI 算倒计时。</summary>
     public long? NextRetryAtTicks { get; init; }
 
