@@ -38,11 +38,13 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 /// （spec §4.2 第 ① 步 / D-043 seam）。没有 store 时没有 IO 可失败也没有文件可写，所有条目只活在索引里。</para>
 /// <para><b>构造是同步的</b>（plan Ruling 1）：读盘是工厂的事，它本来就是 async 的那一方。这样装配与
 /// 五个已有测试调用点都不必为"读一次文件"全部 async 化。</para>
-/// <para><b>线程</b>：<see cref="_pendingWrites"/> 与 <see cref="_diagnostics"/> 会被后台写的续体碰，
-/// 所以由 <see cref="_gate"/> 保护。<b>索引从 P5.4 起自持一把锁</b>（写侧不再是一个线程：消息在 loop 的池线程、
-/// 改名在主线程），本类对它只有一条额外规矩——<b>改名必须走 <see cref="EntryIndex.AppendFresh{T}"/></b>，
-/// 把"盖章 + 进索引"压进一次加锁；拆成 <c>Stamp</c> + <c>Append</c> 会让交错的追加把一条消息挤出父链。
-/// <see cref="_pendingSetup"/> 自己不加锁（本阶段沿用"写侧串行"的假设）。</para>
+/// <para><b>线程</b>：<see cref="_pendingWrites"/>、<see cref="_diagnostics"/> 与 <see cref="_pendingSetup"/>
+/// 都由 <see cref="_gate"/> 保护——前两者会被后台写的续体碰，<see cref="_pendingSetup"/> 则是因为
+/// <b><see cref="SetSessionName"/> 在主线程、与 loop 的 <see cref="AppendAsync"/> 并发</b>（P5.4）：
+/// 两边都只在懒创建窗口里往它 Add，而 <see cref="WriteSetupFirstAsync"/> 要跨 <c>await</c> 写完再摘。
+/// 索引从 P5.4 起也自持一把锁（写侧不再是一个线程：消息在 loop 的池线程、改名在主线程），本类对它只有一条额外规矩
+/// ——<b>改名必须走 <see cref="EntryIndex.AppendFresh{T}"/></b>，把"盖章 + 进索引"压进一次加锁；
+/// 拆成 <c>Stamp</c> + <c>Append</c> 会让交错的追加把一条消息挤出父链。</para>
 /// </remarks>
 internal sealed class SessionFacts : IDisposable
 {
@@ -62,7 +64,7 @@ internal sealed class SessionFacts : IDisposable
     private readonly List<ResourceDiagnostic> _diagnostics = new List<ResourceDiagnostic>();
 
     // 首写之前攒下的 setup 条目（改名 / 用量 / 思考档位 / 自定义……）：等首条对话时一起写（§4.2 的"不能省"）。
-    // 只有 loop 线程碰它（单写者，见类型 remarks）。
+    // 由 _gate 保护：两个写者——loop 的 AppendAsync（池线程）与主线程的 SetSessionName（P5.4 起可并发）。
     private readonly List<SessionEntry> _pendingSetup = new List<SessionEntry>();
 
     private ISessionStore? _store;
@@ -250,7 +252,10 @@ internal sealed class SessionFacts : IDisposable
         if (store is null)
         {
             _index.Append(stamped);
-            if (!EntryIndex.IsConversation(stamped)) _pendingSetup.Add(stamped);
+            if (!EntryIndex.IsConversation(stamped))
+            {
+                lock (_gate) _pendingSetup.Add(stamped);
+            }
             return stamped;
         }
 
@@ -258,7 +263,7 @@ internal sealed class SessionFacts : IDisposable
         if (!_headerWritten && !EntryIndex.IsConversation(stamped))
         {
             _index.Append(stamped);
-            _pendingSetup.Add(stamped);
+            lock (_gate) _pendingSetup.Add(stamped);
             return stamped;
         }
 
@@ -298,7 +303,7 @@ internal sealed class SessionFacts : IDisposable
         var store = _store;
         if (store is null || !_headerWritten)
         {
-            _pendingSetup.Add(entry);
+            lock (_gate) _pendingSetup.Add(entry);
             return;
         }
 
@@ -488,10 +493,10 @@ internal sealed class SessionFacts : IDisposable
         _disposed = true;
 
         _store = null;
-        _pendingSetup.Clear();
 
         lock (_gate)
         {
+            _pendingSetup.Clear();
             _pendingWrites.Clear();
             _diagnostics.Clear();
         }
@@ -509,6 +514,10 @@ internal sealed class SessionFacts : IDisposable
     /// 那时 <see cref="SetSessionName"/> 可能又排进一条写，于是盘上顺序变成"排队的那条先、卡住的 setup 后"——
     /// 后者的 <c>parentId</c> 指向的节点会出现在它之后，读回时被当孤立丢掉。<b>这条不做处理</b>：修它要把
     /// 两条写路径合成一条串行链，代价远大于"两次连续 IO 失败之后丢一条改名"，而重启后以文件为准本来就正确。</para>
+    /// <para><b>快照 / 写盘 / 摘除三段</b>：队列有两个写者（loop 的 <see cref="AppendAsync"/> 与主线程的
+    /// <see cref="SetSessionName"/>），所以锁内只做 <c>ToArray()</c> 与 <c>RemoveRange</c>，写盘在锁外
+    /// （<b>不许有 <c>lock</c> 跨 <c>await</c></b>）。按索引遍历活列表会在 Add 撞进来时读到半截槽位（<c>null</c>），
+    /// 那正是 review 抓到的 <c>ArgumentNullException (entry)</c>。</para>
     /// </remarks>
     private async Task WriteSetupFirstAsync(CancellationToken ct)
     {
@@ -520,15 +529,30 @@ internal sealed class SessionFacts : IDisposable
             _headerWritten = true;
         }
 
+        // 快照在锁里取、写盘在锁外做、摘除再回锁里——三段，<b>没有 lock 跨 await</b>。
+        // 快照是必须的：_pendingSetup 有两个写者（loop 的 AppendAsync 与主线程的 SetSessionName），
+        // 按索引遍历一份会变的 List 会漏条（Add 把元素插在"已读下标"之前）或读到写了一半的槽位（null）。
+        SessionEntry[] batch;
+        lock (_gate)
+        {
+            if (_pendingSetup.Count == 0) return;
+
+            batch = _pendingSetup.ToArray();
+        }
+
         var written = 0;
         try
         {
-            for (; written < _pendingSetup.Count; written++)
-                await store.AppendAsync(_pendingSetup[written], ct).ConfigureAwait(false);
+            for (; written < batch.Length; written++)
+                await store.AppendAsync(batch[written], ct).ConfigureAwait(false);
         }
         finally
         {
-            if (written > 0) _pendingSetup.RemoveRange(0, written);
+            // 摘"已经写成功的那几条"，只从队头摘：写盘期间新 Add 的条目永远排在 batch 之后，不会被误摘。
+            if (written > 0)
+            {
+                lock (_gate) _pendingSetup.RemoveRange(0, written);
+            }
         }
     }
 

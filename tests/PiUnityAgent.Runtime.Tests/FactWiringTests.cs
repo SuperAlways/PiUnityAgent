@@ -302,6 +302,64 @@ public class FactWiringTests
         Assert.Equal(1, store.FlushCalls);    // 队列等完之后才轮到 store.FlushAsync
     }
 
+    /// <summary>并发：主线程改名 × loop 的首条消息（懒创建那一刻）——名字不许丢，也不许写乱。</summary>
+    /// <remarks>
+    /// <para><b>为什么这条会红</b>：P5.4 起 <c>SetSessionName</c> 是主线程可调的 public 同步方法，而 loop 同时在池线程上
+    /// <c>AppendAsync</c>。两者的写窗口只有懒创建那一刻（<c>!_headerWritten</c>），都往 <c>_pendingSetup</c> 里 Add；
+    /// 而 <c>WriteSetupFirstAsync</c> 跨 <c>await</c> 按索引遍历这份列表、最后 <c>RemoveRange</c> 摘掉已写的。
+    /// 不锁的话，Add 撞进"遍历 / 摘除"里就会漏写或直接被 <c>RemoveRange</c> 吞掉——名字既不在文件里、也不在队列里。</para>
+    /// <para><b>每轮一份全新的 SessionFacts</b>：文件一建起来 <c>_headerWritten</c> 就为真，之后改名走 <c>_pendingWrites</c>，
+    /// 不再是这条要测的窗口。所以要靠轮数堆碰撞概率，不能在同一实例上循环。</para>
+    /// <para><b>两个线程用同一道起跑线</b>（<see cref="ManualResetEventSlim"/>）：不加它时两边的窗口经常错开，
+    /// 200 轮也撞不上一次；加了才在每轮里真正把 Add 塞进遍历/摘除中间。</para>
+    /// <para>断言口径（不削弱）：<b>没有异常</b>，且 <c>ReadAllAsync</c> 读回来的条目里<b>有一条 <see cref="SessionInfoEntry"/>、
+    /// <c>Name == "n"</c></b>。名字落下去了就算赢——行序（改名在消息前）由 <c>First_write_order_is_header_then_pending_then_the_trigger</c> 钉。</para>
+    /// </remarks>
+    [Fact]
+    public async Task Concurrent_SetSessionName_and_first_append_does_not_lose_the_name()
+    {
+        const int Rounds = 500;
+
+        for (var round = 0; round < Rounds; round++)
+        {
+            var files = new MemoryFileStore();
+            var store = new JsonlSessionStore(files, SessionPath);
+            var facts = SessionFacts.Create(store, "w1", "yaolao/chat", files);
+
+            using var start = new ManualResetEventSlim(false);
+
+            var renamer = Task.Run(() =>
+            {
+                start.Wait();
+                facts.SetSessionName("n");
+            });
+
+            var appender = Task.Run(async () =>
+            {
+                start.Wait();
+                await facts.AppendAsync(User("u1", null, "药老，在吗？", 1), CancellationToken.None);
+            });
+
+            start.Set();
+            await Task.WhenAll(renamer, appender);   // 任何一边抛（NullReferenceException / ArgumentOutOfRangeException）都算红
+            await facts.FlushAsync(CancellationToken.None);
+
+            // 文件必须存在，且里面有那条改名。
+            Assert.True(await files.ExistsAsync(SessionPath, CancellationToken.None));
+            var entries = await store.ReadAllAsync(CancellationToken.None);
+
+            var info = entries.OfType<SessionInfoEntry>().ToList();
+            Assert.True(
+                info.Count == 1 && info[0].Name == "n",
+                "第 " + round + " 轮：文件里的 session_info 是 " +
+                (info.Count == 0 ? "（一条都没有）" : string.Join(",", info.Select(e => e.Name ?? "<null>"))) +
+                "；总行数 " + entries.Count);
+
+            Assert.Single(entries.OfType<MessageEntry>());   // 消息本身不许丢（触发的就是它）
+            Assert.Equal("n", facts.SessionName);            // 内存侧也还是它
+        }
+    }
+
     /// <summary>T24 / §4.11：坏行有载体（<see cref="SessionFacts.Diagnostics"/>），且<b>不含行内容</b>。</summary>
     /// <remarks>诊断包是给作者看的（<c>23</c> 附六），而行内容可能整段是玩家对话。所以只有行号 + 实际吞掉的异常类型；
     /// 这条测试里那条坏行是<b>带着正文</b>坏掉的（缺 <c>type</c> 的合法 JSON），正文不许出现在诊断里。</remarks>
