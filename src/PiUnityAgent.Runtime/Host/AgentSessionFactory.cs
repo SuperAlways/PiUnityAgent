@@ -48,6 +48,9 @@ internal static class AgentSessionFactory
     /// 应该在造对象<b>之前</b>生效——造到一半再取消，只能白造五个件再拆掉。</para>
     /// <para><b>失败仍是"倒序释放已造的件"</b>：<c>finally</c> 里的语义与 async 化之前逐字一致——
     /// <c>handedOff</c> 只在 <see cref="AgentSession"/> 构造成功之后才置位（那一行之前任何一步抛，五个件都还在工厂手里）。</para>
+    /// <para><b><paramref name="models"/> 可选</b>（spec §4.10）：模型端口由调用方注入（<c>SessionHost</c> 的 ctor）；
+    /// 生产路径传 <c>null</c> 让 <c>RunAsync</c> 在 ④ fail-closed（spec §7.5），测试传 <c>FauxModelPort</c>，
+    /// P5.5 的 <c>ModelCatalog</c> 从这里接进去。放在末位且带默认值：只测装配（不跑 run）的既有调用点不必改。</para>
     /// </remarks>
     internal static async Task<IAgentSession> BuildAsync(
         string key,
@@ -55,7 +58,8 @@ internal static class AgentSessionFactory
         string worldId,
         IPiUnityHost host,
         AssemblyTrace? trace,
-        CancellationToken ct)
+        CancellationToken ct,
+        IModelPort? models = null)
     {
         ct.ThrowIfCancellationRequested();
 
@@ -107,9 +111,10 @@ internal static class AgentSessionFactory
 
             // "loop" —— 18 §二：Loop 依赖前四个（facts / context / tools / guards）+ 环境接口。
             // 第 5 个参数是整份 options（loop 要 SystemPrompt 与 ThinkingLevel，不只是模型）；第 8 个是 IModelPort——
-            // P5.4 没有生产实现，传 null 让 RunAsync 在 ④ fail-closed（spec §7.5 / §4.10），P5.5 的 ModelCatalog 从这里接进去。
+            // 由调用方注入（生产路径传 null 让 RunAsync 在 ④ fail-closed，spec §7.5 / §4.10；测试传 FauxModelPort；
+            // P5.5 的 ModelCatalog 从这里接进去）。
             trace?.Step("loop");
-            var loop = new AgentLoop(facts, context, tools, guards, options, host, events, null);
+            var loop = new AgentLoop(facts, context, tools, guards, options, host, events, models);
             created.Add(loop);
 
             // "extensions" —— 18 §二 第 ⑤ 步：注册扩展。

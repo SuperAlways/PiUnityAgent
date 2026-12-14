@@ -9,7 +9,8 @@ using PiUnityAgent.Runtime.Host.Assembly;
 namespace PiUnityAgent.Runtime.Tests;
 
 // 对外收口对象（P5.1 Task 4）：这一阶段它只有形状——55 个成员里绝大多数 throw，真行为是 DisposeAsync（P5.1）
-// 与 7 个 facts 成员（P5.2 转发到 SessionFacts）+ Subscribe（P5.3 转发到 EventDispatcher）。
+// 与 7 个 facts 成员（P5.2 转发到 SessionFacts）+ Subscribe（P5.3 转发到 EventDispatcher）+ 运行面 13 个成员
+// （P5.4 转发到 AgentLoop / SessionState / TriggerQueue）。
 // 三件断言：① 四个面都实现了、且对外成员正好 55 个（23 + 23 + 9）；② 每个<b>还没接线</b>的 throw 都写明归属阶段——
 // 否则 P5.3–P5.8 会把"还没轮到"当成 bug 修；③ DisposeAsync 幂等、且真把五个部件释放了。
 public sealed class AgentSessionSkeletonTests
@@ -42,26 +43,39 @@ public sealed class AgentSessionSkeletonTests
     [Fact]
     public void Every_member_throws_with_its_owning_stage()
     {
-        // P5.2 接线的 7 个 + P5.3 的 Subscribe + 唯一有真行为的 DisposeAsync = 9 个不抛的成员。
+        // P5.2 接线的 7 个 + P5.3 的 Subscribe + P5.4 的 13 个运行面成员 + 唯一有真行为的 DisposeAsync = 22 个不抛的成员。
         var implemented = new[]
         {
-            nameof(IAgentSessionRead.SessionFile),          // P5.2 → SessionFacts.SessionFile
-            nameof(IAgentSessionRead.SessionName),          // P5.2 → SessionFacts.SessionName
-            nameof(IAgentSessionRead.GetHistoryAsync),      // P5.2 → SessionFacts.HistoryAsync
-            nameof(IAgentSessionRead.GetRecentEntries),     // P5.2 → SessionFacts.Tail
-            nameof(IAgentSessionRead.GetForkPointsAsync),   // P5.2 → SessionFacts.ForkPoints
-            nameof(IAgentSessionControl.SetSessionName),    // P5.2 → SessionFacts.SetSessionName
-            nameof(IAgentSessionAdmin.ExportJsonlAsync),    // P5.2 → SessionFacts.ExportAsync
-            nameof(IAgentSessionRead.Subscribe),            // P5.3 → EventDispatcher.Subscribe（守卫在 dispatcher 里）
-            nameof(IAsyncDisposable.DisposeAsync),          // P5.1 → flush + 倒序释放五个部件
+            nameof(IAgentSessionRead.SessionFile),              // P5.2 → SessionFacts.SessionFile
+            nameof(IAgentSessionRead.SessionName),              // P5.2 → SessionFacts.SessionName
+            nameof(IAgentSessionRead.GetHistoryAsync),          // P5.2 → SessionFacts.HistoryAsync
+            nameof(IAgentSessionRead.GetRecentEntries),         // P5.2 → SessionFacts.Tail
+            nameof(IAgentSessionRead.GetForkPointsAsync),       // P5.2 → SessionFacts.ForkPoints
+            nameof(IAgentSessionControl.SetSessionName),        // P5.2 → SessionFacts.SetSessionName
+            nameof(IAgentSessionAdmin.ExportJsonlAsync),        // P5.2 → SessionFacts.ExportAsync
+            nameof(IAgentSessionRead.Subscribe),                // P5.3 → EventDispatcher.Subscribe（守卫在 dispatcher 里）
+            nameof(IAsyncDisposable.DisposeAsync),              // P5.1 → flush + 倒序释放五个部件
+            nameof(IAgentSessionRead.Status),                   // P5.4 → AgentLoop.State.Status
+            nameof(IAgentSessionRead.Messages),                 // P5.4 → AgentLoop.State.Messages
+            nameof(IAgentSessionRead.GetCurrentPartialAsync),   // P5.4 → AgentLoop.State.Partial
+            nameof(IAgentSessionRead.SessionId),                // P5.4 → SessionFacts.SessionId
+            nameof(IAgentSessionRead.DisplayName),              // P5.4 → Options.DisplayName
+            nameof(IAgentSessionRead.GetQueued),                // P5.4 → AgentLoop.Queue.Snapshot
+            nameof(IAgentSessionControl.EnqueueSteer),          // P5.4 → AgentLoop.Enqueue(Steer)
+            nameof(IAgentSessionControl.EnqueueFollowUp),       // P5.4 → AgentLoop.Enqueue(FollowUp)
+            nameof(IAgentSessionControl.ClearQueue),            // P5.4 → AgentLoop.ClearQueue
+            nameof(IAgentSessionControl.SetQueuePolicy),        // P5.4 → AgentLoop.SetQueuePolicy
+            nameof(IAgentSessionControl.RunAsync),              // P5.4 → AgentLoop.RunAsync
+            nameof(IAgentSessionControl.AbortAsync),            // P5.4 → AgentLoop.AbortAsync
+            nameof(IAgentSessionControl.WaitForIdleAsync),      // P5.4 → AgentLoop.WaitForIdleAsync
         };
 
         var members = PublicMembers(typeof(AgentSession))
             .Where(m => !implemented.Contains(MemberName(m), StringComparer.Ordinal))
             .ToArray();
 
-        // 55 减掉 9 个已接线 = 46 个 throw。这个数字变了只有两种可能：接了一个（该改台账）或漏了一个（该红）。
-        Assert.Equal(46, members.Length);
+        // 55 减掉 22 个已接线 = 33 个 throw。这个数字变了只有两种可能：接了一个（该改台账）或漏了一个（该红）。
+        Assert.Equal(33, members.Length);
         foreach (var m in members)
         {
             var ex = Assert.Throws<TargetInvocationException>(() => m.Invoke(NewSkeleton(), BuildArgs(m)));
@@ -72,7 +86,7 @@ public sealed class AgentSessionSkeletonTests
             Assert.Contains(MemberName(m), inner.Message, StringComparison.Ordinal);
         }
 
-        // 反过来钉一次台账：9 个已接线的名字必须真的在 55 个成员里（否则除名写错一个字母，
+        // 反过来钉一次台账：22 个已接线的名字必须真的在 55 个成员里（否则除名写错一个字母，
         // 那一条就会被当成"已经接好"而永远不再被这条测试看到）。
         var all = PublicMembers(typeof(AgentSession)).Select(MemberName).ToArray();
         foreach (var name in implemented)

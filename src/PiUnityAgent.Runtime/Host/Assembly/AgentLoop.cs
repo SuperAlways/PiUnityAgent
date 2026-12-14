@@ -141,6 +141,26 @@ internal sealed class AgentLoop : IDisposable
         return disposition;
     }
 
+    /// <summary><c>ClearQueue</c> 的转发口：清两队列并刷新 <c>Status</c> + 叫醒空闲等待者（控制裁决，Task 8 移交）。</summary>
+    /// <remarks>不走这里、直接调 <see cref="TriggerQueue.Clear"/> 会把 <c>PendingMessageCount</c> 留在旧值；
+    /// 只清不叫醒的话，正在 <see cref="WaitForIdleAsync"/> 的等待者会一直睡（队列空是五项之一）。</remarks>
+    internal IReadOnlyList<QueuedTrigger> ClearQueue()
+    {
+        var cleared = Queue.Clear();
+        RefreshQueueState();
+        return cleared;
+    }
+
+    /// <summary><c>SetQueuePolicy</c> 的转发口：设策略、刷新 <c>Status.QueuePolicy</c>，返回生效值（控制裁决，Task 8 移交）。</summary>
+    /// <remarks><see cref="TriggerQueue.Policy"/> 只设字段、不刷 <c>Status</c>；不经这里写会把 <c>Status.QueuePolicy</c> 留成旧值。
+    /// 返回的是队列里实际存下的那份（<see cref="TriggerQueue.Policy"/> 回读），不是入参引用。</remarks>
+    internal QueuePolicy SetQueuePolicy(QueuePolicy policy)
+    {
+        Queue.Policy = policy;
+        RefreshQueueState();
+        return Queue.Policy;
+    }
+
     /// <summary>⑦ 的队列出队钩子：按 <paramref name="slot"/> 取一批，刷新状态，再把每条 trigger 各转一次消息并拼平。</summary>
     /// <param name="slot">要取的槽（steer / followUp）。</param>
     /// <param name="mode">排空模式：由调用方从 <see cref="TriggerQueue.Policy"/> 现读（Steering / FollowUp 各一个）。</param>

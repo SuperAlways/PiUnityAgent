@@ -16,8 +16,9 @@ namespace PiUnityAgent.Runtime.Host;
 
 // 第 ⑦ 步的收口对象（18 §二 L86-119 / spec §4.3）：六步装配完，mod 只能看到这一个 public 类型。
 // P5.1 交付形状（55 个成员一句 throw + DisposeAsync 真释放）；P5.2 把事实层的 7 个成员接上 SessionFacts——
-// 它们此后是真实的读面 / 写面（一句话转发，本类不做判断）；P5.3 再接 Subscribe（转发 EventDispatcher），
-// 剩下的 46 个仍是带阶段号的 throw。
+// 它们此后是真实的读面 / 写面（一句话转发，本类不做判断）；P5.3 再接 Subscribe（转发 EventDispatcher）；
+// P5.4 把运行面的 13 个成员接上 AgentLoop（State / Queue / RunAsync / AbortAsync / WaitForIdleAsync /
+// ClearQueue / SetQueuePolicy），另加 internal BeginClosing——剩下的 33 个仍是带阶段号的 throw。
 // 每个 throw 的 message 形如 "P5.4: RunAsync / 19 A.4"——阶段号取自 39 的归属表（spec §4.3 明写"x 是该成员在 39 里的
 // 归属阶段"），斜杠后是文档坐标，给 P5.3–P5.8 的 implementer 当入口索引。
 // 每个未接线的成员体只有一句 throw：不留待办标记、不返回默认值、不写空实现（反目标 §2.3——"看起来能跑"比"明确没写"贵得多）。
@@ -29,8 +30,13 @@ namespace PiUnityAgent.Runtime.Host;
 /// <see cref="ExportJsonlAsync"/> 七个成员一句话转发到 <see cref="SessionFacts"/>——本类不判断、不缓存、不换算，
 /// 事实的真相只有一处。<b>P5.3 的接线面</b>：<see cref="Subscribe"/> 转发到 <see cref="EventDispatcher"/>，
 /// 生产端那一侧是 <see cref="Publish"/>（<c>internal</c>：mod 不能伪造事件）。
-/// <see cref="DisposeAsync"/> 先 flush、再作废订阅、最后倒序释放。<b>其余 46 个仍 <c>throw</c></b>，
-/// 含 <see cref="SessionId"/>（归 P5.4）——<c>RunAsync</c> 要到 P5.4 才通。</para>
+/// <see cref="DisposeAsync"/> 先 flush、再作废订阅、最后倒序释放。<b>P5.4 的接线面</b>：<see cref="Status"/> /
+/// <see cref="Messages"/> / <see cref="GetCurrentPartialAsync"/> 转发 <see cref="AgentLoop.State"/>；<see cref="GetQueued"/> /
+/// <see cref="EnqueueSteer"/> / <see cref="EnqueueFollowUp"/> / <see cref="ClearQueue"/> / <see cref="SetQueuePolicy"/> 经
+/// <see cref="AgentLoop"/>（刷新 <c>Status</c> 与 <c>SignalIdle</c> 在 loop 那一侧，本类不碰队列字段）；<see cref="RunAsync"/> /
+/// <see cref="AbortAsync"/> / <see cref="WaitForIdleAsync"/> 转发 loop；<see cref="SessionId"/> → <see cref="SessionFacts.SessionId"/>；
+/// <see cref="DisplayName"/> → <see cref="Options"/>；关闸 <c>internal</c> <see cref="BeginClosing"/> 转发 loop。
+/// <b>其余 33 个仍 <c>throw</c></b>（P5.5–P5.8）。</para>
 /// <para><b>message 里的阶段号是契约，不是注释</b>（spec §4.3）：P5.3–P5.8 的 implementer 靠它分清"这里还没轮到"
 /// 与"这里写错了"。裸的 <see cref="NotImplementedException"/> 会被当成 bug 修，带阶段号的会被当成进度。</para>
 /// <para><b>构造函数 <c>internal</c></b>（spec §7.3）：<c>public</c> 类不给 mod 开构造口——mod 只能经
@@ -104,15 +110,19 @@ public sealed class AgentSession : IAgentSession
     // —— 快照 · 每帧一个引用（19 A.3）——
 
     /// <inheritdoc />
-    public AgentStatus Status => throw new NotImplementedException("P5.4: Status / 19 A.3");
+    /// <remarks><b>纯转发</b>（spec §4.1）：快照的真相在 <see cref="SessionState.Status"/>；本类不缓存、不复制、不换算。</remarks>
+    public AgentStatus Status => _loop.State.Status;
 
     /// <inheritdoc />
-    public IReadOnlyList<Message> Messages => throw new NotImplementedException("P5.4: Messages / 19 A.3");
+    /// <remarks><b>纯转发</b>：COW 快照的换引用点在 <see cref="SessionState"/>；本类只把当前那份引用交出去。</remarks>
+    public IReadOnlyList<Message> Messages => _loop.State.Messages;
 
     // —— 只读值（19 A.3）——
 
     /// <inheritdoc />
-    public string SessionId => throw new NotImplementedException("P5.4: SessionId / 19 A.3");
+    /// <remarks><b>纯转发</b>：新会话是构造时发的 Guid，恢复之后是落盘 header 的 Id——两条都在
+    /// <see cref="SessionFacts.SessionId"/>，本类不生成、不缓存。</remarks>
+    public string SessionId => _facts.SessionId;
 
     /// <inheritdoc />
     /// <remarks><b>纯转发</b>：懒创建与"内存 store 恒 null"两条判定都在 <see cref="SessionFacts.SessionFile"/>，本类不复制。
@@ -126,12 +136,15 @@ public sealed class AgentSession : IAgentSession
     public string? SessionName => _facts.SessionName;
 
     /// <inheritdoc />
-    public string? DisplayName => throw new NotImplementedException("P5.4: DisplayName / 19 A.3");
+    /// <remarks><b>纯转发</b>：原样回读 options 里给的那一份——<c>null</c> 就是没给，不派生也不兜底
+    /// （<c>SessionName ?? DisplayName ?? Key 末段</c> 的三级兜底由消费方拼，spec §4.6）。</remarks>
+    public string? DisplayName => Options.DisplayName;
 
     // —— 同步查询 · 本地队列（19 A.3）——
 
     /// <inheritdoc />
-    public IReadOnlyList<QueuedTrigger> GetQueued() => throw new NotImplementedException("P5.4: GetQueued / 19 A.3");
+    /// <remarks><b>纯转发</b>：<see cref="TriggerQueue.Snapshot"/> 本身就是只读快照（副本、不清队列）；本类不缓存队列。</remarks>
+    public IReadOnlyList<QueuedTrigger> GetQueued() => _loop.Queue.Snapshot();
 
     // —— 查询 · async（19 A.3）——
 
@@ -181,8 +194,10 @@ public sealed class AgentSession : IAgentSession
         => throw new NotImplementedException("P5.6: BuildContextPreviewAsync / 19 B.6.3");
 
     /// <inheritdoc />
+    /// <remarks><b>纯转发</b>（spec §4.1）：读 <see cref="SessionState.Partial"/> 的当前引用；不判断、不缓存。
+    /// 纯内存读、没有可取消的等待，<paramref name="ct"/> 本类不判；半成品是定稿前的一次整体换引用，交出去之后不再被改。</remarks>
     public Task<Message?> GetCurrentPartialAsync(CancellationToken ct)
-        => throw new NotImplementedException("P5.4: GetCurrentPartialAsync / 19 A.3");
+        => Task.FromResult(_loop.State.Partial);
 
     /// <inheritdoc />
     public Task<HealthReport> GetHealthAsync(CancellationToken ct)
@@ -227,28 +242,38 @@ public sealed class AgentSession : IAgentSession
     // —— 运行（19 A.4）——
 
     /// <inheritdoc />
+    /// <remarks><b>纯转发</b>：九步（守卫 / 单 runner 锁 / 取模型 / 投影 / 事件 / 收尾）全在 <see cref="AgentLoop.RunAsync"/>；
+    /// 本类不判 <c>_closing</c>、不拦 <c>ct</c>。</remarks>
     public Task<RunResult> RunAsync(IAgentTrigger trigger, CancellationToken ct)
-        => throw new NotImplementedException("P5.4: RunAsync / 19 A.4");
+        => _loop.RunAsync(trigger, ct);
 
     /// <inheritdoc />
+    /// <remarks><b>纯转发</b>：入队 + 刷新 <c>Status.PendingMessageCount</c> + 叫醒空闲等待者都在 <see cref="AgentLoop.Enqueue"/>；
+    /// 关闸之后的 <c>Rejected</c> 由 <see cref="TriggerQueue.Accepting"/> 判。</remarks>
     public EnqueueDisposition EnqueueSteer(IAgentTrigger trigger)
-        => throw new NotImplementedException("P5.4: EnqueueSteer / 19 A.4");
+        => _loop.Enqueue(trigger, QueueSlot.Steer);
 
     /// <inheritdoc />
     public EnqueueDisposition EnqueueFollowUp(IAgentTrigger trigger)
-        => throw new NotImplementedException("P5.4: EnqueueFollowUp / 19 A.4");
+        => _loop.Enqueue(trigger, QueueSlot.FollowUp);
 
     /// <inheritdoc />
+    /// <remarks><b>经 loop 的 <see cref="AgentLoop.ClearQueue"/></b>（控制裁决，Task 8 移交）：不许直接 <c>_loop.Queue.Clear()</c>——
+    /// 那会漏掉 <c>Status.PendingMessageCount</c> 的刷新与 <c>SignalIdle()</c> 的叫醒。</remarks>
     public IReadOnlyList<QueuedTrigger> ClearQueue()
-        => throw new NotImplementedException("P5.4: ClearQueue / 19 A.4");
+        => _loop.ClearQueue();
 
     /// <inheritdoc />
+    /// <remarks><b>纯转发</b>：快照当前 run、取消、等一次收口（带 <c>AbortTimeout</c>）都在 <see cref="AgentLoop.AbortAsync"/>；
+    /// 没有活跃 run 时它是合法的空报告，不是错误。</remarks>
     public Task<AbortResult> AbortAsync(AbortReason reason = AbortReason.Caller)
-        => throw new NotImplementedException("P5.4: AbortAsync / 19 A.4");
+        => _loop.AbortAsync(reason);
 
     /// <inheritdoc />
+    /// <remarks><b>纯转发</b>：查全五项（<c>Phase</c> / 压缩 / 重试 / 队列 / 隔离）与"<c>ct</c> 只取消等待"都在
+    /// <see cref="AgentLoop.WaitForIdleAsync"/>。</remarks>
     public Task WaitForIdleAsync(CancellationToken ct)
-        => throw new NotImplementedException("P5.4: WaitForIdleAsync / 19 A.4");
+        => _loop.WaitForIdleAsync(ct);
 
     // —— 工具集（19 A.4）——
 
@@ -279,8 +304,10 @@ public sealed class AgentSession : IAgentSession
         => throw new NotImplementedException("P5.5: SetModelScope / 19 A.4b");
 
     /// <inheritdoc />
+    /// <remarks><b>经 loop 的 <see cref="AgentLoop.SetQueuePolicy"/></b>（控制裁决，Task 8 移交）：不许直接写 <c>_loop.Queue.Policy</c>——
+    /// 那会把 <c>Status.QueuePolicy</c> 留成旧值。返回的是队列里实际生效的那份。</remarks>
     public QueuePolicy SetQueuePolicy(QueuePolicy policy)
-        => throw new NotImplementedException("P5.4: SetQueuePolicy / 19 A.4");
+        => _loop.SetQueuePolicy(policy);
 
     // —— 压缩与分支（19 A.4c）——
 
@@ -374,6 +401,11 @@ public sealed class AgentSession : IAgentSession
         => throw new NotImplementedException("P5.5: ModelCatalogAdmin / 19 A.5b");
 
     // —— 销毁（23 附二）——
+
+    /// <summary>关闭第 ① 步（spec §4.9）：标 closing、拒收新触发；<b>幂等</b>、不持门。一句话转给 <see cref="AgentLoop.BeginClosing"/>。</summary>
+    /// <remarks><b><c>internal</c> 是刻意的</b>（不进 55 个对外成员）：调用方是 <see cref="DisposeAsync"/> 与
+    /// <see cref="SessionHost"/> 的关闭路径（P5.4 Task 10）——mod 不自己关闸，关闸是销毁的前置。</remarks>
+    internal void BeginClosing() => _loop.BeginClosing();
 
     /// <summary>先 flush、再作废事件订阅，最后按装配倒序释放五个部件；<b>任何一步抛都不中断后续步骤</b>，走完再汇总上抛。</summary>
     /// <remarks>

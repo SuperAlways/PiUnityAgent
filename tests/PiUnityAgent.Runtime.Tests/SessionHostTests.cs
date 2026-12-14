@@ -1,8 +1,14 @@
 using System.Collections.Concurrent;
 using System.Reflection;
+using PiUnityAgent.Ai.Providers;
+using PiUnityAgent.Ai.Types;
 using PiUnityAgent.Runtime.Contracts;
+using PiUnityAgent.Runtime.Entries;
+using PiUnityAgent.Runtime.Facts;
 using PiUnityAgent.Runtime.Host;
 using PiUnityAgent.Runtime.Host.Assembly;
+using PiUnityAgent.Runtime.Types;
+using QueueMode = PiUnityAgent.Core.Agent.QueueMode;
 
 namespace PiUnityAgent.Runtime.Tests;
 
@@ -203,5 +209,283 @@ public sealed class SessionHostTests
         // 同一个 key、换成合法 options：重新装配，拿到非 null。
         Assert.NotNull(await h.GetOrCreateSessionAsync("k", null, default));
         Assert.Equal(1, h.LiveCount);
+    }
+
+    // —— P5.4 Task 9：AgentSession 的 13 个成员 + BeginClosing + IModelPort 注入 ——
+
+    // 模型端口经 internal 5 参 ctor 注入（生产 3 参 ctor 传 null，见 Production_ctor_has_no_model_port_and_run_fails_closed）。
+    // 每个用例都经 GetOrCreateSessionAsync 走完整装配链：装配 → AgentSession 转发 → AgentLoop。
+    private static SessionHost NewModelHost(FauxModelPort port, IFileStore? files = null, string world = "w1")
+        => new SessionHost(new TestHost(files), new PiSettings(), world, null, port);
+
+    private static FauxResponseStep[] Reply(string text)
+        => new[] { new FauxResponseStep.Response(Faux.AssistantMessage(text)) };
+
+    private const string SessionPath = "World_w1/sessions/k.jsonl";
+
+    /// <summary>生产 ctor 不接端口：装配链传 <c>null</c>，<c>RunAsync</c> 在 ④ fail-closed（spec §7.5 / §4.10）。</summary>
+    [Fact]
+    public async Task Production_ctor_has_no_model_port_and_run_fails_closed()
+    {
+        await using var h = NewHost();
+        var session = await h.GetOrCreateSessionAsync("k", null, default);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => session.RunAsync(new UserTrigger("hi"), CancellationToken.None));
+    }
+
+    /// <summary>T6：<c>Status</c> / <c>Messages</c> 是 <c>_loop.State</c> 的转发——跑一轮后 Status 有真值、Messages 3 条。</summary>
+    [Fact]
+    public async Task Status_and_Messages_come_from_the_loop()
+    {
+        var port = new FauxModelPort();
+        await using var h = NewModelHost(port);
+        var session = await h.GetOrCreateSessionAsync(
+            "k", new AgentSessionOptions("k", "你是药老", Array.Empty<ITool>()), default);
+
+        Assert.Equal(AgentPhase.Idle, session.Status.Phase);
+        Assert.Equal("k", session.Status.SessionKey);
+        Assert.Empty(session.Messages);
+
+        port.Faux.SetResponses(Reply("呵呵"));
+
+        await session.RunAsync(new UserTrigger("药老，在吗？"), CancellationToken.None);
+
+        Assert.Equal(AgentPhase.Idle, session.Status.Phase);
+        Assert.Equal(1, session.Status.TurnIndex);
+        Assert.Equal(Faux.DefaultModelId, session.Status.ModelName);
+        Assert.Equal(Faux.DefaultProvider, session.Status.ProviderName);
+        Assert.Equal(128_000, session.Status.ContextWindow);
+
+        var messages = session.Messages;
+        Assert.Equal(3, messages.Count);
+        Assert.IsType<SystemMessage>(messages[0]);
+        Assert.IsType<UserMessage>(messages[1]);
+        Assert.IsType<AssistantMessage>(messages[2]);
+    }
+
+    /// <summary>T8：<c>SessionId</c> 两次读相同，且等于落盘 header 的 Id（恢复语义：沿用 header.Id）。</summary>
+    [Fact]
+    public async Task SessionId_is_the_header_id()
+    {
+        var files = new MemoryFileStore();
+        var port = new FauxModelPort();
+        await using var h = NewModelHost(port, files);
+        var session = await h.GetOrCreateSessionAsync("k", null, default);
+
+        var before = session.SessionId;
+        Assert.False(string.IsNullOrEmpty(before));
+        Assert.Equal(before, session.SessionId);                   // 还没落盘也稳定
+
+        port.Faux.SetResponses(Reply("ok"));
+        await session.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+
+        Assert.Equal(before, session.SessionId);                   // 落盘之后仍是同一个 id
+        Assert.Equal(SessionPath, session.SessionFile);
+
+        var persisted = await new JsonlSessionStore(files, SessionPath).ReadAllAsync(CancellationToken.None);
+        var header = Assert.IsType<SessionHeader>(persisted[0]);
+        Assert.Equal(header.Id, session.SessionId);                // = 落盘 header 的 Id
+    }
+
+    /// <summary>T9：<c>DisplayName</c> 原样取 <c>options.DisplayName</c>；没给就是 null（<c>Minimal</c> 不补默认值）。</summary>
+    [Fact]
+    public async Task DisplayName_comes_from_options_and_is_null_by_default()
+    {
+        await using var h = NewModelHost(new FauxModelPort());
+
+        var named = await h.GetOrCreateSessionAsync(
+            "named",
+            new AgentSessionOptions("named", string.Empty, Array.Empty<ITool>()) { DisplayName = "药老" },
+            default);
+        Assert.Equal("药老", named.DisplayName);
+
+        var unnamed = await h.GetOrCreateSessionAsync("unnamed", null, default);
+        Assert.Null(unnamed.DisplayName);
+    }
+
+    /// <summary>T10 / T11：<c>GetQueued</c> 只读转发到队列快照；<c>ClearQueue</c> 经 loop 清空并刷新 <c>Status</c>。</summary>
+    [Fact]
+    public async Task GetQueued_and_ClearQueue_forward()
+    {
+        await using var h = NewModelHost(new FauxModelPort());
+        var session = await h.GetOrCreateSessionAsync("k", null, default);
+
+        Assert.Empty(session.GetQueued());
+
+        var steer = new UserTrigger("插一句");
+        var followUp = new UserTrigger("补一句");
+        Assert.Equal(EnqueueDisposition.Queued, session.EnqueueSteer(steer));
+        Assert.Equal(EnqueueDisposition.Queued, session.EnqueueFollowUp(followUp));
+
+        var queued = session.GetQueued();
+        Assert.Equal(2, queued.Count);
+        Assert.Same(steer, queued[0].Trigger);
+        Assert.Equal(QueueSlot.Steer, queued[0].Slot);
+        Assert.Same(followUp, queued[1].Trigger);
+        Assert.Equal(QueueSlot.FollowUp, queued[1].Slot);
+        Assert.NotEqual(0, queued[0].EnqueuedAtUtcTicks);
+        Assert.Equal(2, session.Status.PendingMessageCount);       // 入队同步 Status
+
+        var cleared = session.ClearQueue();                        // 有损版：返回并清空
+        Assert.Equal(2, cleared.Count);
+        Assert.Same(steer, cleared[0].Trigger);
+        Assert.Same(followUp, cleared[1].Trigger);
+        Assert.Empty(session.GetQueued());
+        Assert.Equal(0, session.Status.PendingMessageCount);       // 经 loop 的 RefreshQueueState：队列与 Status 同步
+    }
+
+    /// <summary>控制裁决（Task 8 移交）：<c>SetQueuePolicy</c> 经 loop 设策略并刷新 <c>Status.QueuePolicy</c>，返回生效值。</summary>
+    [Fact]
+    public async Task SetQueuePolicy_updates_status_and_returns_the_effective_value()
+    {
+        await using var h = NewModelHost(new FauxModelPort());
+        var session = await h.GetOrCreateSessionAsync("k", null, default);
+
+        // 默认照 pi：两条队列都是 OneAtATime
+        Assert.Equal(QueueMode.OneAtATime, session.Status.QueuePolicy.Steering);
+        Assert.Equal(QueueMode.OneAtATime, session.Status.QueuePolicy.FollowUp);
+
+        var policy = new QueuePolicy(QueueMode.All, QueueMode.OneAtATime);
+        var effective = session.SetQueuePolicy(policy);
+
+        Assert.Equal(policy, effective);
+        Assert.Equal(policy, session.Status.QueuePolicy);          // 不是只改 Queue.Policy 字段：Status 也刷新
+    }
+
+    /// <summary>控制裁决（Task 8 移交）：<c>ClearQueue</c> 必须走 loop 的刷新路径——不然 <c>WaitForIdleAsync</c> 的等待者永远醒不来。</summary>
+    [Fact]
+    public async Task ClearQueue_wakes_a_waiting_WaitForIdle()
+    {
+        await using var h = NewModelHost(new FauxModelPort());
+        var session = await h.GetOrCreateSessionAsync("k", null, default);
+
+        session.EnqueueSteer(new UserTrigger("排着"));
+        var waiting = session.WaitForIdleAsync(CancellationToken.None);
+        Assert.False(waiting.IsCompleted);                         // 队列非空 → 不算空闲（§4.8 五项）
+
+        session.ClearQueue();
+
+        var finished = await Task.WhenAny(waiting, Task.Delay(TimeSpan.FromSeconds(5)));
+        Assert.Same(waiting, finished);                            // 叫醒等待者重查五项
+        await waiting;
+    }
+
+    /// <summary>T21：<c>BeginClosing</c> 转给 loop 后 <c>Enqueue*</c> 返回 <c>Rejected</c>、<c>RunAsync</c> 抛（§4.11）。</summary>
+    [Fact]
+    public async Task Enqueue_after_BeginClosing_is_rejected()
+    {
+        await using var h = NewModelHost(new FauxModelPort());
+        var session = (AgentSession)await h.GetOrCreateSessionAsync("k", null, default);
+
+        session.BeginClosing();
+        session.BeginClosing();                                    // 幂等：重复调不抛
+
+        Assert.Equal(EnqueueDisposition.Rejected, session.EnqueueSteer(new UserTrigger("迟到的 steer")));
+        Assert.Equal(EnqueueDisposition.Rejected, session.EnqueueFollowUp(new UserTrigger("迟到的 follow-up")));
+        Assert.Empty(session.GetQueued());
+        Assert.Equal(0, session.Status.PendingMessageCount);
+
+        // 关闸不是"只拒收"：RunAsync 也抛（BeginClosing 真的转给了 AgentLoop）
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => session.RunAsync(new UserTrigger("迟到的 run"), CancellationToken.None));
+    }
+
+    /// <summary>端到端第一次：<c>GetOrCreateSessionAsync</c>（宿主注入 store + models）→ <c>RunAsync</c> → entries。</summary>
+    [Fact]
+    public async Task Run_through_the_session_completes()
+    {
+        var files = new MemoryFileStore();
+        var port = new FauxModelPort();
+        await using var h = NewModelHost(port, files);
+        port.Faux.SetResponses(Reply("呵呵，小友来了"));
+
+        var session = await h.GetOrCreateSessionAsync(
+            "yaolao/chat",
+            new AgentSessionOptions("yaolao/chat", "你是药老", Array.Empty<ITool>()),
+            default);
+
+        var result = await session.RunAsync(new UserTrigger("药老，在吗？"), CancellationToken.None);
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        Assert.Equal("呵呵，小友来了", result.FinalText);
+        Assert.Equal(Faux.DefaultModelId, session.Status.LastUsedModel);
+        Assert.Equal("World_w1/sessions/yaolao_chat.jsonl", session.SessionFile);   // 宿主注入的 store 落了盘
+
+        var entries = session.GetRecentEntries(50, new[] { EntryKind.Message }).OfType<MessageEntry>().ToArray();
+        Assert.Equal(2, entries.Length);                           // 一问一答各落一条 MessageEntry
+        Assert.Equal("user", entries[0].Message.Role);
+        Assert.Equal("assistant", entries[1].Message.Role);
+        Assert.Equal(entries[0].Id, entries[1].ParentId);          // 父链对：assistant 挂在 user 下面
+    }
+
+    /// <summary>spec §4.4 第 11 行 / §8-1：<c>WorldGeneration</c> 在 P5.4 <b>恒 0</b>（无生产者，P5.9 才写）——不许顺手写脏。</summary>
+    [Fact]
+    public async Task Status_WorldGeneration_is_zero_and_documented()
+    {
+        var port = new FauxModelPort();
+        await using var h = NewModelHost(port);
+        var session = await h.GetOrCreateSessionAsync("k", null, default);
+
+        Assert.Equal(0, session.Status.WorldGeneration);           // 跑之前
+
+        port.Faux.SetResponses(Reply("ok"));
+        await session.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+
+        Assert.Equal(0, session.Status.WorldGeneration);           // 跑完一轮仍是 0
+    }
+
+    /// <summary>T23：<c>GetCurrentPartialAsync</c> 转发 <c>State.Partial</c>——慢流中非 null，run 之后 null。</summary>
+    [Fact]
+    public async Task GetCurrentPartialAsync_sees_the_streaming_partial_and_null_after()
+    {
+        var port = new FauxModelPort(new FauxProvider(new FauxProviderOptions
+        {
+            TokensPerSecond = 100,
+            MinTokenSize = 1,
+            MaxTokenSize = 1,
+        }));
+        await using var h = NewModelHost(port);
+        port.Faux.SetResponses(Reply(new string('a', 60)));
+
+        var session = await h.GetOrCreateSessionAsync("k", null, default);
+        var run = session.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+
+        // 轮询到第一段非空文本（TextStart 的空 partial 不算）：慢流每块之间有真实延迟，轮询能稳稳抓到。
+        AssistantMessage? seen = null;
+        while (!run.IsCompleted && seen is null)
+        {
+            if (await session.GetCurrentPartialAsync(CancellationToken.None) is AssistantMessage current
+                && current.Content.OfType<TextContent>().Any(t => t.Text.Length > 0))
+            {
+                seen = current;
+                break;
+            }
+
+            await Task.Delay(5);
+        }
+
+        var result = await run;
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        Assert.NotNull(seen);
+        Assert.Null(await session.GetCurrentPartialAsync(CancellationToken.None));
+    }
+
+    /// <summary><c>AbortAsync</c> / <c>WaitForIdleAsync</c> 转发到 loop：空闲时 abort 返回"没停到 run"，wait 立即返回。</summary>
+    [Fact]
+    public async Task Abort_and_WaitForIdle_forward_to_the_loop()
+    {
+        await using var h = NewModelHost(new FauxModelPort());
+        var session = await h.GetOrCreateSessionAsync("k", null, default);
+
+        var abort = await session.AbortAsync();
+
+        Assert.False(abort.StoppedRun);                            // 没有活跃 run：不抛、立即返回（§4.7 ①）
+        Assert.Equal(0, abort.WaitedMs);
+
+        var waiting = session.WaitForIdleAsync(CancellationToken.None);
+        Assert.True(waiting.IsCompleted);                          // 空闲 → 直接返回（§4.8）
+        await waiting;
     }
 }

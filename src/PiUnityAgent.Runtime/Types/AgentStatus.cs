@@ -51,6 +51,7 @@ public sealed record AgentStatus
     /// <summary>业务键（D-256：是 string，不是类型）。24-b 的 <c>required</c> → <c>init</c> + 非空默认。</summary>
     public string SessionKey { get; init; } = string.Empty;
     /// <summary>太吾世界代数（存档世代的单调计数）。</summary>
+    /// <remarks>P5.4：<b>恒 0</b>——没有生产者（spec §4.4 第 11 行 / §8-1），P5.9 才写；本阶段不许顺手写脏。</remarks>
     public long WorldGeneration { get; init; }
 
     // —— 模型与配置（C 面）——
