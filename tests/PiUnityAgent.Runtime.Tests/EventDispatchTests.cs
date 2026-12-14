@@ -199,8 +199,9 @@ public sealed class EventDispatchTests
     }
 
     // T14：同一个委托注册两次 = 两个独立订阅，退订按**实例身份**、不按委托相等。
-    // 退订的是**后注册**的那个：按委托相等实现（FindIndex(x => x.Listener == sub.Listener)）删掉的是**先注册**的
-    // → 下面「Kind 序列」那条会红（会把 ToolEnded 收两次、TurnStarted 收一次）。
+    // 退订的是**后注册**的那个：按委托相等实现（`Remove(First(s => s.Listener == listener))`）删掉的是**先注册**的
+    // → 下面「Kind 序列」那条会红。**不写死红成什么样**（实测取决于 Remove/First 的匹配方向），
+    // 只钉「剩下的是第一个」这个不变量。
     [Fact]
     public void The_same_listener_registered_twice_is_two_independent_subscriptions()
     {
