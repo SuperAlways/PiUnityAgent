@@ -14,23 +14,26 @@ using PiUnityAgent.Runtime.Types;
 namespace PiUnityAgent.Runtime.Host;
 
 // 第 ⑦ 步的收口对象（18 §二 L86-119 / spec §4.3）：六步装配完，mod 只能看到这一个 public 类型。
-// P5.1 只交付"能构造"：54 个成员一句 throw，1 个成员（DisposeAsync）真释放。
+// P5.1 交付形状（55 个成员一句 throw + DisposeAsync 真释放）；P5.2 把事实层的 7 个成员接上 SessionFacts——
+// 它们此后是真实的读面 / 写面（一句话转发，本类不做判断），剩下的 47 个仍是带阶段号的 throw。
 // 每个 throw 的 message 形如 "P5.4: RunAsync / 19 A.4"——阶段号取自 39 的归属表（spec §4.3 明写"x 是该成员在 39 里的
-// 归属阶段"），斜杠后是文档坐标，给 P5.2–P5.8 的 implementer 当入口索引。
-// 每个成员体只有一句 throw：不留待办标记、不返回默认值、不写空实现（反目标 §2.3——"看起来能跑"比"明确没写"贵得多）。
+// 归属阶段"），斜杠后是文档坐标，给 P5.3–P5.8 的 implementer 当入口索引。
+// 每个未接线的成员体只有一句 throw：不留待办标记、不返回默认值、不写空实现（反目标 §2.3——"看起来能跑"比"明确没写"贵得多）。
 
 /// <summary>会话的对外对象（<c>19</c> A.9b / <c>18</c> §二 第 ⑦ 步，<b>55 个成员</b>）。</summary>
 /// <remarks>
-/// <para><b>P5.1 的空壳</b>：55 个成员里 54 个 <c>throw new NotImplementedException("P5.x: ...")</c>，
-/// 唯一有真实行为的是 <see cref="DisposeAsync"/>（按装配倒序释放五个部件）。它是"<b>能构造</b>的收口对象"，
-/// 不是能跑的会话——<c>RunAsync</c> 要到 P5.4 才通。</para>
-/// <para><b>message 里的阶段号是契约，不是注释</b>（spec §4.3）：P5.2–P5.8 的 implementer 靠它分清"这里还没轮到"
+/// <para><b>P5.2 的接线面</b>：<see cref="SessionFile"/> / <see cref="SessionName"/> / <see cref="GetHistoryAsync"/> /
+/// <see cref="GetRecentEntries"/> / <see cref="GetForkPointsAsync"/> / <see cref="SetSessionName"/> /
+/// <see cref="ExportJsonlAsync"/> 七个成员一句话转发到 <see cref="SessionFacts"/>——本类不判断、不缓存、不换算，
+/// 事实的真相只有一处。<see cref="DisposeAsync"/> 先 flush 再倒序释放。<b>其余 47 个仍 <c>throw</c></b>，
+/// 含 <see cref="SessionId"/>（归 P5.4）——<c>RunAsync</c> 要到 P5.4 才通。</para>
+/// <para><b>message 里的阶段号是契约，不是注释</b>（spec §4.3）：P5.3–P5.8 的 implementer 靠它分清"这里还没轮到"
 /// 与"这里写错了"。裸的 <see cref="NotImplementedException"/> 会被当成 bug 修，带阶段号的会被当成进度。</para>
 /// <para><b>构造函数 <c>internal</c></b>（spec §7.3）：<c>public</c> 类不给 mod 开构造口——mod 只能经
 /// <see cref="ISessionHost"/> 拿实例。装配的七个入参这一阶段还是"猜的形状"，一公开就成了要记账的契约；
 /// 而 <c>internal</c> 构造函数配 <c>public</c> 类不触发 CS0051，正好是"外部看得见类型、看不见入口"。</para>
 /// <para><b>本类只声明这 55 个成员</b>：多一个 public 成员就多一条冻结的对外承诺（<c>19</c> A.9b 的账只能在
-/// P5.2–P5.8 里逐个还，不许在收口对象上开旁路）。两个 <c>internal</c> 属性不进 public 面，也不算在这 55 个里。</para>
+/// P5.2–P5.8 里逐个还，不许在收口对象上开旁路）。三个 <c>internal</c> 属性不进 public 面，也不算在这 55 个里。</para>
 /// </remarks>
 public sealed class AgentSession : IAgentSession
 {
@@ -72,6 +75,15 @@ public sealed class AgentSession : IAgentSession
     /// <remarks>存的是<b>传进来那一个引用</b>，不是拷贝——options 是 <c>init</c> 属性的不可变 record，回读必须同源。</remarks>
     internal AgentSessionOptions Options { get; }
 
+    /// <summary>事实底座（第 ② 步的 <see cref="SessionFacts"/>）：本类不复制它的任何状态。</summary>
+    /// <remarks>
+    /// <para><b>不算 55 个对外成员</b>：<c>internal</c> 不进 public 面，同 <see cref="Key"/> / <see cref="Options"/> 的口径。</para>
+    /// <para><b>谁在用</b>：<c>SessionHost</c> 的关闭五步——第 ③ 步要 flush（<see cref="SessionFacts.FlushAsync"/>）、
+    /// <see cref="SessionHost.DeleteAsync"/> 要拿 <see cref="SessionFacts.Store"/> 删文件。那七个 public 成员只暴露
+    /// 事实的<b>投影</b>，flush 与删文件不属于任何公开面，所以只能走这个内部口。</para>
+    /// </remarks>
+    internal SessionFacts Facts => _facts;
+
     // —— 快照 · 每帧一个引用（19 A.3）——
 
     /// <inheritdoc />
@@ -86,10 +98,15 @@ public sealed class AgentSession : IAgentSession
     public string SessionId => throw new NotImplementedException("P5.4: SessionId / 19 A.3");
 
     /// <inheritdoc />
-    public string? SessionFile => throw new NotImplementedException("P5.2: SessionFile / 19 A.3");
+    /// <remarks><b>纯转发</b>：懒创建与"内存 store 恒 null"两条判定都在 <see cref="SessionFacts.SessionFile"/>，本类不复制。
+    /// 不必在这里碰 <c>store.Exists</c>（裁决 9）——那个属性一生只该被问一次，问的人也不是本类。</remarks>
+    public string? SessionFile => _facts.SessionFile;
 
     /// <inheritdoc />
-    public string? SessionName => throw new NotImplementedException("P5.2: SessionName / 19 A.3");
+    /// <remarks><b>三级兜底的第一级</b>（<c>SessionName ?? DisplayName ?? Key 末段</c>，spec §4.6）：后两级由消费方拼，
+    /// 本成员只给文件里最后一条 <c>SessionInfo</c> 的名字（<see cref="SessionFacts.SessionName"/>）。
+    /// 把兜底拼进来就等于让"没名字"与"名字正好等于显示名"在调用方看起来一样。</remarks>
+    public string? SessionName => _facts.SessionName;
 
     /// <inheritdoc />
     public string? DisplayName => throw new NotImplementedException("P5.4: DisplayName / 19 A.3");
@@ -106,12 +123,16 @@ public sealed class AgentSession : IAgentSession
         => throw new NotImplementedException("P5.5: ListAvailableModelsAsync / 19 A.3");
 
     /// <inheritdoc />
+    /// <remarks><b>纯转发</b>（spec §4.6）：翻的是<b>当前分支</b>、游标不含自己、末页 <c>NextCursor == null</c>
+    /// ——三条都在 <see cref="SessionFacts.HistoryAsync"/>，本类只交参数。</remarks>
     public Task<HistoryPage> GetHistoryAsync(HistoryQuery q, CancellationToken ct)
-        => throw new NotImplementedException("P5.2: GetHistoryAsync / 19 A.3");
+        => _facts.HistoryAsync(q, ct);
 
     /// <inheritdoc />
+    /// <remarks><b>纯转发</b>：<c>max &lt;= 0</c> → 空、<c>kinds == null</c> → 除 <c>Custom</c> 外全部，
+    /// 两条口径都在 <see cref="SessionFacts.Tail"/>（<c>19</c> v5.32 收口）——在这里再写一遍就是两处真相。</remarks>
     public IReadOnlyList<SessionEntry> GetRecentEntries(int max = 50, IReadOnlyCollection<EntryKind>? kinds = null)
-        => throw new NotImplementedException("P5.2: GetRecentEntries / 19 A.3");
+        => _facts.Tail(max, kinds);
 
     /// <inheritdoc />
     public Task<ResourceCatalog> GetResourceCatalogAsync(CancellationToken ct)
@@ -122,8 +143,13 @@ public sealed class AgentSession : IAgentSession
         => throw new NotImplementedException("P5.5: GetToolCatalogAsync / 19 A.3");
 
     /// <inheritdoc />
+    /// <remarks><b>纯内存读</b>（<see cref="SessionFacts.ForkPoints"/> 不碰 IO）：<paramref name="ct"/> 在门口检查一次，
+    /// 其余没有可取消的等待——与 <see cref="SessionFacts.HistoryAsync"/> 的开头同口径。</remarks>
     public Task<IReadOnlyList<ForkPoint>> GetForkPointsAsync(CancellationToken ct)
-        => throw new NotImplementedException("P5.2: GetForkPointsAsync / 19 A.3");
+    {
+        ct.ThrowIfCancellationRequested();
+        return Task.FromResult(_facts.ForkPoints());
+    }
 
     /// <inheritdoc />
     public Task<SessionStats> GetSessionStatsAsync(CancellationToken ct)
@@ -263,8 +289,9 @@ public sealed class AgentSession : IAgentSession
         => throw new NotImplementedException("P5.8: AbortRetryAsync / 19 A.4d");
 
     /// <inheritdoc />
-    public void SetSessionName(string name)
-        => throw new NotImplementedException("P5.2: SetSessionName / 19 A.4d");
+    /// <remarks><b>纯转发</b>：本成员是同步的（<c>19</c> L624 冻结），所以只入队、不 await IO——
+    /// "先更索引、后落盘"与"文件没建时进 <c>_pendingSetup</c>"两条都在 <see cref="SessionFacts.SetSessionName"/>。</remarks>
+    public void SetSessionName(string name) => _facts.SetSessionName(name);
 
     // —— 缓存预热（19 A.4e2）——
 
@@ -295,8 +322,10 @@ public sealed class AgentSession : IAgentSession
     // —— 导出、诊断、隔离（19 A.5 / 23 §七）——
 
     /// <inheritdoc />
+    /// <remarks><b>纯转发</b>：只导<b>当前分支</b>与"拒写回源文件"两条（Ruling 11）都在
+    /// <see cref="SessionFacts.ExportAsync"/>；"要求空闲"的判定归 P5.4（<c>RunAsync</c> 现在还是 throw，天然空闲）。</remarks>
     public Task<string> ExportJsonlAsync(string? outputPath, CancellationToken ct)
-        => throw new NotImplementedException("P5.2: ExportJsonlAsync / 19 A.5");
+        => _facts.ExportAsync(outputPath, ct);
 
     /// <inheritdoc />
     public Task<Diagnostics> BuildDiagnosticsAsync(CancellationToken ct)
@@ -317,20 +346,29 @@ public sealed class AgentSession : IAgentSession
 
     // —— 销毁（23 附二）——
 
-    /// <summary>按装配倒序释放五个部件（<b>本类唯一有真实行为的成员</b>）。</summary>
+    /// <summary>先 flush，再按装配倒序释放五个部件。</summary>
     /// <remarks>
+    /// <para><b>flush 在最前</b>（spec §5 表第 5 行）：<see cref="SessionFacts.Dispose"/> 是同步的、<b>不 await 任何东西</b>
+    /// （它只放引用），所以"等完在飞的写"只能由这里先做。顺序反了就是丢最后几条——一份会话最后写的那条
+    /// <c>session_info</c> / 消息正好是玩家最想保住的。<c>CancellationToken.None</c>：销毁不设取消窗口，
+    /// 半截的 flush 与没 flush 一样糟。</para>
     /// <para><b>倒序，不是正序</b>：装配是 facts → context → tools → loop → extensions（依赖在下），
     /// 拆的时候先摘挂在别人身上的（extensions 挂着 facts/context/tools），最后才拆被挂的 facts。
     /// 正序拆会让扩展在 <c>Dispose</c> 里摸到已经 <c>null</c> 的聚合——P5.7 起这就是 bug。</para>
-    /// <para><b>重复调用直接返回</b>：<c>_disposed</c> 先置位再拆，所以第二次进来既不解引用也不重拆。
+    /// <para><b>重复调用直接返回</b>：<c>_disposed</c> 先置位再 flush / 拆，所以第二次进来既不再 flush 也不重拆。
     /// 五个部件的 <c>Dispose</c> 本身也幂等（P5.1 空壳的约定），但本类不靠它们兜底。</para>
+    /// <para><b>flush 抛了不继续拆</b>：异常原样上抛（调用方要知道"没刷下去"），部件留给下一次调用——但
+    /// <c>_disposed</c> 已置位，所以下一次只会直接返回。这是有意的：失败语义是"这条会话没关干净"，
+    /// 而不是"再 flush 一次碰运气"（写失败通常不是瞬时的）。</para>
     /// <para><b>两个接口要求合并成一个实现</b>：<see cref="IAgentSessionAdmin.DisposeAsync"/> 与
     /// <see cref="IAsyncDisposable.DisposeAsync"/> 签名相同（<c>ValueTask DisposeAsync()</c>），C# 只要求一个实现。</para>
     /// </remarks>
-    public ValueTask DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
-        if (_disposed) return default;
+        if (_disposed) return;
         _disposed = true;
+
+        await _facts.FlushAsync(CancellationToken.None).ConfigureAwait(false);
 
         // 1 extensions（挂着 facts / context / tools）→ 2 loop（挂着它们 + host）→ 3 tools → 4 context → 5 facts。
         _extensions.Dispose();
@@ -338,7 +376,5 @@ public sealed class AgentSession : IAgentSession
         _tools.Dispose();
         _context.Dispose();
         _facts.Dispose();
-
-        return default;
     }
 }

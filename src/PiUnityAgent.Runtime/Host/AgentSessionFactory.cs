@@ -12,6 +12,7 @@ namespace PiUnityAgent.Runtime.Host;
 // guards 挂在工具执行点上（必须在 tools 之后、loop 之前）；Loop 依赖前四个；扩展在 tools / context 之后、
 // 收口之前注册——早一步它没有可挂的聚合，晚一步收口对象已经算过初始工具表。
 // 本阶段（P5.1）五个部件都是空壳，所以"装对了"唯一可观测的证据就是 AssemblyTrace 里八个名字的顺序。
+// P5.2 起第 ② 步多了一件事：store 里有文件就整份读回来（LoadFrom），于是这一步第一次真的碰盘。
 
 /// <summary>六步装配（<c>18</c> §二 L86-119 / P5.1 spec §4.2）：<b>P5.1 唯一有逻辑的地方</b>。</summary>
 /// <remarks>
@@ -34,16 +35,20 @@ internal static class AgentSessionFactory
 {
     /// <summary>按 <c>18</c> §二 的顺序造出会话；失败时把已造的件倒序释放。</summary>
     /// <remarks>
-    /// <para><b>不标 <c>async</c></b>：本阶段没有一个可 <c>await</c> 的点——扩展注册（唯一要 <c>await</c> 的一步）
-    /// 要等 P5.7 的 <c>IExtensionHost</c>，现在非空就抛。标 <c>async</c> 而不 <c>await</c> 是 CS1998，
-    /// 会破坏"build 0 警告"；空 <c>await</c> 又是假动作。P5.7 接上注册循环时改两处：签名加 <c>async</c>、
-    /// 末尾 <c>Task.FromResult(agent)</c> 变 <c>return agent;</c>。</para>
-    /// <para><b><paramref name="ct"/> 在开工前检查一次</b>：装配本身不可取消（全是同步构造），但调用方的取消意图
+    /// <para><b>标 <c>async</c>：第 ② 步要读盘</b>（P5.2）。恢复一份已有会话 = <c>store.ReadAllAsync</c> 一次 IO，
+    /// 本来就是 async 的一步。<b>P5.1 的注释写的是"P5.7 才 async 化"</b>——那时唯一的 await 点是扩展注册；
+    /// P5.2 的 <c>LoadFrom</c> 把这一刻提前了，所以签名从现在起就是 async（<c>internal</c>，签名变更已 review）。</para>
+    /// <para><b><paramref name="worldId"/> 只有 <c>SessionHost</c> 有</b>：header 的 <c>WorldId</c> 字段要它（<c>20</c> §1.1），
+    /// 而工厂只拿得到 <c>options</c> / <c>host</c>——路径与档名都由容器算，工厂不猜。</para>
+    /// <para><b><paramref name="ct"/> 在开工前检查一次</b>：装配本身不可取消（除了第 ② 步的读盘），但调用方的取消意图
     /// 应该在造对象<b>之前</b>生效——造到一半再取消，只能白造五个件再拆掉。</para>
+    /// <para><b>失败仍是"倒序释放已造的件"</b>：<c>finally</c> 里的语义与 async 化之前逐字一致——
+    /// <c>handedOff</c> 只在 <see cref="AgentSession"/> 构造成功之后才置位（那一行之前任何一步抛，五个件都还在工厂手里）。</para>
     /// </remarks>
-    internal static Task<IAgentSession> BuildAsync(
+    internal static async Task<IAgentSession> BuildAsync(
         string key,
         AgentSessionOptions options,
+        string worldId,
         IPiUnityHost host,
         AssemblyTrace? trace,
         CancellationToken ct)
@@ -57,16 +62,22 @@ internal static class AgentSessionFactory
         try
         {
             // "store" —— 18 §二 第 ① 步：只解析 options.Store，不 new。
-            // JsonlSessionStore 是 P5.2 的产物（D-043 seam），P5.1 只让"没有 store"成为合法状态。
+            // JsonlSessionStore 是 P5.2 的产物（D-043 seam），由 SessionHost 注入；直接调工厂的测试仍可传 null
+            // ——"没有 store"是合法状态（会话不落盘）。
             trace?.Step("store");
             var store = options.Store;
 
-            // "session" —— 18 §二 第 ② 步：Session.Create(store, worldId, key, files)。
-            // worldId 这里先给空串：工厂还拿不到它（只有 SessionHost 有），Task 6 会把真值加进签名一起传下来。
+            // "session" —— 18 §二 第 ② 步：SessionFacts.Create(store, worldId, key, files)。
             // 第 4 个参数是导出用的 IFileStore（ISessionStore 的 6 个成员里没有整份写），工厂手里正好有 host.Files。
             trace?.Step("session");
-            var facts = SessionFacts.Create(store, string.Empty, key, host.Files);
+            var facts = SessionFacts.Create(store, worldId, key, host.Files);
             created.Add(facts);
+
+            // 恢复：文件在就先整份读出来（ReadAllAsync 的第 0 个元素是 header，LoadFrom 自己取它的 Id）。
+            // Exists 只在这里问一次（裁决 9 只禁 SessionFacts 内部调它）——懒创建之后"文件在不在"由
+            // SessionFacts 的 _headerWritten 自己记，不再问盘。
+            if (options.Store is { Exists: true })
+                facts.LoadFrom(await options.Store.ReadAllAsync(ct).ConfigureAwait(false));
 
             // "context" —— 18 §二 第 ③ 步：Context 依赖 Session。
             trace?.Step("context");
@@ -107,7 +118,7 @@ internal static class AgentSessionFactory
 
             // 所有权移交：这五件此后由 agent.DisposeAsync 倒序释放，工厂的 finally 不再碰。
             handedOff = true;
-            return Task.FromResult<IAgentSession>(agent);
+            return agent;
         }
         finally
         {

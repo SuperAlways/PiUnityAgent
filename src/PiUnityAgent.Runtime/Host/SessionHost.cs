@@ -3,12 +3,14 @@ using System.Collections.Concurrent;
 using System.Threading;
 using System.Threading.Tasks;
 using PiUnityAgent.Runtime.Contracts;
+using PiUnityAgent.Runtime.Facts;
 using PiUnityAgent.Runtime.Host.Assembly;
 
 namespace PiUnityAgent.Runtime.Host;
 
 // ISessionHost 的唯一实现（18 §ISessionHost / spec §4.1）：_live 容器 + 换档五步 + 全关 + 单删。
-// 本阶段（P5.1）唯一有真实行为的类——容器逻辑不依赖任何部件的行为（会话本身 55 成员全 throw）。
+// 本阶段（P5.1）唯一有真实行为的类；P5.2 起它还负责三件接线：给每个会话注入 store（路径 = World_<worldId> +
+// sanitize(key)）、关闭时对每个会话真 flush、单删时真删文件。会话自身仍有一批成员带阶段号 throw。
 // 唯一有并发语义的地方：五步换档与 GetOrCreate 必须串行，否则换档窗口里来的 GetOrCreate 会拿到旧档的会话
 // （新会话带着旧档的 store 进新档：串档且不报错，17 §二之三 10 / ledger Ruling 1）。
 
@@ -19,9 +21,9 @@ namespace PiUnityAgent.Runtime.Host;
 /// <para><b>五个成员共用一把门</b>（<c>SemaphoreSlim(1,1)</c>）：<see cref="GetOrCreateSessionAsync"/> 也<b>全程持门</b>，
 /// 不做"快路径在门外 + 门内再查一次"的双重检查——换档的第一步到第五步之间 <c>_live</c> 里还留着旧档的 key，
 /// 门外的快路径会直接返回旧对象（新会话带着旧档的 store 进新档：串档且不报错，P5.1 ledger Ruling 1）。
-/// <b>注意本阶段的 T12 测不出这件事</b>：空壳 <c>DisposeAsync</c> 同步完成，换档没有真 <c>await</c> 点，
-/// 顺序调用的测试造不出 in-flight 窗口（门外快路径的变异体 9/9 全绿，实测）。<b>代价</b>：<c>GetOrCreate</c> 被串行化；
-/// 它一次调用背后是读盘或造七个对象，本阶段不是热路径。</para>
+/// <b>注意顺序调用的 T12 测不出这件事</b>：换档里可能真的 <c>await</c> 的只有 ③ 的 flush（P5.2 接线），
+/// 而它在内存 store 上同步完成，所以顺序调用的测试仍造不出 in-flight 窗口（门外快路径的变异体 9/9 全绿，实测）。
+/// <b>代价</b>：<c>GetOrCreate</c> 被串行化；它一次调用背后是读盘或造七个对象，本阶段不是热路径。</para>
 /// <para><b>这道门由 T12 的真并发版兜住</b>：测试用反射把 <c>_live</c> 里那个 Lazy 换成一个<b>不会自己完成</b>的
 /// <c>TaskCompletionSource</c>，换档于是真的停在 ④，此时 <c>GetOrCreate</c> 必须排队。删门 / 加门外快路径都会让那条
 /// 测试变红（两者都实测过）。反射只在测试侧——生产代码没有为测试开任何钩子。</para>
@@ -87,11 +89,13 @@ public sealed class SessionHost : ISessionHost
     /// <remarks>
     /// <para><b>五步（spec §4.1）</b>：① 标记 closing → ② Abort → ③ flush → ④ 逐个 <c>DisposeAsync</c> → ⑤ 移出 <c>_live</c>；
     /// <b>然后</b>才改 <see cref="WorldId"/>。旧档的文件<b>不删</b>（读另一个存档不改写上一个）。</para>
-    /// <para><b>①②③ 只记 trace、不调任何成员</b>（spec §4.1 / §7.6）：<see cref="IAgentSession.AbortAsync"/> 这一阶段
-    /// <c>throw</c>（P5.4），<c>ISessionStore</c> 的 flush 成员 P5.2 才刚有、接线还没到（P5.2 后半）。调了它们，T4/T5 必红。
-    /// 五步里<b>只有 ④ 真的做事</b>；"旧会话真的被 abort 过"要到 P5.4 才有意义，本阶段断的是顺序与最终状态。</para>
-    /// <para><b><paramref name="ct"/> 只用在门外的等待上</b>：五步不可拆（拆到一半就串档），所以一旦开始就不再取消；
-    /// 取消意图必须在动 <c>_live</c> 之前生效。</para>
+    /// <para><b>③ 是真的 flush（P5.2）</b>：<see cref="CloseLiveAsync"/> 对每个 live session 先
+    /// <see cref="SessionFacts.FlushAsync"/> 再 <c>DisposeAsync</c>；<b>①② 仍只记 trace</b>（spec §4.1 / §7.6）——
+    /// <see cref="IAgentSession.AbortAsync"/> 这一阶段 <c>throw</c>（P5.4），调了 T4/T5 必红。
+    /// "旧会话真的被 abort 过"要到 P5.4 才有意义，本阶段断的是顺序与最终状态。</para>
+    /// <para><b><paramref name="ct"/> 用在两处</b>：门外的等待，以及 ③ 的 flush（每个会话各一次）。五步本身不可拆
+    /// （拆到一半就串档），所以 ④ 的 <c>DisposeAsync</c> 不再接受取消；取消意图必须在动 <c>_live</c> 之前、
+    /// 或最晚在"写还没推下去"的那一刻生效。</para>
     /// </remarks>
     public async Task SetWorldAsync(string worldId, CancellationToken ct)
     {
@@ -101,7 +105,7 @@ public sealed class SessionHost : ISessionHost
         try
         {
             ThrowIfDisposed();
-            await CloseLiveAsync().ConfigureAwait(false);
+            await CloseLiveAsync(ct).ConfigureAwait(false);
 
             // 第 ⑤ 步之后才改档：反了就是"新档的会话还没关、旧档的文件已经换了根"。
             // ⚠️ 这一行必须在五步之后：提到前面会让旧档的会话在关闭时读到新档（P5.1 无自动断言，spec §9.3 的人工项）
@@ -123,11 +127,15 @@ public sealed class SessionHost : ISessionHost
     /// <see cref="AgentSessionOptions.Minimal"/>，本类不知道"最小"长什么样。归一化在<b>建条目时</b>做，所以同一个 key 的
     /// 后来者不管传什么 options 都拿到第一次那份（同 key 同对象的必然结果）。</para>
     /// <para><b>装配失败不留条目</b>：<see cref="Lazy{T}"/> 会把工厂抛的异常<b>永久缓存</b>，而
-    /// <see cref="AgentSessionFactory.BuildAsync"/> 又是同步抛（<c>ct.ThrowIfCancellationRequested</c> / P5.1 对非空
-    /// <see cref="AgentSessionOptions.Extensions"/> 的显式拒绝）。条目留在 <c>_live</c> 里就等于这个 key 永久死了：
+    /// <see cref="AgentSessionFactory.BuildAsync"/> 的失败（<c>ct.ThrowIfCancellationRequested</c> / 非空
+    /// <see cref="AgentSessionOptions.Extensions"/> 的显式拒绝 / 恢复时 header 坏了）现在<b>经由返回的 Task 上抛</b>
+    /// （P5.2 起它是 async 的：读盘那一步不可能同步抛）。Lazy 缓存的是一颗 faulted task，效果与同步抛一样。
+    /// 条目留在 <c>_live</c> 里就等于这个 key 永久死了：
     /// 后来者不管传什么 options 都拿到第一次那个异常，<see cref="DeleteAsync"/>（先 <c>await entry.Value</c>）、
     /// <see cref="CloseAllAsync"/>、<see cref="DisposeAsync"/> 全跟着抛，容器永远到不了 disposed。所以失败即摘条，
     /// 下一次调用重新装配。异常<b>原样上抛</b>——换一个类型会盖掉"哪一步坏的"。</para>
+    /// <para><b>store 在归一化之后注入</b>（spec §4.9）：<c>normalized with { Store = ... }</c> 只补空的，
+    /// 调用方自己给的 store 原样尊重。<c>JsonlSessionStore.Sanitize(key)</c> 是路径里唯一需要转义的一段。</para>
     /// </remarks>
     /// <exception cref="ObjectDisposedException">容器已销毁（T7）。</exception>
     public async Task<IAgentSession> GetOrCreateSessionAsync(
@@ -141,12 +149,23 @@ public sealed class SessionHost : ISessionHost
             ThrowIfDisposed();
 
             var normalized = options ?? AgentSessionOptions.Minimal(key);
+
+            // store 由容器注入（spec §4.9 / D-043 seam）：路径要 worldId + host.Files，两样都在容器手里，
+            // 工厂没有。归一化之后再铺一层——调用方自己带了 store（测试的注入、别的实现）就原样尊重，不覆盖。
+            var opts = normalized with
+            {
+                Store = normalized.Store ?? new JsonlSessionStore(
+                    _host.Files, $"World_{_worldId}/sessions/{JsonlSessionStore.Sanitize(key)}.jsonl"),
+            };
+
             // ExecutionAndPublication 是 Lazy 的默认模式，写出来是为了钉住"只初始化一次"：
             // 换成 PublicationOnly 就等于允许造两个（第二次覆盖第一次），正是本成员要防的。
+            // 捕获的是 opts 不是 normalized：Lazy 的 lambda 可能在"建条目"很久之后才执行（并发下排队），
+            // 拿 normalized 会让 store 注入整个丢掉——会话不落盘，而且没有任何报错。
             var entry = _live.GetOrAdd(
                 key,
                 k => new Lazy<Task<IAgentSession>>(
-                    () => AgentSessionFactory.BuildAsync(k, normalized, _host, _trace, ct),
+                    () => AgentSessionFactory.BuildAsync(k, opts, _worldId, _host, _trace, ct),
                     LazyThreadSafetyMode.ExecutionAndPublication));
 
             try
@@ -170,13 +189,17 @@ public sealed class SessionHost : ISessionHost
 
     /// <inheritdoc />
     /// <remarks>
-    /// <para><b>顺序照 <c>18</c> L305 / spec §4.1：先关闭（五步）→ 再删文件（P5.2）→ <b>最后</b>从 <c>_live</c> 移出</b>。
+    /// <para><b>顺序照 <c>18</c> L305 / spec §4.1：先关闭（五步）→ 再删文件 → <b>最后</b>从 <c>_live</c> 移出</b>。
     /// 反过来的话，"关闭失败"时条目已经被摘掉——容器外还活着一份、容器里也没了，既不可重试也无人持有。先关后删让失败停在
-    /// "条目还在"（可重试）。P5.1 没有文件删除，两种顺序看不出差别；P5.2 接上删文件之后这是**唯一**能分辨的失败语义。</para>
+    /// "条目还在"（可重试）。P5.2 接上删文件之后这是**唯一**能分辨的失败语义
+    /// （<c>FactWiringTests.Delete_removes_the_session_file</c> 钉的是成功侧：文件真的没了）。</para>
+    /// <para><b>store 在 <c>DisposeAsync</c> <u>之前</u>取</b>：<see cref="SessionFacts.Dispose"/> 会把它的 <c>_store</c>
+    /// 置 <c>null</c>（"已释放"的口径），所以"Dispose 之后再读 <c>session.Facts.Store</c>"恒为 <c>null</c>——
+    /// 那样文件永远不会被删，而 <see cref="DeleteAsync"/> 照样返回 <c>true</c>。这是最贵的一种假成功。</para>
     /// <para><b>只查不删</b>：<c>TryGetValue</c> 只是为了拿条目，<c>TryRemove</c> 在 <c>DisposeAsync</c> 之后；
     /// 它的返回值不看——门在手，<c>_live</c> 的唯一写者就是本方法。</para>
     /// <para><b>①②③ 与换档同一套名字</b>（<see cref="TraceCloseSteps"/>）：单删也是"先标记 → 再 abort → 再 flush → 才释放"，
-    /// 只是作用在一个会话上而不是 <c>_live</c> 全体。</para>
+    /// 只是作用在一个会话上而不是 <c>_live</c> 全体。③ 的 flush 在这里由 <c>DisposeAsync</c> 内部做（它同样先 flush 再拆）。</para>
     /// </remarks>
     /// <exception cref="ObjectDisposedException">容器已销毁。</exception>
     public async Task<bool> DeleteAsync(string key, CancellationToken ct)
@@ -191,13 +214,22 @@ public sealed class SessionHost : ISessionHost
 
             var session = await entry.Value.ConfigureAwait(false);
 
-            // 先关闭（五步的 ①②③；P5.1 只记 trace，不调 AbortAsync / flush）。
+            // 先关闭（五步的 ①②③；③ 是 P5.2 接上的真 flush，①② 仍只记 trace）。
             TraceCloseSteps();
+
+            // store 必须在 DisposeAsync 之前取：SessionFacts.Dispose 会把 _store 置 null
+            // （"已释放"的口径），之后再读 Facts.Store 恒为 null，文件就永远删不掉。
+            // Facts 是 internal（不进 55 个成员）：容器与装配同程序集，转回具体类型才看得见。
+            // _live 里的条目只由 AgentSessionFactory 造（唯一实现），这次转型在生产路径上不会失败。
+            var store = ((AgentSession)session).Facts.Store;
 
             // 经 IAsyncDisposable 调：IAgentSession 同时继承了 IAgentSessionAdmin 与 IAsyncDisposable 的
             // 同名无参 DisposeAsync（两者在源接口上各声明一次），直接写 session.DisposeAsync() 是 CS0121 二义。
             // 实现侧只有一个方法（AgentSession 的注释已说明），所以转成哪个都能调到同一份实现。
             await ((IAsyncDisposable)session).DisposeAsync().ConfigureAwait(false);
+
+            // 关掉了才删文件（顺序见 remarks）：Dispose 之后、TryRemove 之前。
+            if (store is not null) await store.DeleteAsync(ct).ConfigureAwait(false);
 
             // 关掉了才移出。关闭抛了就走不到这里——条目留在 _live 里（可重试），这正是"先关后删"要的失败语义。
             _live.TryRemove(key, out _);
@@ -221,7 +253,7 @@ public sealed class SessionHost : ISessionHost
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            await CloseLiveAsync().ConfigureAwait(false);
+            await CloseLiveAsync(ct).ConfigureAwait(false);
         }
         finally
         {
@@ -246,7 +278,9 @@ public sealed class SessionHost : ISessionHost
         {
             if (_disposed) return;
 
-            await CloseLiveAsync().ConfigureAwait(false);
+            // 销毁 = 关闭 + 标记，与 SetWorldAsync 同一套五步。这里没有 ct 可用（IAsyncDisposable 的无参形状），
+            // 所以给 None：销毁不设取消窗口，半截的关闭与没关闭一样糟。
+            await CloseLiveAsync(CancellationToken.None).ConfigureAwait(false);
             _disposed = true;
         }
         finally
@@ -257,14 +291,18 @@ public sealed class SessionHost : ISessionHost
 
     /// <summary>换档五步的 ①–⑤（spec §4.1）：<b>调用方必须已持门</b>，本方法不改 <see cref="WorldId"/>。</summary>
     /// <remarks>
-    /// <para><b>①②③ 只记 trace</b>（<see cref="TraceCloseSteps"/>），不调用 <see cref="IAgentSession.AbortAsync"/>、
-    /// 也不 flush：前者这一阶段 <c>throw</c>（P5.4），后者 P5.2 才刚有成员、接线还没到。</para>
-    /// <para><b>测试覆盖</b>：眼下只有 <see cref="DeleteAsync"/> 那一条读这三个名字（单删与换档共用同一套）；
-    /// 换档侧（本方法）的 trace 仍无断言——P5.4 接上真的 Abort 时补，那时它才第一次携带"abort 跑过"的信息。</para>
+    /// <para><b>①② 只记 trace</b>（<see cref="TraceCloseSteps"/>），不调用 <see cref="IAgentSession.AbortAsync"/>
+    /// ——它这一阶段 <c>throw</c>（P5.4）。</para>
+    /// <para><b>③ 是真的 flush（P5.2）</b>：每个 live session 先 <see cref="SessionFacts.FlushAsync"/> 再
+    /// <c>DisposeAsync</c>。两处都 flush 是有意的重复——③ 属于关闭五步（"停写之后、拆之前把在飞的写推下去"），
+    /// <c>DisposeAsync</c> 自己那次兜的是"mod 直接销毁、没走五步"那条路（spec §5 表第 5 行）。flush 幂等，重复无副作用。</para>
+    /// <para><b>测试覆盖</b>：<see cref="DeleteAsync"/> 那一条读 ①②③ 三个名字（单删与换档共用同一套）；
+    /// ③ 真的刷了盘由 <c>FactWiringTests.Set_world_flushes_before_switching</c> 钉（它卡住 store 的 flush，
+    /// 换档必须停在那里、且停下时 <see cref="WorldId"/> 还是旧档）。</para>
     /// <para><b>⑤ 放在 <c>finally</c></b>：④ 里任何一个会话 <c>DisposeAsync</c> 抛，<c>_live</c> 也必须清空——
     /// 否则容器里留下一批"已经关过或关了一半"的对象，下一次换档会再关一遍。</para>
     /// </remarks>
-    private async Task CloseLiveAsync()
+    private async Task CloseLiveAsync(CancellationToken ct)
     {
         TraceCloseSteps();
 
@@ -274,6 +312,11 @@ public sealed class SessionHost : ISessionHost
             foreach (var entry in _live.Values)
             {
                 var session = await entry.Value.ConfigureAwait(false);
+
+                // ③ flush：把每个会话排队中的写推下去（关闭之后没有第二次机会）。
+                // Facts 是 internal（不进 55 个成员），只能经具体类型拿——见 DeleteAsync 的同款注释。
+                await ((AgentSession)session).Facts.FlushAsync(ct).ConfigureAwait(false);
+
                 await ((IAsyncDisposable)session).DisposeAsync().ConfigureAwait(false);  // 二义见 DeleteAsync 的同款注释
             }
         }
@@ -284,19 +327,21 @@ public sealed class SessionHost : ISessionHost
         }
     }
 
-    /// <summary>关闭五步的 ①②③（spec §4.1）：<b>只记 trace，一个成员都不调</b>。<b>调用方必须已持门。</b></summary>
+    /// <summary>关闭五步的 ①②③ 三个名字：<b>只记 trace，一个成员都不调</b>。<b>调用方必须已持门。</b></summary>
     /// <remarks>
     /// <para><b>换档与单删共用这三个名字</b>：<see cref="SetWorldAsync"/> / <see cref="CloseAllAsync"/> /
     /// <see cref="DisposeAsync"/> 走 <see cref="CloseLiveAsync"/>，<see cref="DeleteAsync"/> 走自己那一份——三处都是
     /// "先标记 closing → 再 abort → 再 flush → 才真正释放"的同一套顺序，名字分成两套只会让排障时以为有两条关闭路径。</para>
     /// <para><b>差别落在调用点，不在名字上</b>：换档作用在 <c>_live</c> 全体，单删只作用在一个会话——所以这里只收名字、
-    /// 不收对象。P5.4 的 <c>AbortAsync</c> 与 P5.2 的 flush 各自在调用点上长出来。</para>
+    /// 不收对象。P5.4 的 <c>AbortAsync</c> 要到那时才在调用点上长出来；<b>③ 的 flush 在 P5.2 已经落到调用点上了</b>
+    /// （<see cref="CloseLiveAsync"/> 每个会话一次、<see cref="AgentSession.DisposeAsync"/> 内部再一次）——
+    /// 所以这个 <c>close:flush</c> 名字现在描述的是"刚刚刷过盘"，不再是个空转的占位。</para>
     /// </remarks>
     private void TraceCloseSteps()
     {
         _trace?.Step("close:mark");   // ① 标记 closing（P5.4：closing 只拒收新触发）——本阶段只记名
         _trace?.Step("close:abort");  // ② Abort（P5.4）——占位：AgentSession.AbortAsync 现在 throw，调了必红
-        _trace?.Step("close:flush");  // ③ flush（P5.2 已有成员）——占位：接线还没到（P5.2 后半，SessionFacts.FlushAsync）
+        _trace?.Step("close:flush");  // ③ flush（P5.2 已接线）——名字先记，真正的 flush 在调用点（CloseLiveAsync / DisposeAsync）
     }
 
     /// <summary>销毁后拒收（T7）。<b>调用方必须已持门</b>：否则与 <see cref="DisposeAsync"/> 的标记有窗口。</summary>

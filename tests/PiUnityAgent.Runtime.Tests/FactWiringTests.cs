@@ -4,6 +4,7 @@ using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using PiUnityAgent.Ai.Types;
+using PiUnityAgent.Runtime.Contracts;
 using PiUnityAgent.Runtime.Entries;
 using PiUnityAgent.Runtime.Facts;
 using PiUnityAgent.Runtime.Host;
@@ -527,8 +528,192 @@ public class FactWiringTests
         Assert.Equal("other/key", facts.Header.Key);              // 以 header 为准，不抛
     }
 
+    // ———————————————————————————————————————————————————————————————————————————
+    // SessionHost 的接线（P5.2 Task 6）：store 注入 / 7 个成员的对外面 / ③ 真 flush / 删文件 / 读盘恢复
+    // 这一组一律**经 ISessionHost 拿会话**——工厂与容器怎么拼的只有从这条路上才看得见。
+    // ———————————————————————————————————————————————————————————————————————————
+
+    /// <summary>T7 的成员面：<c>SessionFile</c> 懒创建——首条对话之前是 <c>null</c>，之后是灌进去的那条路径。</summary>
+    /// <remarks>路径不是调用方给的，是容器算的：<c>World_&lt;worldId&gt;/sessions/&lt;sanitize(key)&gt;.jsonl</c>。
+    /// 断言整条路径（而不是"非 null"）顺手钉住三件事：worldId 真的传进了工厂、key 过了 <c>Sanitize</c>、
+    /// 目录形状没变。</remarks>
+    [Fact]
+    public async Task Session_file_is_null_before_the_first_message_and_set_after()
+    {
+        var files = new MemoryFileStore();
+        await using var h = new SessionHost(new TestHost(files), new PiSettings(), "w1");
+        var session = Assert.IsType<AgentSession>(await h.GetOrCreateSessionAsync("yaolao/chat", null, default));
+
+        Assert.Null(session.SessionFile);            // 懒创建：没聊过就没有文件
+        Assert.Empty(files.Snapshot());              // 也不是"建了个空文件"
+
+        await session.Facts.AppendAsync(User("u1", null, "药老，在吗？", 1), CancellationToken.None);
+
+        Assert.Equal("World_w1/sessions/yaolao_chat.jsonl", session.SessionFile);
+        Assert.True(await files.ExistsAsync(session.SessionFile!, CancellationToken.None));   // 真的写了，不是只回了个名字
+    }
+
+    /// <summary>T12：<c>SessionName</c> <b>只给三级兜底的第一级</b>，后两级由消费方拼。</summary>
+    /// <remarks>
+    /// <para>三级 = <c>SessionName ?? DisplayName ?? Key 末段</c>（spec §4.6）。第 2 级是
+    /// <see cref="AgentSessionOptions.DisplayName"/>（<c>DisplayName</c> 成员归 P5.4，现在 throw），第 3 级是 key 末段
+    /// （消费方从 <see cref="AgentSession.Key"/> 切）。拼进 <c>SessionName</c> 会让"没名字"与"名字正好等于显示名"分不出来。</para>
+    /// <para>"清空名字"（末条 <c>Name</c> 为 <c>null</c> → 本成员回 <c>null</c>、不回退上一条）在 <b>public 面不可达</b>：
+    /// <see cref="IAgentSessionControl.SetSessionName"/> 的参数是非空 <c>string</c>。那条路只在 <c>SessionFacts</c>
+    /// 自己那一层（<c>FactIndexTests</c> 的口径），本测试不替它编一个 <c>null!</c>。</para>
+    /// </remarks>
+    [Fact]
+    public async Task Session_name_falls_back_through_three_levels()
+    {
+        var files = new MemoryFileStore();
+        await using var h = new SessionHost(new TestHost(files), new PiSettings(), "w1");
+        var opts = new AgentSessionOptions("yaolao/chat", string.Empty, Array.Empty<ITool>())
+        {
+            DisplayName = "药老",
+        };
+        var session = Assert.IsType<AgentSession>(await h.GetOrCreateSessionAsync("yaolao/chat", opts, default));
+
+        Assert.Null(session.SessionName);                    // 第 1 级：文件里一条 session_info 都没有
+        Assert.Equal("药老", session.Options.DisplayName);    // 第 2 级：本层只把它留在 options 里，不并进 SessionName
+        Assert.Equal("yaolao/chat", session.Key);            // 第 3 级：末段 "chat" 由消费方切
+
+        session.SetSessionName("药老本名");
+        Assert.Equal("药老本名", session.SessionName);       // 第 1 级非空 → 后两级不参与
+
+        session.SetSessionName("药老本名二");
+        Assert.Equal("药老本名二", session.SessionName);     // 末条 session_info 生效（不是第一条）
+    }
+
+    /// <summary>T15：换档五步的第 ③ 步**真的等 flush**，而且等它的时候档还没换。</summary>
+    /// <remarks>
+    /// <para>两条断言各钉一半：<c>switching.IsCompleted == false</c> + <c>FlushCalls == 1</c> 证明"③ 不是空转"（它在等），
+    /// <c>FirstFlushWorldId == "w1"</c> 证明"③ 在改档之前"（<c>_worldId = worldId</c> 是第 ⑤ 步之后的事）。</para>
+    /// <para>先聊一句才让这把闸门有意义：没落过盘的会话 <c>FlushAsync</c> 直接返回（"flush 不建文件"），
+    /// 那就测不到 ③ 是否被 await。</para>
+    /// </remarks>
+    [Fact]
+    public async Task Set_world_flushes_before_switching()
+    {
+        var files = new MemoryFileStore();
+        var store = new GatedFlushStore(new JsonlSessionStore(files, SessionPath));
+        await using var h = new SessionHost(new TestHost(files), new PiSettings(), "w1");
+        store.WorldId = () => h.WorldId;
+
+        var opts = new AgentSessionOptions("yaolao/chat", string.Empty, Array.Empty<ITool>()) { Store = store };
+        var session = Assert.IsType<AgentSession>(await h.GetOrCreateSessionAsync("yaolao/chat", opts, default));
+        await session.Facts.AppendAsync(User("u1", null, "药老，在吗？", 1), CancellationToken.None);
+
+        store.Close();                                  // 让 ③ 卡住（不会自己完成）
+        var switching = h.SetWorldAsync("w2", default);
+
+        Assert.False(switching.IsCompleted);            // 真的停在 ③：flush 没回来就不改档
+        Assert.Equal(1, store.FlushCalls);              // 恰好这一次（后面的都发生在放行之后）
+        Assert.Equal("w1", store.FirstFlushWorldId);    // ← flush 那一刻读到的还是旧档
+        Assert.Equal("w1", h.WorldId);
+
+        store.Open();
+        await switching;
+
+        Assert.Equal("w2", h.WorldId);                  // 五步走完才改档
+        Assert.Equal(0, h.LiveCount);
+
+        // 两份 flush：五步的 ③ 一次、DisposeAsync 内部一次（spec §5 表第 5 行）。少一次就是 ③ 被删了——
+        // 上面 "IsCompleted == false" 分辨不出这两次（两次都在改档之前），所以总数才是 ③ 的存在性证据。
+        Assert.Equal(2, store.FlushCalls);
+    }
+
+    /// <summary><c>DeleteAsync</c> 真的把会话文件删了（不是只把它移出 <c>_live</c>）。</summary>
+    /// <remarks><b>这条是"store 必须在 DisposeAsync 之前取"的唯一证据</b>：<see cref="SessionFacts.Dispose"/> 会把
+    /// <c>_store</c> 置 <c>null</c>，先 Dispose 再读 <c>Facts.Store</c> 的实现会拿到 <c>null</c> —— 文件留着、
+    /// <c>DeleteAsync</c> 照样返回 <c>true</c>，而那是最贵的一种假成功。</remarks>
+    [Fact]
+    public async Task Delete_removes_the_session_file()
+    {
+        var files = new MemoryFileStore();
+        await using var h = new SessionHost(new TestHost(files), new PiSettings(), "w1");
+        var session = Assert.IsType<AgentSession>(await h.GetOrCreateSessionAsync("yaolao/chat", null, default));
+
+        await session.Facts.AppendAsync(User("u1", null, "药老，在吗？", 1), CancellationToken.None);
+        var path = session.Facts.SessionFile!;
+        Assert.True(await files.ExistsAsync(path, CancellationToken.None));
+
+        Assert.True(await h.DeleteAsync("yaolao/chat", default));
+
+        Assert.False(await files.ExistsAsync(path, CancellationToken.None));   // 文件没了
+        Assert.Empty(files.Snapshot());
+        Assert.Equal(0, h.LiveCount);
+    }
+
+    /// <summary>第 ② 步真的读盘：文件在 → 索引、<c>SessionId</c>、历史都从文件恢复。</summary>
+    /// <remarks>盖的是"装配时恢复一份已有会话"这条以前完全没走过的路（P5.1 的 <c>Create</c> 只建空索引）：
+    /// <c>Header</c> 与 <c>SessionId</c> 必须沿用文件里那一份（<c>20</c> §11.2——否则 mod 存的 id 全失效）。</remarks>
+    [Fact]
+    public async Task Resume_reads_the_file_back_into_the_index()
+    {
+        var files = new MemoryFileStore();
+        await files.AppendLineAsync(SessionPath, EntrySerializer.Serialize(Header()), CancellationToken.None);
+        await files.AppendLineAsync(SessionPath, EntrySerializer.Serialize(User("u1", null, "药老，在吗？", 1)), CancellationToken.None);
+        await files.AppendLineAsync(SessionPath, EntrySerializer.Serialize(Assistant("a1", "u1", 2)), CancellationToken.None);
+
+        await using var h = new SessionHost(new TestHost(files), new PiSettings(), "w1");
+        var session = Assert.IsType<AgentSession>(await h.GetOrCreateSessionAsync("yaolao/chat", null, default));
+
+        Assert.Equal("8f3a7c21", session.Facts.SessionId);       // header 的 Id，不是新发的 Guid
+        Assert.Equal(SessionPath, session.SessionFile);           // 文件已经在了（不是懒创建的空会话）
+        Assert.Equal(2, session.GetRecentEntries(10).Count);      // GetRecentEntries 也通了
+
+        var page = await session.GetHistoryAsync(new HistoryQuery(Limit: 50), CancellationToken.None);
+        Assert.Equal(new[] { "u1", "a1" }, page.Items.Select(e => e.Id).ToArray());
+        Assert.False(page.HasMore);
+        Assert.Null(page.NextCursor);
+    }
+
     // 一整份文件的每一行（JSONL 用 \n 拼回，见 MemoryFileStore.Snapshot）。
     private static string[] Lines(MemoryFileStore files, string path) => files.Snapshot()[path].Split('\n');
+
+    /// <summary>包一层真实 store，记录"第几次 flush / 第一次 flush 时是哪个档"，并能让 flush 卡住。</summary>
+    private sealed class GatedFlushStore : ISessionStore
+    {
+        private readonly ISessionStore _inner;
+        private TaskCompletionSource<bool>? _gate;
+
+        public GatedFlushStore(ISessionStore inner) => _inner = inner;
+
+        /// <summary>第一次 <see cref="FlushAsync"/> 发生时 <see cref="WorldId"/> 的读数（关闭五步的 ③ 必须在改档之前）。</summary>
+        public string? FirstFlushWorldId { get; private set; }
+
+        /// <summary><see cref="FlushAsync"/> 被调用了几次（关闭五步一次 + <c>DisposeAsync</c> 内部再一次）。</summary>
+        public int FlushCalls { get; private set; }
+
+        /// <summary>读当前档的回调（在 flush 那一刻调用，取的是"当时"的档）。</summary>
+        public Func<string>? WorldId { get; set; }
+
+        /// <summary>卡住之后的每一次 flush：先等闸门，再真正刷。</summary>
+        public void Close() => _gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>放行（闸门一经放行就一直开着）。</summary>
+        public void Open() => _gate?.TrySetResult(true);
+
+        public string? Location => _inner.Location;
+
+        public bool Exists => _inner.Exists;
+
+        public Task AppendAsync(FileEntry entry, CancellationToken ct) => _inner.AppendAsync(entry, ct);
+
+        public Task<IReadOnlyList<FileEntry>> ReadAllAsync(CancellationToken ct) => _inner.ReadAllAsync(ct);
+
+        public async Task FlushAsync(CancellationToken ct)
+        {
+            FlushCalls++;
+            FirstFlushWorldId ??= WorldId?.Invoke();
+
+            if (_gate is { } gate) await gate.Task.ConfigureAwait(false);
+
+            await _inner.FlushAsync(ct).ConfigureAwait(false);
+        }
+
+        public Task DeleteAsync(CancellationToken ct) => _inner.DeleteAsync(ct);
+    }
 
     /// <summary>包一层真实 store，注入两件 <see cref="JsonlSessionStore"/> 自己造不出来的事：写失败、写卡住。</summary>
     private sealed class ControlledStore : ISessionStore

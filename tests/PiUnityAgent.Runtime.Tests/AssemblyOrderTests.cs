@@ -15,7 +15,7 @@ public sealed class AssemblyOrderTests
     {
         var trace = new AssemblyTrace();
         var opts = new AgentSessionOptions("k", "sys", Array.Empty<ITool>());
-        await AgentSessionFactory.BuildAsync("k", opts, new TestHost(), trace, default);
+        await AgentSessionFactory.BuildAsync("k", opts, "w1", new TestHost(), trace, default);
 
         Assert.Equal(
             new[] { "store", "session", "context", "tools", "guards", "loop", "extensions", "agent" },
@@ -27,7 +27,7 @@ public sealed class AssemblyOrderTests
     public async Task Null_options_become_a_minimal_configuration()
     {
         var trace = new AssemblyTrace();
-        var s = await AgentSessionFactory.BuildAsync("yaolao/chat", AgentSessionOptions.Minimal("yaolao/chat"), new TestHost(), trace, default);
+        var s = await AgentSessionFactory.BuildAsync("yaolao/chat", AgentSessionOptions.Minimal("yaolao/chat"), "w1", new TestHost(), trace, default);
         var a = Assert.IsType<AgentSession>(s);
         Assert.Equal("yaolao/chat", a.Key);
         Assert.Equal("", a.Options.SystemPrompt);
