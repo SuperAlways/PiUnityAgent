@@ -6,9 +6,10 @@ namespace PiUnityAgent.Runtime.Entries;
 /// <c>ParentId</c> 为 <c>null</c> 表示根、<c>TimestampUtcTicks</c> 是 <c>long</c> 而不是 ISO 字符串（20 §2.3）。</para>
 /// <para><b>写法偏离（spec §4.2）</b>：20 §2 的 <c>required</c> 是"必填"的文档记号，代码用 <c>init</c> + 默认值——
 /// <c>required</c> 是 C# 11，mod 在 Unity 内置编译器（C# 9）里编不过。</para>
-/// <para><b>本层零 JSON 特性</b>：判别字段 <c>type</c> 与 <c>[JsonDerivedType]</c> 是 P5.2 序列化的事，这里只有形状。</para>
+/// <para><b>JSON 特性在 <see cref="FileEntry"/>（根）上，本层不带</b>：判别字段 <c>type</c> 与 12 个
+/// <c>[JsonDerivedType]</c> 都挂在根上，这里只有形状（spec §4.1 纪律 1：只挂根，不重复挂）。</para>
 /// </remarks>
-public abstract record SessionEntry
+public abstract record SessionEntry : FileEntry
 {
     /// <summary>8 位 hex，session 内唯一（20 §2.1：随机 + 碰撞重试，不加 <c>seq</c>——顺序由文件给）。</summary>
     public string Id { get; init; } = string.Empty;
@@ -22,12 +23,13 @@ public abstract record SessionEntry
 
 /// <summary>会话文件头：文件第一行，必须自包含（20 §1.2）。</summary>
 /// <remarks>
-/// <para>不继承 <see cref="SessionEntry"/>——它不是 entry，是那条 <c>{"type":"session",...}</c> 行。
+/// <para>不继承 <see cref="SessionEntry"/>——它不是 entry，是那条 <c>{"type":"session",...}</c> 行；
+/// 但继承 <see cref="FileEntry"/>——它是文件行，不是 entry。
 /// 也刻意不是 11 种之一：反射断言数的是"<see cref="SessionEntry"/> 的非抽象子类 = 11"。</para>
 /// <para>header 无效（第一行解析失败或 <c>type != "session"</c>）要抛错，中间行坏才跳过 + diagnostic（20 §1.4）——
 /// 这条区别靠本类型与 entry 的分层表达。</para>
 /// </remarks>
-public sealed record SessionHeader
+public sealed record SessionHeader : FileEntry
 {
     /// <summary>格式版本，从 1 开始（20 §1.2：我们从 1 带起，省得以后特判"没有版本号的旧格式"）。</summary>
     public int Version { get; init; }
