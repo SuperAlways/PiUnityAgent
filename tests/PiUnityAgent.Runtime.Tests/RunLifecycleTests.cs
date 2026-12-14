@@ -14,15 +14,16 @@ using PiUnityAgent.Runtime.Events;
 using PiUnityAgent.Runtime.Host;
 using PiUnityAgent.Runtime.Host.Assembly;
 using PiUnityAgent.Runtime.Types;
+using QueueMode = PiUnityAgent.Core.Agent.QueueMode;
 
 namespace PiUnityAgent.Runtime.Tests;
 
 /// <summary><c>AgentLoop.RunAsync</c> 的主通路：投影 → <c>Core.AgentLoop.RunAsync</c> → <c>RunResult</c>（spec §4.2 / §4.6.1）。</summary>
 /// <remarks>
-/// <para><b>钉三段</b>：Task 5 的主通路（投影 / RunResult 算法）、Task 6 的事件接线（§4.6 的 7 种 + Phase 迁移 +
-/// 流式 partial + <c>DroppedEventCount</c>）与 Task 7 的控制面（<c>AbortAsync</c> / <c>WaitForIdleAsync</c> /
-/// <c>RunAsync(ct)</c> / <c>BeginClosing</c> / <c>QuiesceAsync</c>）。队列消费与 <c>PendingAtEnd</c> 是后续 task 的事——
-/// 所以 <c>PendingAtEnd</c> 只断言"恒空"。</para>
+/// <para><b>钉四段</b>：Task 5 的主通路（投影 / RunResult 算法）、Task 6 的事件接线（§4.6 的 7 种 + Phase 迁移 +
+/// 流式 partial + <c>DroppedEventCount</c>）、Task 7 的控制面（<c>AbortAsync</c> / <c>WaitForIdleAsync</c> /
+/// <c>RunAsync(ct)</c> / <c>BeginClosing</c> / <c>QuiesceAsync</c>）与 Task 8 的队列消费（steer / followUp 两个钩子 +
+/// <c>PendingAtEnd</c> + <c>PendingMessageCount</c>）。</para>
 /// <para><b>模型的来路是 <see cref="FauxModelPort"/></b>（包 <c>Ai.Providers.FauxProvider</c>）：P5.4 没有生产
 /// <c>IModelPort</c> 实现，测试里它是唯一的模型来源。</para>
 /// <para><b>断言看两个面</b>：<see cref="AgentLoop.State"/>（<c>Messages</c> / <c>Status</c>）与
@@ -41,7 +42,7 @@ public sealed class RunLifecycleTests
 
         Assert.Equal(RunStatus.Completed, result.Status);
         Assert.Equal("faux reply", result.FinalText);
-        Assert.Empty(result.PendingAtEnd);                       // 队列消费归 P5.4 的后续部分，本 task 恒空
+        Assert.Empty(result.PendingAtEnd);                       // 队列里没排东西 → PendingAtEnd 空
         Assert.True(result.Usage.TotalTokens > 0);               // faux 会估一份用量：全 0 说明没接上
     }
 
@@ -903,6 +904,245 @@ public sealed class RunLifecycleTests
         Assert.Equal(RunStatus.Aborted, (await runTask).Status);   // ② abort
     }
 
+    // —— Task 8：队列消费与 PendingAtEnd（spec §4.3 / §4.6.1）——
+
+    /// <summary>T12：run 中入队的 steer 在<b>下一轮</b>进上下文（当前轮看不到它）；出队时 <c>ToMessages</c> 只调一次（D-275）。</summary>
+    [Fact]
+    public async Task Steer_enqueued_during_a_run_is_consumed_in_the_next_turn()
+    {
+        var (loop, port, _, facts) = TestLoop.Create();
+        var firstTurnUsers = Array.Empty<string>();
+        var secondTurnUsers = Array.Empty<string>();
+        var steer = new CountingTextTrigger("转向");
+        port.Faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Factory((context, _, _, _) =>
+            {
+                firstTurnUsers = UserTexts(context);
+                loop.Enqueue(steer, QueueSlot.Steer);
+                return Task.FromResult(Faux.AssistantMessage("first"));
+            }),
+            new FauxResponseStep.Factory((context, _, _, _) =>
+            {
+                secondTurnUsers = UserTexts(context);
+                return Task.FromResult(Faux.AssistantMessage("second"));
+            }),
+        });
+
+        var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        Assert.Equal("second", result.FinalText);
+        Assert.Equal(new[] { "hi" }, firstTurnUsers);             // 当前轮没有它
+        Assert.Equal(new[] { "hi", "转向" }, secondTurnUsers);   // 下一轮才看到它
+        Assert.Equal(1, steer.Calls);                             // D-275：出队时恰好一次
+        Assert.Equal(
+            new[] { "user", "assistant", "user", "assistant" },
+            MessageEntries(facts).Select(e => e.Message.Role));
+        Assert.Equal(0, loop.Queue.Count);
+    }
+
+    /// <summary>T13：followUp 只在 run 本来要停时被消费——<c>MessageEnded(followUp)</c> 在第一轮 <c>TurnEnded</c> 之后（23 附五）。</summary>
+    [Fact]
+    public async Task FollowUp_is_consumed_only_when_the_run_would_otherwise_stop()
+    {
+        var (loop, port, events, facts) = TestLoop.Create();
+        var secondTurnUsers = Array.Empty<string>();
+        port.Faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Factory((_, _, _, _) =>
+            {
+                loop.Enqueue(new UserTrigger("等会儿再说"), QueueSlot.FollowUp);
+                return Task.FromResult(Faux.AssistantMessage("first"));
+            }),
+            new FauxResponseStep.Factory((context, _, _, _) =>
+            {
+                secondTurnUsers = UserTexts(context);
+                return Task.FromResult(Faux.AssistantMessage("second"));
+            }),
+        });
+        var got = new List<AgentSessionEvent>();
+        using var _ = events.Subscribe(got.Add, kinds: null);
+
+        var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        events.Drain();
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        Assert.Equal("second", result.FinalText);
+        Assert.Equal(new[] { "hi", "等会儿再说" }, secondTurnUsers);
+
+        var entries = MessageEntries(facts);
+        Assert.Equal(new[] { "user", "assistant", "user", "assistant" }, entries.Select(e => e.Message.Role));
+        var followUpEntry = entries[2];
+        Assert.Equal("等会儿再说", TextOf(followUpEntry.Message));
+
+        var turns = got.Where(e => e.Kind == AgentSessionEventKind.TurnEnded).ToArray();
+        Assert.Equal(2, turns.Length);
+        var followUpEnded = got.Single(e => e.Kind == AgentSessionEventKind.MessageEnded
+            && e.Payload is MessageEndedPayload p && p.MessageId == followUpEntry.Id);
+        Assert.True(followUpEnded.Seq > turns[0].Seq,
+            "followUp 必须在第一轮 TurnEnded 之后（run 本来要停时）才被消费");
+        Assert.True(followUpEnded.Seq < turns[1].Seq);
+    }
+
+    /// <summary>T14：abort 后队列剩 1 条 → <c>PendingAtEnd.Count == 1</c> 且 Slot / trigger 对；剩的条目没出队（<c>ToMessages</c> 0 次）。</summary>
+    [Fact]
+    public async Task PendingAtEnd_reports_what_was_left()
+    {
+        var (loop, port, _, _) = TestLoop.Create(models: SlowPort());
+        port.Faux.SetResponses(Reply(new string('x', 200)));
+        var leftover = new CountingTextTrigger("留到下次");
+
+        var runTask = loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        await WaitUntil(() => loop.State.Status.Phase != AgentPhase.Idle);
+
+        Assert.Equal(EnqueueDisposition.Queued, loop.Enqueue(leftover, QueueSlot.FollowUp));
+        Assert.Equal(1, loop.State.Status.PendingMessageCount);
+
+        await loop.AbortAsync();
+        var result = await runTask;
+
+        Assert.Equal(RunStatus.Aborted, result.Status);
+        var pending = Assert.Single(result.PendingAtEnd);
+        Assert.Same(leftover, pending.Trigger);
+        Assert.Equal(QueueSlot.FollowUp, pending.Slot);
+        Assert.True(pending.EnqueuedAtUtcTicks > 0);
+        Assert.Equal(0, leftover.Calls);                          // 没出队就没调过 ToMessages
+        Assert.Equal(0, loop.Queue.Count);                        // run 结束队列必须清空（23 附四）
+        Assert.Equal(0, loop.State.Status.PendingMessageCount);
+    }
+
+    /// <summary>T22：<c>QueueMode.All</c> 一次取完——两条 steer 在同一轮进上下文，而不是分两轮。</summary>
+    [Fact]
+    public async Task All_mode_consumes_every_queued_steer_at_once()
+    {
+        var (loop, port, events, facts) = TestLoop.Create();
+        var policy = new QueuePolicy(Steering: QueueMode.All, FollowUp: QueueMode.OneAtATime);
+        loop.Queue.Policy = policy;
+        loop.State.SetQueueState(policy, loop.Queue.Count);
+
+        var secondTurnUsers = Array.Empty<string>();
+        port.Faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Factory((_, _, _, _) =>
+            {
+                loop.Enqueue(new UserTrigger("甲"), QueueSlot.Steer);
+                loop.Enqueue(new UserTrigger("乙"), QueueSlot.Steer);
+                return Task.FromResult(Faux.AssistantMessage("first"));
+            }),
+            new FauxResponseStep.Factory((context, _, _, _) =>
+            {
+                secondTurnUsers = UserTexts(context);
+                return Task.FromResult(Faux.AssistantMessage("second"));
+            }),
+        });
+        var got = new List<AgentSessionEvent>();
+        using var _ = events.Subscribe(got.Add, kinds: null);
+
+        var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        events.Drain();
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        Assert.Equal("second", result.FinalText);
+        Assert.Equal(new[] { "hi", "甲", "乙" }, secondTurnUsers);   // 两条同一轮进上下文
+        Assert.Equal(2, got.Count(e => e.Kind == AgentSessionEventKind.TurnStarted));   // 没有分第三轮
+        Assert.Equal(
+            new[] { "user", "assistant", "user", "user", "assistant" },
+            MessageEntries(facts).Select(e => e.Message.Role));
+        Assert.Equal(0, loop.Queue.Count);
+        Assert.Equal(0, loop.State.Status.PendingMessageCount);
+    }
+
+    /// <summary>spec §4.3 裁决 3：<c>InjectedTrigger</c> 产 0 条消息——空 prompt 不崩、不多开一轮，run 照常跑完。</summary>
+    [Fact]
+    public async Task InjectedTrigger_contributes_no_message_and_run_still_finishes()
+    {
+        var (loop, port, events, facts) = TestLoop.Create();
+        port.Faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Factory((_, _, _, _) =>
+            {
+                // 队列里的 InjectedTrigger：出队后产 0 条消息 → 不该多开一轮
+                loop.Enqueue(new InjectedTrigger("custom"), QueueSlot.Steer);
+                return Task.FromResult(Faux.AssistantMessage("ok"));
+            }),
+        });
+        var got = new List<AgentSessionEvent>();
+        using var _ = events.Subscribe(got.Add, kinds: null);
+
+        var result = await loop.RunAsync(new InjectedTrigger("direct"), CancellationToken.None);
+        events.Drain();
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        Assert.Equal("ok", result.FinalText);
+
+        var entries = MessageEntries(facts);
+        Assert.Single(entries);                                   // 只有 assistant：两边都没贡献 prompt 消息
+        Assert.Equal("assistant", entries[0].Message.Role);
+        Assert.Equal(1, got.Count(e => e.Kind == AgentSessionEventKind.TurnStarted));   // 空批次没有多开一轮
+        Assert.Equal(1, port.Faux.State.CallCount);
+        Assert.Equal(0, loop.Queue.Count);                        // 出队了，不是留在队列里
+        Assert.Equal(AgentPhase.Idle, loop.State.Status.Phase);
+    }
+
+    /// <summary>spec §4.4 #29：入队后 <c>PendingMessageCount</c> 立刻为 1，被 <c>Take</c> 消费后回 0，run 收尾也为 0。</summary>
+    [Fact]
+    public async Task PendingMessageCount_tracks_enqueue_and_take()
+    {
+        var (loop, port, _, _) = TestLoop.Create();
+        var afterEnqueue = -1;
+        var atSecondTurn = -1;
+        port.Faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Factory((_, _, _, _) =>
+            {
+                loop.Enqueue(new UserTrigger("下一句"), QueueSlot.Steer);
+                afterEnqueue = loop.State.Status.PendingMessageCount;
+                return Task.FromResult(Faux.AssistantMessage("first"));
+            }),
+            new FauxResponseStep.Factory((_, _, _, _) =>
+            {
+                atSecondTurn = loop.State.Status.PendingMessageCount;
+                return Task.FromResult(Faux.AssistantMessage("second"));
+            }),
+        });
+
+        Assert.Equal(0, loop.State.Status.PendingMessageCount);
+
+        var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        Assert.Equal(1, afterEnqueue);                            // 入队 → 1
+        Assert.Equal(0, atSecondTurn);                            // 被 Take 消费 → 0
+        Assert.Equal(0, loop.State.Status.PendingMessageCount);
+        Assert.Equal(0, loop.Queue.Count);
+    }
+
+    /// <summary>spec §4.6.1 末行：<c>PendingAtEnd</c> 按 <c>EnqueuedAtUtcTicks</c> 升序（不是 Clear 的槽顺序）。</summary>
+    [Fact]
+    public async Task PendingAtEnd_is_sorted_by_enqueue_time()
+    {
+        var (loop, port, _, _) = TestLoop.Create(models: SlowPort());
+        port.Faux.SetResponses(Reply(new string('x', 200)));
+
+        var runTask = loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        await WaitUntil(() => loop.State.Status.Phase != AgentPhase.Idle);
+
+        loop.Enqueue(new UserTrigger("先到"), QueueSlot.FollowUp);
+        await Task.Delay(20);
+        loop.Enqueue(new UserTrigger("后到"), QueueSlot.Steer);
+
+        await loop.AbortAsync();
+        var result = await runTask;
+
+        Assert.Equal(RunStatus.Aborted, result.Status);
+        // Clear 按 steer 在前、followUp 在后返回；PendingAtEnd 必须按入队时间 → "先到" 在前
+        Assert.Equal(
+            new[] { "先到", "后到" },
+            result.PendingAtEnd.Select(q => ((UserTrigger)q.Trigger).Text));
+        Assert.Equal(new[] { QueueSlot.FollowUp, QueueSlot.Steer }, result.PendingAtEnd.Select(q => q.Slot));
+    }
+
     // —— 帮手 ——
 
     /// <summary>等一个条件成立（轮询）；超时抛 <see cref="TimeoutException"/>，让"没等到"变成失败而不是挂住。</summary>
@@ -1032,6 +1272,31 @@ public sealed class RunLifecycleTests
 
     private static string TextOf(Message message)
         => Assert.IsType<MessageContent.Text>(Assert.IsType<UserMessage>(message).Content).Value;
+
+    /// <summary>请求上下文里所有 user 消息的文本（按序）：断言 steer / followUp 进了哪一轮的上下文。</summary>
+    private static string[] UserTexts(TranscriptContext context)
+        => context.Messages.OfType<UserMessage>()
+            .Select(m => m.Content is MessageContent.Text text ? text.Value : string.Empty)
+            .ToArray();
+
+    /// <summary>带文本的计数 trigger：数 <c>ToMessages()</c> 被调了几次（D-275：出队时恰好一次）。</summary>
+    private sealed class CountingTextTrigger : IAgentTrigger
+    {
+        private readonly string _text;
+        private int _calls;
+
+        internal CountingTextTrigger(string text) => _text = text;
+
+        internal int Calls => _calls;
+
+        public TriggerKind Kind => TriggerKind.User;
+
+        public IReadOnlyList<Message> ToMessages()
+        {
+            _calls++;
+            return new Message[] { Say(_text) };
+        }
+    }
 
     /// <summary>数 <c>ToMessages()</c> 被调了几次（D-275：每次 trigger 只许一次）。</summary>
     private sealed class CountingTrigger : IAgentTrigger

@@ -24,7 +24,7 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 // P5.4 起它真的会跑：RunAsync 的九步是 spec §4.2（顺序即契约），RunResult 的算法是 §4.6.1。
 // 事件与状态接线（§4.6 的 7 种事件、Phase 迁移、流式 partial、DroppedEventCount）在 ⑥ / ⑧ 与 EmitAsync 里；
 // 控制面（§4.7 AbortAsync、§4.8 WaitForIdleAsync、§4.11 ct 只取消等待、§4.9 的 BeginClosing / QuiesceAsync）在
-// RunAsync 外层与文件下半；队列消费与 PendingAtEnd（§4.6.1 末行）还没接，注释写明"哪一步留给了谁"。
+// RunAsync 外层与文件下半；队列消费在 ⑦ 的两个钩子（Core 的循环决定顺序），PendingAtEnd 在 ⑧ 的 Clear → 报告。
 
 /// <summary>智能体循环：一个会话的运行件（<c>18</c> §二 第 ⑤ 步；spec §4.2 的九步）。</summary>
 /// <remarks>
@@ -117,9 +117,78 @@ internal sealed class AgentLoop : IDisposable
     internal SessionState State { get; }
 
     /// <summary>两条待消费队列：steer / followUp（spec §4.3）。</summary>
-    /// <remarks><b>本段不消费也不清空</b>：队列消费与 <c>PendingAtEnd</c> 是同一件事（§4.6.1 末行），还没接。
-    /// 关闭后拒收入队由 <see cref="BeginClosing"/> 置 <see cref="TriggerQueue.Accepting"/> = <c>false</c>。</remarks>
+    /// <remarks><b>入队走 <see cref="Enqueue"/></b>（顺带刷新 <see cref="State"/> 与叫醒空闲等待者）；出队在 <see cref="RunAsync"/>
+    /// ⑦ 的两个钩子里（<see cref="TakeQueuedMessages"/>）；收尾 <c>Clear</c> 出来的剩余项进 <see cref="RunResult.PendingAtEnd"/>
+    /// （⑧，<c>23</c> 附四）。关闭后拒收入队由 <see cref="BeginClosing"/> 置 <see cref="TriggerQueue.Accepting"/> = <c>false</c>。</remarks>
     internal TriggerQueue Queue { get; }
+
+    /// <summary>入队一条要排的输入（steer / followUp），并同步 <c>Status.PendingMessageCount</c> 与空闲信号（spec §4.3 / §4.4 #29）。</summary>
+    /// <param name="trigger">要排队的触发源。</param>
+    /// <param name="slot">进哪条队列：<see cref="QueueSlot.Steer"/> / <see cref="QueueSlot.FollowUp"/>（<see cref="QueueSlot.Direct"/> 不进队列）。</param>
+    /// <returns><see cref="EnqueueDisposition.Queued"/>；会话 closing 时 <see cref="EnqueueDisposition.Rejected"/>。</returns>
+    /// <remarks>
+    /// <para><b>为什么不直接调 <see cref="TriggerQueue.Enqueue"/></b>：队列只管存，不认识 <see cref="SessionState"/>——入队后不刷
+    /// <c>SetQueueState</c> 的话，<see cref="AgentStatus.PendingMessageCount"/>（以及含它在内的 <c>IsIdle</c>）会停在旧值。</para>
+    /// <para><b>可来自主线程</b>：入队的是 UI / mod，出队的是 loop 线程（队列自带一把锁）。刷新后调 <see cref="SignalIdle"/>，
+    /// 让正在等空闲的 <see cref="WaitForIdleAsync"/> 按五项重查。</para>
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="trigger"/> 为 <c>null</c>。</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="slot"/> 不是 Steer / FollowUp。</exception>
+    internal EnqueueDisposition Enqueue(IAgentTrigger trigger, QueueSlot slot)
+    {
+        var disposition = Queue.Enqueue(trigger, slot);
+        RefreshQueueState();
+        return disposition;
+    }
+
+    /// <summary>⑦ 的队列出队钩子：按 <paramref name="slot"/> 取一批，刷新状态，再把每条 trigger 各转一次消息并拼平。</summary>
+    /// <param name="slot">要取的槽（steer / followUp）。</param>
+    /// <param name="mode">排空模式：由调用方从 <see cref="TriggerQueue.Policy"/> 现读（Steering / FollowUp 各一个）。</param>
+    /// <remarks>
+    /// <para><b>顺序与"只补一次"不在这里</b>（<c>23</c> 附五）：steer 先于 followUp、run 将尽才看 followUp 都是 <c>Core</c> 循环的事
+    /// （<c>AgentLoop.Run.cs:48-51</c> / <c>:133</c> / <c>:139</c>）；本方法只供数据。</para>
+    /// <para><b>出队即刷新</b>：<c>Take</c> 之后立刻 <see cref="RefreshQueueState"/>（<c>PendingMessageCount</c> 回落的离散点）。</para>
+    /// </remarks>
+    private IReadOnlyList<Message> TakeQueuedMessages(QueueSlot slot, CoreAgent.QueueMode mode)
+    {
+        var taken = Queue.Take(slot, mode);
+        RefreshQueueState();
+        return Flatten(taken);
+    }
+
+    /// <summary>把出队的 trigger 逐个转成消息并拼平：<b>每条 trigger 只调一次 <see cref="IAgentTrigger.ToMessages"/></b>（D-275）。</summary>
+    /// <remarks>
+    /// <para><see cref="IAgentTrigger.ToMessages"/> 不是纯函数（<see cref="UserTrigger"/> 会盖 <c>UtcNow</c>，D-275），
+    /// 所以只在出队时调、且恰好一次——调两次会让一句话变成两条消息。</para>
+    /// <para><see cref="InjectedTrigger"/> 返回空批次 → 贡献 0 条消息，不是 bug（spec §4.3 裁决 3）。</para>
+    /// </remarks>
+    private static IReadOnlyList<Message> Flatten(IReadOnlyList<QueuedTrigger> taken)
+    {
+        if (taken.Count == 0) return Array.Empty<Message>();
+
+        var messages = new List<Message>();
+        foreach (var queued in taken)
+        {
+            messages.AddRange(queued.Trigger.ToMessages());
+        }
+
+        return messages.Count == 0 ? (IReadOnlyList<Message>)Array.Empty<Message>() : messages;
+    }
+
+    /// <summary>按 <see cref="QueuedTrigger.EnqueuedAtUtcTicks"/> 升序（§4.6.1 末行）；同刻保持 <c>Clear</c> 给的顺序（OrderBy 稳定）。</summary>
+    private static IReadOnlyList<QueuedTrigger> InEnqueueOrder(IReadOnlyList<QueuedTrigger> pending)
+        => pending.Count <= 1
+            ? pending
+            : pending.OrderBy(item => item.EnqueuedAtUtcTicks).ToArray();
+
+    /// <summary>把队列现状写进 <see cref="State"/>（<c>QueuePolicy</c> + <c>PendingMessageCount</c>），并叫醒空闲等待者（§4.4 #15 / #29）。</summary>
+    /// <remarks>每次入队 / 出队 / 清空之后各调一次（离散点，不在每帧重算）。<see cref="SignalIdle"/> 是 Task 7 交下来的约束：
+    /// 队列空了但 run 还没收尾时，<see cref="WaitForIdleAsync"/> 的等待者要靠它醒来重查五项。</remarks>
+    private void RefreshQueueState()
+    {
+        State.SetQueueState(Queue.Policy, Queue.Count);
+        SignalIdle();
+    }
 
     /// <summary>跑一次 run：投影 → <c>Core.AgentLoop.RunAsync</c> → <c>RunResult</c>（spec §4.2 的九步）。</summary>
     /// <param name="trigger">这次 run 的起因；<c>null</c> 当场抛。</param>
@@ -248,6 +317,12 @@ internal sealed class AgentLoop : IDisposable
                     Model = model,
                     // 我们的投影已经是 LLM 形（20 §6.7：custom_message 直接出 UserMessage），不需要再转一层。
                     ConvertToLlm = messages => Task.FromResult(messages),
+                    // 队列消费（23 附五；spec §4.2 的表）：两个钩子只供数据——steer 先于 followUp、"补收只补一次"
+                    // 由 Core 的循环决定（AgentLoop.Run.cs:48-51 / :133 / :139）。模式从 Queue.Policy 现读，SetQueuePolicy 即时生效。
+                    GetSteeringMessages = () => Task.FromResult(
+                        TakeQueuedMessages(QueueSlot.Steer, Queue.Policy.Steering)),
+                    GetFollowUpMessages = () => Task.FromResult(
+                        TakeQueuedMessages(QueueSlot.FollowUp, Queue.Policy.FollowUp)),
                     ToolExecution = ToolExecutionMode.Sequential,   // 17 §二之四：先定死，本阶段没有工具
                     StreamOptions = new SimpleStreamOptions
                     {
@@ -382,11 +457,17 @@ internal sealed class AgentLoop : IDisposable
                     failure = error;
                 }
 
-                // ⑧ 收尾：算 RunResult（§4.6.1 的三档）→ 发 RunEnded → Phase→Idle → 同步丢弃计数。
-                //    清队列 + PendingAtEnd 归 §4.6.1 的末行——本段**不**清队列：清了却报空，等于把排队的句子静默丢掉。
+                // ⑧ 收尾：清队列（23 附四：run 结束必须清空——要么消费、要么报告）→ 算 RunResult（§4.6.1 的三档）
+                //    → 发 RunEnded → Phase→Idle → 同步丢弃计数。
+                //    剩余项**必须**随 RunResult.PendingAtEnd 交出去：只清不报就是把排队的句子静默丢掉（"投进去了、消失了"），
+                //    报告按 EnqueuedAtUtcTicks 升序（§4.6.1 末行）。
+                //    刷新在发 RunEnded / 迁 Idle 之前：订阅者读到的 PendingMessageCount 已是 0（IsIdle 才成立）。
                 //    清 partial 放在这里兜底：正常路径在 MessageEnd 的 ④ 已清（SetPartial 幂等，重复清无害）；
                 //    assistant 落盘抛错时 ④ 走不到，不在这里清就会留下"Phase=Idle 但 Partial 非 null"（违反 T23）。
                 State.SetPartial(null);
+
+                var left = Queue.Clear();
+                RefreshQueueState();
 
                 var status =
                     runToken.IsCancellationRequested || lastAssistant?.StopReason == StopReason.Aborted ? RunStatus.Aborted
@@ -398,7 +479,7 @@ internal sealed class AgentLoop : IDisposable
 
                 State.SetLastUsedModel(model.Id);
 
-                var result = new RunResult(status, FinalText(lastAssistant), usage, Array.Empty<QueuedTrigger>());
+                var result = new RunResult(status, FinalText(lastAssistant), usage, InEnqueueOrder(left));
                 dispatcher.Publish(AgentSessionEventKind.RunEnded, result);
                 State.SetPhase(AgentPhase.Idle);
 
@@ -406,7 +487,7 @@ internal sealed class AgentLoop : IDisposable
                 // 放在 Phase→Idle 之后读，才把最后一次 PhaseChanged 可能带来的丢弃也数进去。
                 State.SetDroppedEventCount((int)dispatcher.DroppedCount);
 
-                // ⑨ 返回。PendingAtEnd 本段恒空（队列消费还没接）。
+                // ⑨ 返回（PendingAtEnd 已在 ⑧ 从 Clear 的返回值算出）。
                 return result;
             }
             finally
