@@ -20,7 +20,7 @@ public interface IAgentSessionRead
 {
     // —— 快照 · 每帧一个引用 ——
 
-    /// <summary>会话状态的只读快照（31 存值 + 3 派生，D-236）。</summary>
+    /// <summary>会话状态的只读快照（32 存值 + 3 派生，D-236）。</summary>
     AgentStatus Status { get; }
 
     /// <summary>消息列表（COW 只读；元素是 <c>Ai</c> 的抽象 <c>Message</c> —— 文档里的 <c>AgentMessage</c> 是它的别名）。</summary>

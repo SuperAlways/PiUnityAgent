@@ -584,7 +584,7 @@ public enum RetryKind { ModelRequest, Compaction, BranchSummary }
 |---|---|---|
 | 1 | `AgentMessage` 是 `Ai.Types.Message` 的文档别名——**正式登记别名，还是把文档统一改成 `Message`** | 全文一致性；实现期 `using` 不会错，但读者会找不到定义 |
 | 2 | `Projection*` 四个类型（`20` §6）**是不是契约**——本文按"55 个成员无一返回投影结果"判为**内部实现**，但它是 R1 的核心机制 | 若判为契约，`20` 要补对外形状 |
-| 3 | ~~`AgentStatus.ResourceErrorCount`（int）是不是第 30 个漏抄字段~~ ✅ **已收口（D-267）**：算，类型 `int`，**存值 31** | — |
+| 3 | ~~`AgentStatus.ResourceErrorCount`（int）是不是第 30 个漏抄字段~~ ✅ **已收口（D-267）**：算，类型 `int`，**存值 31**（**v1.7 注**：P5.3 加 `DroppedEventCount` 后是 **32 存值**，见 D-285；本句是 D-267 关账时的口径。） | — |
 | 4 | `EntryKind` 枚举顺序：`19`（按用途分组）vs `20` §4（按 pi 顺序） | 只影响可读性，不影响语义 |
 | 5 | `CompactionStartedPayload` 的第一个字段：`21` 写 `Reason` 但没给类型，本文按 `CompactionMode` 定 | 若 `21` 本意是别的枚举，要改 |
 | 6 | ~~`SessionInfoEntry` 的 `ParentId`~~ ✅ **已收口（D-268⑦ + D-282）**：继承 `SessionEntry` + `ParentId` **可空、实现写当前 leaf** + `Path`/投影按 `EntryKind` 跳过；`TODO` #40 关账 | — |
