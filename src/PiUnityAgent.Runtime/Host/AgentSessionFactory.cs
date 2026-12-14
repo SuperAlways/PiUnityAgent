@@ -11,21 +11,25 @@ namespace PiUnityAgent.Runtime.Host;
 // 顺序由依赖决定（18 §二 L82）：Session 依赖 Entry；Context 依赖 Session；Tools 依赖 ITool；
 // guards 挂在工具执行点上（必须在 tools 之后、loop 之前）；Loop 依赖前四个；扩展在 tools / context 之后、
 // 收口之前注册——早一步它没有可挂的聚合，晚一步收口对象已经算过初始工具表。
-// 本阶段（P5.1）五个部件都是空壳，所以"装对了"唯一可观测的证据就是 AssemblyTrace 里八个名字的顺序。
+// 本阶段（P5.1）五个部件都是空壳，所以"装对了"唯一可观测的证据就是 AssemblyTrace 里<b>九个</b>名字的顺序。
 // P5.2 起第 ② 步多了一件事：store 里有文件就整份读回来（LoadFrom），于是这一步第一次真的碰盘。
+// P5.3 起多了第 ①' 步 events（EventDispatcher）：装配序列里它紧跟 store——它的两个下游（loop / extensions）
+// 都在它之后造，收口对象是最后一个拿到它的。
 
 /// <summary>六步装配（<c>18</c> §二 L86-119 / P5.1 spec §4.2）：<b>P5.1 唯一有逻辑的地方</b>。</summary>
 /// <remarks>
 /// <para><b>为什么单独一个类</b>：<c>SessionHost</c> 管"建 / 取 / 删 / 全关"（容器，有真实行为），
 /// 装配是另一件事。混在一个类里，容器逻辑会被这里的五次构造淹掉，测试也只能整体验。</para>
-/// <para><b>顺序就是契约</b>：八个 <c>trace?.Step(...)</c> 的名字——<c>store</c> / <c>session</c> / <c>context</c> /
-/// <c>tools</c> / <c>guards</c> / <c>loop</c> / <c>extensions</c> / <c>agent</c>——由 <c>AssemblyOrderTests</c> 逐字断言。
+/// <para><b>顺序就是契约</b>：九个 <c>trace?.Step(...)</c> 的名字——<c>store</c> / <c>events</c> / <c>session</c> /
+/// <c>context</c> / <c>tools</c> / <c>guards</c> / <c>loop</c> / <c>extensions</c> / <c>agent</c>——由
+/// <c>AssemblyOrderTests</c> 逐字断言。
 /// <b>每步先记名字、再造对象</b>：所以记下的顺序 = 真实施工顺序，不是造完之后回填的清单。</para>
 /// <para><b>生产路径传 <c>null</c></b>：<c>trace?.Step(...)</c> 在 <c>trace == null</c> 时不分配、不调用。
 /// 它是 <c>39</c> 验收④的观测口（六个部件都是空壳，行为断言全是假的），不是给生产加的调试钩子。</para>
 /// <para><b>失败倒序释放</b>：<c>finally</c> 里按"造出来的顺序"倒着 <c>Dispose</c>——挂在上面的先摘、被挂的后拆，
 /// 与 <see cref="AgentSession.DisposeAsync"/> 的口径一致。成功后所有权移交给 <see cref="AgentSession"/>
-/// （由它的 <c>DisposeAsync</c> 负责这五件），工厂不再碰。</para>
+/// （由它的 <c>DisposeAsync</c> 负责这六件），工厂不再碰。<c>events</c> 也进 <c>created</c>：它虽然是
+/// <c>IDisposable</c> 且没有非托管资源，"造到一半失败就不还"仍是漏——失败路径上谁来还只该有一处判据（<c>created</c>）。</para>
 /// <para><b><c>extensions</c> 这一步不造假的 <c>IExtensionHost</c></b>：<see cref="ExtensionHost"/> 还没实现那 19 个成员（P5.7），
 /// 所以 <see cref="AgentSessionOptions.Extensions"/> 非空直接抛 <see cref="NotSupportedException"/>，空列表只
 /// <see cref="ExtensionHost.Seal"/>。造一个实现 <c>IExtensionHost</c> 的假类必须持有 <c>IExtension</c> 列表，
@@ -56,7 +60,8 @@ internal static class AgentSessionFactory
         ct.ThrowIfCancellationRequested();
 
         // 已造出来的件，按造出来的顺序记；失败时倒着 Dispose。成功时整份移交给 AgentSession（它的 DisposeAsync 负责）。
-        var created = new List<IDisposable>(5);
+        // events 也在里面：它在第一个（倒序拆时最后一个放），这样"失败路径由谁还"仍只有 created 一处判据。
+        var created = new List<IDisposable>(6);
         var handedOff = false;
 
         try
@@ -66,6 +71,12 @@ internal static class AgentSessionFactory
             // ——"没有 store"是合法状态（会话不落盘）。
             trace?.Step("store");
             var store = options.Store;
+
+            // "events" —— P5.3 的件：事件队列 + 订阅表。★ 传的是业务键 key（D-256），不是 sanitize 之后的文件名——
+            // AgentSessionEvent.SessionKey 是业务键，与 store 的路径无关。同一个实例交给 loop / extensions / agent。
+            trace?.Step("events");
+            var events = new EventDispatcher(key);
+            created.Add(events);
 
             // "session" —— 18 §二 第 ② 步：SessionFacts.Create(store, worldId, key, files)。
             // 第 4 个参数是导出用的 IFileStore（ISessionStore 的 6 个成员里没有整份写），工厂手里正好有 host.Files。
@@ -96,13 +107,13 @@ internal static class AgentSessionFactory
 
             // "loop" —— 18 §二：Loop 依赖前四个（facts / context / tools / guards）+ 环境接口。
             trace?.Step("loop");
-            var loop = new AgentLoop(facts, context, tools, guards, options.Model, host);
+            var loop = new AgentLoop(facts, context, tools, guards, options.Model, host, events);
             created.Add(loop);
 
             // "extensions" —— 18 §二 第 ⑤ 步：注册扩展。
             // 宿主必须在 tools / context 之后造（要往上挂东西）、在收口之前（收口时要算初始工具表）。
             trace?.Step("extensions");
-            var extensions = new ExtensionHost(facts, context, tools);
+            var extensions = new ExtensionHost(facts, context, tools, events);
             created.Add(extensions);
 
             // 本阶段没有可传给 IExtension.InitializeAsync 的 IExtensionHost（19 个成员归 P5.7）：
@@ -114,16 +125,16 @@ internal static class AgentSessionFactory
 
             // "agent" —— 18 §二 第 ⑥ 步：收口。mod 唯一能看到的对象。
             trace?.Step("agent");
-            var agent = new AgentSession(key, facts, context, tools, loop, extensions, options);
+            var agent = new AgentSession(key, facts, context, tools, loop, extensions, events, options);
 
-            // 所有权移交：这五件此后由 agent.DisposeAsync 倒序释放，工厂的 finally 不再碰。
+            // 所有权移交：这六件此后由 agent.DisposeAsync 倒序释放，工厂的 finally 不再碰。
             handedOff = true;
             return agent;
         }
         finally
         {
-            // 倒序 = extensions → loop → tools → context → facts，与 AgentSession.DisposeAsync 同序：
-            // 先摘挂在别人身上的，再拆被挂的。
+            // 倒序 = extensions → loop → tools → context → facts → events，与 AgentSession.DisposeAsync 同序：
+            // 先摘挂在别人身上的，再拆被挂的；分发器最后放（它是唯一"谁都不挂着"的共享件）。
             if (!handedOff)
             {
                 for (var i = created.Count - 1; i >= 0; i--)

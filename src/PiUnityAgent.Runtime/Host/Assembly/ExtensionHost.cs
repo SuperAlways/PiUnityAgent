@@ -21,14 +21,18 @@ internal sealed class ExtensionHost : IDisposable
     private SessionFacts? _facts;
     private ContextAssembler? _context;
     private ToolRegistry? _tools;
+    private EventDispatcher? _dispatcher;
     private bool _disposed;
 
-    /// <summary>只存引用、不解引用（三个依赖是"扩展能挂到哪些聚合上"的入口）。</summary>
-    internal ExtensionHost(SessionFacts facts, ContextAssembler context, ToolRegistry tools)
+    /// <summary>只存引用、不解引用（前三个依赖是"扩展能挂到哪些聚合上"的入口）。</summary>
+    /// <remarks>第 ④ 个 <paramref name="dispatcher"/>（P5.3）：与传给 <c>AgentLoop</c> / <c>AgentSession</c> 的是
+    /// <b>同一个实例</b>——扩展注册事件走这条路，不另造分发器。<b>不判 null</b>、本阶段不解引用。</remarks>
+    internal ExtensionHost(SessionFacts facts, ContextAssembler context, ToolRegistry tools, EventDispatcher dispatcher)
     {
         _facts = facts;
         _context = context;
         _tools = tools;
+        _dispatcher = dispatcher;
     }
 
     /// <summary>封口过了吗（<c>35</c> §7.2）；一旦为 <c>true</c> 不再回落。</summary>
@@ -50,5 +54,6 @@ internal sealed class ExtensionHost : IDisposable
         _facts = null;
         _context = null;
         _tools = null;
+        _dispatcher = null;
     }
 }

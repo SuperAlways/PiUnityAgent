@@ -18,7 +18,7 @@ public sealed class AssemblyOrderTests
         await AgentSessionFactory.BuildAsync("k", opts, "w1", new TestHost(), trace, default);
 
         Assert.Equal(
-            new[] { "store", "session", "context", "tools", "guards", "loop", "extensions", "agent" },
+            new[] { "store", "events", "session", "context", "tools", "guards", "loop", "extensions", "agent" },
             trace.Steps);
     }
 

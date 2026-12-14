@@ -152,9 +152,9 @@ public sealed class SessionHostTests
         Assert.False(await h.DeleteAsync("nope", default));
         Assert.Empty(trace.Steps);                                  // 没条目 = 一步都不记
 
-        await h.GetOrCreateSessionAsync("k", null, default);         // 装配 8 步：store..agent
+        await h.GetOrCreateSessionAsync("k", null, default);         // 装配 9 步：store..agent（P5.3 起多了 events）
         var beforeDelete = trace.Steps.Count;
-        Assert.Equal(8, beforeDelete);
+        Assert.Equal(9, beforeDelete);
 
         Assert.True(await h.DeleteAsync("k", default));
         Assert.Equal(0, h.LiveCount);

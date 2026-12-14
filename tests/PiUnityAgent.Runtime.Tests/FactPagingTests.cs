@@ -214,9 +214,11 @@ public sealed class FactPagingTests
         var facts = SessionFacts.Create(store, "w1", "yaolao/chat", files);
         var context = new ContextAssembler(facts, null);
         var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>());
-        var loop = new AgentLoop(facts, context, tools, Array.Empty<IToolGuard>(), null, new TestHost());
-        var extensions = new ExtensionHost(facts, context, tools);
+        // P5.3：三个构造拿<b>同一个</b>分发器（它们是一套装配，不是三份）。
+        var events = new EventDispatcher("yaolao/chat");
+        var loop = new AgentLoop(facts, context, tools, Array.Empty<IToolGuard>(), null, new TestHost(), events);
+        var extensions = new ExtensionHost(facts, context, tools, events);
         var options = new AgentSessionOptions("yaolao/chat", string.Empty, Array.Empty<ITool>());
-        return new AgentSession("yaolao/chat", facts, context, tools, loop, extensions, options);
+        return new AgentSession("yaolao/chat", facts, context, tools, loop, extensions, events, options);
     }
 }
