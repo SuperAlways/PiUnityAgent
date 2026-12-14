@@ -203,7 +203,7 @@ public sealed record AgentStatus
 
     // —— 身份（A 面）——
     public required string SessionKey        { get; init; }   // ✅ A9 已收口（D-256）：业务键是 string；08 的 struct 已更名 StorageKey
-    public long          WorldGeneration     { get; init; }
+    public long          WorldGeneration     { get; init; }   // P5.4：恒 0——没有生产者（P5.9 才写）
 
     // —— 模型与配置（C 面）——
     public string        ModelName           { get; init; }
@@ -313,7 +313,7 @@ IReadOnlyList<AgentMessage> Messages => Volatile.Read(ref _published);
 | 给什么 | 接口 | 形态 |
 |---|---|---|
 | **历史原料** | `GetRecentEntries(max, kinds)` / `GetHistoryAsync(HistoryQuery)` | `SessionEntry`，分页 |
-| **流式增量** | `UiDelta` 队列 | 未完成的文本 / 思考片段 |
+| **流式增量** | `UiDelta` 队列（**P5.4 起暂不提供**，流式走 `GetCurrentPartialAsync`；`TODO` 给 P5.9） | 未完成的文本 / 思考片段 |
 
 `ChatItem` + 投影函数外置到 `samples/UiProjector`：想用就复制，想改就改，**框架不认识它**。
 
