@@ -394,6 +394,32 @@ public class FactSerializationTests
     }
 
     [Fact]
+    public async Task Exists_asks_the_underlying_store_only_once()
+    {
+        // 缓存（_exists / _written）的守卫：把 I-1 的"一生问一次"钉住。删掉缓存、或删掉 append 里的
+        // `_written = true;`、或删掉 DeleteAsync 里那两行重置，这条都会红（变异实测见报告 §十三）。
+        var files = new RecordingFileStore();
+        var store = new JsonlSessionStore(files, "World_w1/sessions/k.jsonl");
+
+        _ = store.Exists; _ = store.Exists; _ = store.Exists;
+        Assert.Equal(1, files.CountOf("exists"));
+
+        await store.AppendAsync(new MessageEntry
+        {
+            Message = new UserMessage { Content = MessageContent.From("药老，在吗？"), Timestamp = 1 },
+        }, CancellationToken.None);
+
+        // 值也要断：只断调用次数的话，"append 之后缓存失效、退回初始的 false" 这种错法照样全绿
+        // （初始三次问盘已经把 _exists 钉成 false，不会再产生一次调用）。
+        Assert.True(store.Exists);
+        Assert.Equal(1, files.CountOf("exists"));   // 写过就不必再问盘
+
+        await store.DeleteAsync(CancellationToken.None);
+        Assert.False(store.Exists);                  // 删后必须立刻为假
+        Assert.Equal(1, files.CountOf("exists"));    // 也不必再问盘
+    }
+
+    [Fact]
     public async Task Invalid_header_throws_InvalidDataException()
     {
         // ① 第一行是 {"type":"message",...}（一条 entry，不是 header）：那一行本身合法，但**不是会话文件的 header**。
@@ -521,8 +547,14 @@ public class FactSerializationTests
 
         public List<string> Calls { get; } = new List<string>();
 
+        /// <summary>某个方法被调了几次（<c>"append"</c> / <c>"exists"</c> / <c>"flush"</c> …）。</summary>
+        public int CountOf(string method) => Calls.Count(c => string.Equals(c, method, StringComparison.Ordinal));
+
         public Task<bool> ExistsAsync(string relativePath, CancellationToken ct)
-            => _inner.ExistsAsync(relativePath, ct);
+        {
+            Calls.Add("exists");
+            return _inner.ExistsAsync(relativePath, ct);
+        }
 
         public Task<string?> ReadAllTextAsync(string relativePath, CancellationToken ct)
             => _inner.ReadAllTextAsync(relativePath, ct);

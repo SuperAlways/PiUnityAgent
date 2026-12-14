@@ -45,7 +45,8 @@ internal static class EntrySerializer
     /// <summary>读一行 JSON。</summary>
     /// <param name="line">一行 JSON（不含行尾 <c>\n</c>，行尾由读侧切掉）。</param>
     /// <param name="failure">失败时是<b>实际吞掉的那个异常的类型名</b>（<c>JsonException</c> / <c>NotSupportedException</c>），
-    /// 成功时是空串；<paramref name="line"/> 为 <c>null</c> 时是 <c>NullLine</c>（那是读侧的守卫，不是 STJ 的错）。</param>
+    /// 成功时是空串。没有异常但也没有条目的两种情形都标 <c>NullLine</c>：<paramref name="line"/> 本身是 <c>null</c>
+    /// （读侧守卫），或这一行是<b>字面量 <c>null</c></b>（合法 JSON，STJ 返回 null 而不抛）。</param>
     /// <returns>解析成功返回条目；坏行返回 <c>null</c>，<b>不抛</b>。</returns>
     /// <remarks>
     /// <para><b>两种异常都要吞</b>：读侧的语义是"一行坏 = 跳过这一行"，不该依赖 STJ 在哪个版本抛哪一种。</para>
@@ -74,7 +75,12 @@ internal static class EntrySerializer
 
         try
         {
-            return JsonSerializer.Deserialize<FileEntry>(line, Json);
+            var entry = JsonSerializer.Deserialize<FileEntry>(line, Json);
+
+            // 字面量 null 是**合法 JSON**：STJ 返回 null 而不抛，failure 若留空，摘要就成了 "L2: "（冒号后空）。
+            if (entry is null) failure = "NullLine";
+
+            return entry;
         }
         catch (JsonException)
         {

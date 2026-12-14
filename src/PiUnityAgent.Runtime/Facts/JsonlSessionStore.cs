@@ -47,9 +47,11 @@ public sealed class JsonlSessionStore : ISessionStore
     private readonly string _relativePath;
 
     // "文件在不在"的缓存：null = 还没问过，问过就记住（Exists 是同步属性，不许每次打盘——review I-1）。
+    // 只记"问盘问到的答案"：自己写过这件事由下面那颗 _written 表达，append 不写这里。
     private bool? _exists;
 
-    // 本实例写过至少一行：写过就必然存在，比缓存更硬。DeleteAsync 会把它清掉。
+    // 本实例写过至少一行：写过就必然存在，比缓存更硬（删掉它 Exists 会在 append 之后退回问盘 / 说 false，
+    // 「Exists_asks_the_underlying_store_only_once」这条测试钉的就是它）。DeleteAsync 会把它清掉。
     private bool _written;
 
     private int _skippedLineCount;
@@ -82,10 +84,13 @@ public sealed class JsonlSessionStore : ISessionStore
     /// <para><b>谁不许把 <see cref="Exists"/> 放进热路径</b>：调用方（<c>SessionFacts</c>）不许逐帧 / 逐 append 问它。
     /// 一遍会话里"文件在不在"的常态答案由调用方自己那颗布尔记（<c>SessionFacts</c> 的"已写过 header"就是那颗）；
     /// 本属性只在"打开会话 / 第一次落盘判定"时问一次。</para>
-    /// <para><b>缓存的代价</b>：文件被<b>外部</b>删掉 / 创建时本实例不察觉。本实例是这条路径的唯一写者，唯一会变的是
-    /// 玩家手删：那时 <see cref="ReadAllAsync"/> 会因"读不到 header"抛 <see cref="InvalidDataException"/>——
-    /// 这是有意的，静默当"没有文件"会让上层在无 header 的文件上继续 append，造出一份永久读不回来的文件
-    /// （review §六-2 的反证）。</para>
+    /// <para><b>已知失效窗口（不堵）</b>：文件被<b>外部</b>删除（玩家手删、清理工具）后，本实例仍认为它存在，
+    /// 后续 <see cref="AppendAsync"/> 会写出一份<b>没有 header</b> 的文件，而 <see cref="ReadAllAsync"/> 对它会
+    /// <b>永久</b>抛 <see cref="InvalidDataException"/>（"存在但没有 header"）。<b>不堵这个窗口</b>——堵它要每次
+    /// append 都问盘，等于把 I-1 修掉的东西原样装回去。</para>
+    /// <para><b>为什么可接受</b>：<c>20</c> §3.3 的删除路径是"整档删除 + 先 Dispose 会话"，外部中途删单个文件不在契约内；
+    /// 真发生时诊断里会有这条 <see cref="InvalidDataException"/>，玩家至少看得见。本类的 <see cref="DeleteAsync"/> 会清掉
+    /// 两个字段，所以"走框架删"的路径不会触发这个窗口。</para>
     /// </remarks>
     public bool Exists
         => _written || (_exists ??= _files.ExistsAsync(_relativePath, CancellationToken.None).GetAwaiter().GetResult());
@@ -123,8 +128,8 @@ public sealed class JsonlSessionStore : ISessionStore
 
         await _files.AppendLineAsync(_relativePath, EntrySerializer.Serialize(entry), ct).ConfigureAwait(false);
 
-        // 追加成功 = 文件一定在：此后 Exists 不必再问盘（flush 抛了也一样——行已经进了文件）。
-        _exists = true;
+        // 追加成功 = 文件一定在：由 _written 表达（比缓存硬，不必问盘；flush 抛了也一样——行已经进了文件）。
+        // 这里**不**写 _exists：那一格只记"问盘问到的答案"，两格各管一条路，删掉任何一格都会被测试抓住。
         _written = true;
 
         if (IsDurable(entry))
