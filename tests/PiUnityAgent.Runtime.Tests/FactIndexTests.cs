@@ -50,6 +50,31 @@ public class FactIndexTests
     private static SessionInfoEntry Info(string id, string? parentId, string? name)
         => new SessionInfoEntry { Id = id, ParentId = parentId, Name = name };
 
+    private static MessageEntry ToolResult(string id, string? parentId, long timestamp)
+        => new MessageEntry
+        {
+            Id = id,
+            ParentId = parentId,
+            TimestampUtcTicks = timestamp,
+            Message = new ToolResultMessage
+            {
+                ToolCallId = "call-1",
+                ToolName = "read",
+                Content = new ContentBlock[] { new TextContent { Text = "结果" } },
+                IsError = false,
+                Timestamp = timestamp,
+            },
+        };
+
+    private static MessageEntry SystemPrompt(string id, string? parentId, long timestamp)
+        => new MessageEntry
+        {
+            Id = id,
+            ParentId = parentId,
+            TimestampUtcTicks = timestamp,
+            Message = new SystemMessage { Content = MessageContent.From("系统提示"), Timestamp = timestamp },
+        };
+
     private static string[] Ids(IEnumerable<SessionEntry> entries) => entries.Select(e => e.Id).ToArray();
 
     /// <summary>按序吐出候选的 <see cref="Func{TResult}"/>：让 <c>NewId</c> 的碰撞重试可确定性地钉住。</summary>
@@ -92,6 +117,46 @@ public class FactIndexTests
         Assert.Equal("s2", index.LeafId);
         Assert.NotNull(index.Get("s2"));
         Assert.Equal("第二章", index.LatestSessionName);
+    }
+
+    [Fact]
+    public void Append_advances_the_leaf_even_for_session_info()
+    {
+        // T8 的另一半：构造里那条规则（leaf 逐条推进、不看 kind）在**写路径**上同样成立。
+        // 变异体是"session_info 跳过它所以不推进 leaf"（D-282 的经典错法）——只删 Append 的推进，这条就红。
+        var index = new EntryIndex(Array.Empty<SessionEntry>());
+
+        index.Append(User("u1", null, "开场", 1));
+        index.Append(Info("s1", "u1", "改名"));
+
+        Assert.Equal("s1", index.LeafId);                 // leaf 被 session_info 抢到
+        Assert.Equal(new[] { "u1" }, Ids(index.Path));    // 但 Path 里没有它
+        Assert.Equal("改名", index.LatestSessionName);    // 写路径的第一半：索引更新完名字就可见（不等落盘）
+
+        // 链不断在它身上：下一条的父是 session_info，而不是"跳过它之后的上一个可见节点"。
+        var next = index.Stamp(User(string.Empty, null, "继续", 0));
+        Assert.Equal("s1", next.ParentId);
+    }
+
+    [Fact]
+    public void Append_keeps_Stamp_and_Path_consistent()
+    {
+        // 生产里的唯一写法：每条都 Stamp → Append。链、leaf、Path 三者必须与文件顺序一致。
+        var index = new EntryIndex(Array.Empty<SessionEntry>());
+
+        var first = index.Stamp(User(string.Empty, null, "第一句", 0));
+        index.Append(first);
+
+        var second = index.Stamp(ToolResult(string.Empty, null, 0));
+        index.Append(second);
+
+        var third = index.Stamp(User(string.Empty, null, "第二句", 0));
+        index.Append(third);
+
+        Assert.Equal(first.Id, second.ParentId);     // parentId = 上一条（Stamp 从 leaf 取）
+        Assert.Equal(second.Id, third.ParentId);
+        Assert.Equal(third.Id, index.LeafId);
+        Assert.Equal(new[] { first.Id, second.Id, third.Id }, Ids(index.Path));   // Count == 3 且 root→leaf
     }
 
     [Fact]
@@ -195,6 +260,33 @@ public class FactIndexTests
     }
 
     [Fact]
+    public void Only_user_and_assistant_messages_count_as_conversation()
+    {
+        // spec §4.5 单独写了"DiscardedCount 为什么只数对话"：四个排除项逐个压住（变异体把它们放宽成
+        // "是 MessageEntry 就算"，这里必须红）。
+        Assert.True(EntryIndex.IsConversation(User("u1", null, "问", 1)));
+        Assert.True(EntryIndex.IsConversation(Assistant("a1", "u1", 2)));
+        Assert.False(EntryIndex.IsConversation(ToolResult("t1", "a1", 3)));
+        Assert.False(EntryIndex.IsConversation(SystemPrompt("s1", "t1", 4)));
+        Assert.False(EntryIndex.IsConversation(Info("i1", "s1", "改名")));   // 根本不是 MessageEntry
+
+        // 端到端一半：样本里插一条工具结果，DiscardedCount 不能把它算进去（a1 + u2 + a2 = 3，不是 4）。
+        var index = new EntryIndex(new SessionEntry[]
+        {
+            User("u1", null, "问", 1),
+            Assistant("a1", "u1", 2),
+            ToolResult("t1", "a1", 3),
+            User("u2", "t1", "再问", 4),
+            Assistant("a2", "u2", 5),
+        });
+
+        var points = index.ForkPoints();
+        Assert.Equal(2, points.Count);
+        Assert.Equal(3, points[0].DiscardedCount);
+        Assert.Equal(1, points[1].DiscardedCount);
+    }
+
+    [Fact]
     public void Stamp_fills_id_parent_and_millisecond_timestamp()
     {
         // T21
@@ -207,10 +299,9 @@ public class FactIndexTests
         Assert.Equal("u1", stamped.ParentId);                        // parentId = 写入那一刻的 leaf
         Assert.Equal(typeof(SessionInfoEntry), stamped.GetType());   // with 保持运行时的具体类型
         Assert.Matches("^[0-9a-f]{8}$", stamped.Id);                 // 8 位小写 hex
-        Assert.InRange(stamped.TimestampUtcTicks, before, after);    // 毫秒（不是 DateTime.Ticks）
-        Assert.Equal(
-            stamped.TimestampUtcTicks,
-            DateTimeOffset.FromUnixTimeMilliseconds(stamped.TimestampUtcTicks).ToUnixTimeMilliseconds());
+        // 毫秒（不是 DateTime.Ticks）：两个界都是 ToUnixTimeMilliseconds()，ticks 值（≈6.4e17）进不了这个区间。
+        // 只留这条——"FromUnixTimeMilliseconds 再 ToUnixTimeMilliseconds 自往返"对区间内任何值恒成立，是恒真断言（review I3）。
+        Assert.InRange(stamped.TimestampUtcTicks, before, after);
 
         // 空索引：第一条没有父（parentId = null 只有一个合法来源，就是"还没有 leaf"）。
         Assert.Null(new EntryIndex(Array.Empty<SessionEntry>()).Stamp(new SessionInfoEntry { Name = "x" }).ParentId);

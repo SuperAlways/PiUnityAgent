@@ -321,8 +321,14 @@ internal sealed class EntryIndex
         return false;
     }
 
-    // "对话条目"= 用户或助手的消息；工具结果 / system / custom_message 都不算（DiscardedCount 的文案是"几条对话"）。
-    private static bool IsConversation(SessionEntry entry)
+    /// <summary>"对话条目" = <see cref="MessageEntry"/> 且消息是 user / assistant——<c>DiscardedCount</c> 只数它。</summary>
+    /// <remarks>
+    /// <para>工具结果 / system / <c>custom_message</c> 都不算：<c>DiscardedCount</c> 的文案是"将丢弃几条对话"，
+    /// 把工具往返也算进去，玩家看到的数就对不上他理解的"条"（spec §4.5 为这条单独写了"为什么只数对话"）。</para>
+    /// <para><b><c>internal</c> 而不是 <c>private</c></b>：排除项（toolResult / system）在分叉点的正常样本里根本不出现，
+    /// 只能直接对谓词断言；也<b>不开 <c>public</c></b>——mod 不需要知道这个口径。</para>
+    /// </remarks>
+    internal static bool IsConversation(SessionEntry entry)
         => entry is MessageEntry message
            && (message.Message is UserMessage || message.Message is AssistantMessage);
 
