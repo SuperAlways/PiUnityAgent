@@ -22,10 +22,20 @@ namespace PiUnityAgent.Runtime.Facts;
 /// </remarks>
 internal static class EntrySerializer
 {
-    /// <summary>序列化选项。<b>只有 <see cref="JsonSerializerOptions.WriteIndented"/> 一行</b>——见类型注释里的取舍。</summary>
+    /// <summary>序列化选项：全仓唯一一份（见类型注释）。</summary>
+    /// <remarks>
+    /// <para><b>camelCase</b>：pi 全线 camelCase，<c>20</c> §1.3 的示例也是（<c>"id"</c> / <c>"parentId"</c> /
+    /// <c>"timestamp"</c>）。落盘是人要看、要 grep、要 diff 的文件，不是线协议——键名得是小写驼峰。</para>
+    /// <para><b>不转义中文</b>：默认 encoder 把 <c>药老</c> 写成 <c>\u836F\u8001</c>，玩家打开文件看不懂，
+    /// 也没法 grep（<c>20</c> §1.3 理由④「人能看、能 grep、能 diff」）。<c>UnsafeRelaxedJsonEscaping</c> 的
+    /// "Unsafe" 指"内容嵌进 HTML 不安全"——我们写的是文件、不进 HTML，正是它该用的场景。</para>
+    /// <para><b>仍然不设 <c>DefaultIgnoreCondition</c></b>：见类型注释（<c>ParentId</c> 必须是 <c>null</c> 也要出现）。</para>
+    /// </remarks>
     internal static readonly JsonSerializerOptions Json = new JsonSerializerOptions
     {
         WriteIndented = false,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
     };
 
     /// <summary>写成一行 JSON（不含换行符；行尾的 <c>\n</c> 由写侧负责，它是 commit point）。</summary>

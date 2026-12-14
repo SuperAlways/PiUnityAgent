@@ -1,8 +1,11 @@
+using System.Text.Json.Serialization;
+
 namespace PiUnityAgent.Ai.Types;
 
 /// <summary>System prompt message. Later system messages patch sections or the tool set.</summary>
 public sealed record SystemMessage : Message
 {
+    [JsonIgnore]
     public override string Role => "system";
 
     /// <summary>Instruction text or blocks.</summary>

@@ -1,7 +1,10 @@
+using System.Text.Json.Serialization;
+
 namespace PiUnityAgent.Ai.Types;
 
 public sealed record ToolResultMessage : Message
 {
+    [JsonIgnore]
     public override string Role => "toolResult";
 
     public required string ToolCallId { get; init; }

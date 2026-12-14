@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace PiUnityAgent.Runtime.Entries;
 
 /// <summary>11 种 entry 的抽象基类：三个公共字段（20 §2；spec §3.3。名字统一为 <c>SessionEntry</c>，D-240）。</summary>
@@ -6,8 +8,9 @@ namespace PiUnityAgent.Runtime.Entries;
 /// <c>ParentId</c> 为 <c>null</c> 表示根、<c>TimestampUtcTicks</c> 是 <c>long</c> 而不是 ISO 字符串（20 §2.3）。</para>
 /// <para><b>写法偏离（spec §4.2）</b>：20 §2 的 <c>required</c> 是"必填"的文档记号，代码用 <c>init</c> + 默认值——
 /// <c>required</c> 是 C# 11，mod 在 Unity 内置编译器（C# 9）里编不过。</para>
-/// <para><b>JSON 特性在 <see cref="FileEntry"/>（根）上，本层不带</b>：判别字段 <c>type</c> 与 12 个
-/// <c>[JsonDerivedType]</c> 都挂在根上，这里只有形状（spec §4.1 纪律 1：只挂根，不重复挂）。</para>
+/// <para><b>JSON 特性分两处</b>：判别字段 <c>type</c> 与 12 个 <c>[JsonDerivedType]</c> 挂在根
+/// <see cref="FileEntry"/> 上（spec §4.1 纪律 1：只挂根，不重复挂）；本层只有一个 <c>[JsonPropertyName]</c>——
+/// <see cref="TimestampUtcTicks"/> 的线名是 <c>timestamp</c>，camelCase 策略覆盖不到。</para>
 /// </remarks>
 public abstract record SessionEntry : FileEntry
 {
@@ -18,6 +21,9 @@ public abstract record SessionEntry : FileEntry
     public string? ParentId { get; init; }
 
     /// <summary>UTC ticks（20 §2.3：<c>long</c>，不用 ISO 字符串）。</summary>
+    /// <remarks>线名是 <c>timestamp</c>（20 §1.3 的示例），<b>不是</b> <c>timestampUtcTicks</c>：
+    /// camelCase 策略覆盖不到"名字本身就换了"的这一个，所以单独标。</remarks>
+    [JsonPropertyName("timestamp")]
     public long TimestampUtcTicks { get; init; }
 }
 

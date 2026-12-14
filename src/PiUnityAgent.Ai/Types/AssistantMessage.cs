@@ -1,7 +1,10 @@
+using System.Text.Json.Serialization;
+
 namespace PiUnityAgent.Ai.Types;
 
 public sealed record AssistantMessage : Message
 {
+    [JsonIgnore]
     public override string Role => "assistant";
 
     public required IReadOnlyList<ContentBlock> Content { get; init; }

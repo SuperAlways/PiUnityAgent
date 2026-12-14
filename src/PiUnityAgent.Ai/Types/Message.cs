@@ -25,6 +25,9 @@ namespace PiUnityAgent.Ai.Types;
 public abstract record Message
 {
     /// <summary>Wire role name: system, user, assistant, or toolResult.</summary>
+    /// <remarks>判别符由 <c>[JsonPolymorphic]</c> 写成 <c>role</c>，这里<b>不该</b>再序列化一份。
+    /// <b>注意 STJ 只看运行时最派生的声明</b>：本特性对抽象成员有效，但四个 override 必须各自重标一次
+    /// <c>[JsonIgnore]</c>，否则会多写一个 <c>"Role":"user"</c>（2026-12-14 实测）。</remarks>
     [JsonIgnore]
     public abstract string Role { get; }
 

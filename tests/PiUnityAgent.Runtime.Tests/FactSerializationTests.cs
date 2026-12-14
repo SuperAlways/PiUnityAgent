@@ -113,4 +113,20 @@ public class FactSerializationTests
         Assert.Equal(12, typeof(FileEntry).Assembly.GetTypes()
             .Count(t => t != typeof(FileEntry) && typeof(FileEntry).IsAssignableFrom(t) && !t.IsAbstract));
     }
+
+    [Fact]
+    public void Wire_names_are_camel_case_and_carry_no_duplicate_role()
+    {
+        var line = EntrySerializer.Serialize(new MessageEntry
+        {
+            Message = new UserMessage { Timestamp = 1764L, Content = MessageContent.From("药老") },
+        });
+
+        Assert.Contains("\"parentId\":", line);          // camelCase，不是 "ParentId"
+        Assert.DoesNotContain("\"ParentId\"", line);
+        Assert.Contains("\"timestamp\":", line);         // 不是 "timestampUtcTicks"
+        Assert.DoesNotContain("timestampUtcTicks", line);
+        Assert.DoesNotContain("\"Role\"", line);         // 判别符已经有 role
+        Assert.Contains("药老", line);                   // 中文不转义
+    }
 }
