@@ -199,21 +199,31 @@ public sealed class EventDispatchTests
     }
 
     // T14：同一个委托注册两次 = 两个独立订阅，退订按**实例身份**、不按委托相等。
+    // 退订的是**后注册**的那个：按委托相等实现（FindIndex(x => x.Listener == sub.Listener)）删掉的是**先注册**的
+    // → 下面「Kind 序列」那条会红（会把 ToolEnded 收两次、TurnStarted 收一次）。
     [Fact]
     public void The_same_listener_registered_twice_is_two_independent_subscriptions()
     {
         var d = new EventDispatcher("k");
         var got = new List<AgentSessionEvent>();
         Action<AgentSessionEvent> listener = got.Add;
-        var first = d.Subscribe(listener, null);
-        using var second = d.Subscribe(listener, null);
+
+        using var first = d.Subscribe(listener, new[] { AgentSessionEventKind.TurnStarted });  // 先注册的先活着
+        var second = d.Subscribe(listener, new[] { AgentSessionEventKind.ToolEnded });         // 退订这一个
 
         d.Publish(AgentSessionEventKind.TurnStarted, null); d.Drain();
-        first.Dispose();                                    // 只退第一个（身份驱动，不是委托相等）
-        d.Publish(AgentSessionEventKind.TurnStarted, null); d.Drain();
+        d.Publish(AgentSessionEventKind.ToolEnded, null);   d.Drain();
 
-        Assert.Equal(3, got.Count);                         // 第 1 条两次 + 第 2 条一次（first 已退）
+        second.Dispose();                                   // 只退第二个（身份驱动，不是委托相等）
+        d.Publish(AgentSessionEventKind.TurnStarted, null); d.Drain();
+        d.Publish(AgentSessionEventKind.ToolEnded, null);   d.Drain();
+
+        Assert.Equal(3, got.Count);                         // 第 1 条 TurnStarted 两次 + 第 2 条 ToolEnded 一次
         Assert.Equal(1, d.SubscriberCount);
+        // 剩下的是**第一个**：ToolEnded 那条退订后再没来过。按委托相等实现会退错人 → 这里变成 TurnStarted, ToolEnded, ToolEnded
+        Assert.Equal(
+            new[] { AgentSessionEventKind.TurnStarted, AgentSessionEventKind.ToolEnded, AgentSessionEventKind.TurnStarted },
+            got.Select(e => e.Kind).ToArray());
     }
 
     // T15：作废后不再送出，但队列不清——关闭时积了多少还要看得见（`Count` 仍读得到）。
@@ -342,6 +352,34 @@ public sealed class EventDispatchTests
         {
             await session.DisposeAsync();
         }
+    }
+
+    // ——— 接线层：G7 的两条反向语义（终审 M2）———
+    // 上面 T15/T17 只在**裸 dispatcher** 上验过「作废后 Drain 恒 0 / Subscribe 抛」，钉不住
+    // `AgentSession.DisposeAsync` 第 ③ 步那行 `_dispatcher.Dispose()`——整行删掉当时 199 条全绿。
+
+    // 「session 关闭 → 订阅全部作废」：删掉 `_dispatcher.Dispose()`，这里就不抛了（T17 变成了死代码）。
+    [Fact]
+    public async Task Subscribe_on_a_disposed_session_throws()
+    {
+        var session = (AgentSession)await AgentSessionFactory.BuildAsync(
+            "k", AgentSessionOptions.Minimal("k"), "w1", new TestHost(), trace: null, default);
+        await session.DisposeAsync();
+
+        Assert.Throws<ObjectDisposedException>(() => session.Subscribe(_ => { }, null));
+    }
+
+    // 「Publish 作废后静默」：生产端可能是 loop 线程在收尾，抛会打断 `23` 附二 的倒序拆卸（spec §4.6）。
+    // 变异：把 `EventDispatcher.Publish` 的 `if (_disposed) return;` 改成 throw → 这条红。
+    [Fact]
+    public async Task Publish_after_dispose_is_silent_not_an_exception()
+    {
+        var session = (AgentSession)await AgentSessionFactory.BuildAsync(
+            "k", AgentSessionOptions.Minimal("k"), "w1", new TestHost(), trace: null, default);
+        await session.DisposeAsync();
+
+        var ex = Record.Exception(() => session.Publish(AgentSessionEventKind.TurnStarted, null));
+        Assert.Null(ex);
     }
 }
 
