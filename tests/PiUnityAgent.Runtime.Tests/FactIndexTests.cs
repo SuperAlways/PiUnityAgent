@@ -167,7 +167,9 @@ public class FactIndexTests
     public void Fork_points_are_user_messages_with_turn_index_and_discarded_count()
     {
         // T11：4 条对话 u1 / a1 / u2 / a2 → 2 个分叉点。
-        // u1 之后是 a1 + u2 + a2 三条对话（4 − 1 条自己 = 3）；u2 之后只剩 a2 一条。
+        // DiscardedCount 按定义（spec §4.5 的表 / task-3-brief Step 3）= 该条之后 Path 上的对话条目数
+        // （MessageEntry 且 user | assistant）：u1 之后是 a1 + u2 + a2 = 3，u2 之后只剩 a2 = 1。
+        // 简报的示例写"u1 == 2（它之后的 u2、a2）"，与本段的定义对不上——按定义实现，差异记在 task-3-report §五.2。
         var index = new EntryIndex(new SessionEntry[]
         {
             User("u1", null, "第一句", 1_700_000_000_123),
