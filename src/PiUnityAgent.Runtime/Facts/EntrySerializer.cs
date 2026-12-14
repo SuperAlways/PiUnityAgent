@@ -43,6 +43,9 @@ internal static class EntrySerializer
     internal static string Serialize(FileEntry entry) => JsonSerializer.Serialize(entry, Json);
 
     /// <summary>读一行 JSON。</summary>
+    /// <param name="line">一行 JSON（不含行尾 <c>\n</c>，行尾由读侧切掉）。</param>
+    /// <param name="failure">失败时是<b>实际吞掉的那个异常的类型名</b>（<c>JsonException</c> / <c>NotSupportedException</c>），
+    /// 成功时是空串；<paramref name="line"/> 为 <c>null</c> 时是 <c>NullLine</c>（那是读侧的守卫，不是 STJ 的错）。</param>
     /// <returns>解析成功返回条目；坏行返回 <c>null</c>，<b>不抛</b>。</returns>
     /// <remarks>
     /// <para><b>两种异常都要吞</b>：读侧的语义是"一行坏 = 跳过这一行"，不该依赖 STJ 在哪个版本抛哪一种。</para>
@@ -54,10 +57,20 @@ internal static class EntrySerializer
     /// 与 <see cref="JsonException"/> 的区别是实现细节、且<b>随运行时版本变</b>（本仓测试宿主跑 .NET 10 的
     /// STJ 10，Unity 侧是 netstandard2.1 + STJ 8.0.5 NuGet），所以两个 catch 都留，不依赖"哪个版本抛哪个"。</item>
     /// </list>
+    /// <para><b>为什么把类型带出来（<paramref name="failure"/>）</b>：诊断摘要要写"这行为什么没用"。固定写死
+    /// <c>JsonException</c> 在 <c>{}</c> 这条路上是假话（它抛的是 <see cref="NotSupportedException"/>），而"手改丢了
+    /// <c>type</c>"恰恰是最常见的坏法。带出来的只是**这一次实际吞掉的类型名**——它随 STJ 版本漂移，所以下游只该
+    /// 把它当线索，不该当稳定分类。</para>
     /// </remarks>
-    internal static FileEntry? TryDeserialize(string line)
+    internal static FileEntry? TryDeserialize(string line, out string failure)
     {
-        if (line is null) return null;   // 上游可能给 null；读侧语义是一律不抛
+        failure = string.Empty;
+
+        if (line is null)   // 上游可能给 null；读侧语义是一律不抛
+        {
+            failure = "NullLine";
+            return null;
+        }
 
         try
         {
@@ -65,10 +78,12 @@ internal static class EntrySerializer
         }
         catch (JsonException)
         {
+            failure = nameof(JsonException);
             return null;
         }
         catch (NotSupportedException)
         {
+            failure = nameof(NotSupportedException);
             return null;
         }
     }

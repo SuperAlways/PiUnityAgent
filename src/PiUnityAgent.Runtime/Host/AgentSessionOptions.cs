@@ -140,8 +140,13 @@ public interface ISessionStore
     string? Location { get; }
 
     /// <summary>文件在不在（懒创建判定 + 恢复分支，<c>20</c> §11.1 的判定树）。</summary>
-    /// <remarks><b>同步属性、异步端口</b>：判定的实现是 <see cref="IFileStore.ExistsAsync"/>，这里同步等它完成
-    /// （实现见 <c>JsonlSessionStore</c>；内存实现的 Task 永远已完成，零等待）。</remarks>
+    /// <remarks>
+    /// <para><b>同步属性、异步端口</b>：实现是 <see cref="IFileStore.ExistsAsync"/>，而实现类<b>只在第一次问盘</b>、之后是
+    /// 内存读——所以一遍会话里最多一次同步等待。<b>前提是 <see cref="IFileStore.ExistsAsync"/> 对本地文件立即完成</b>
+    /// （P5.9 的契约，见该成员）。</para>
+    /// <para><b>调用方不许把它放进热路径</b>：逐帧（<c>SessionFile</c>）与逐 append（首条对话判定）都不许每次问
+    /// <see cref="Exists"/>——一遍会话的常态答案由调用方自己那颗布尔记（<c>SessionFacts</c> 的"已写过 header"就是那颗）。</para>
+    /// </remarks>
     bool Exists { get; }
 
     /// <summary>追加一条文件行（header 与 11 种 entry 都走它；一行一次 append，<b>行尾的 <c>\n</c> 才是 commit point</b>）。</summary>

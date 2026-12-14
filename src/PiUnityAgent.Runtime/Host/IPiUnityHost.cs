@@ -49,6 +49,9 @@ public interface IPiUnityHost
 public interface IFileStore
 {
     /// <summary>文件存在吗。</summary>
+    /// <remarks><b>必须对本地文件立即完成</b>（<c>Task.FromResult(File.Exists(...))</c> 这类，不是建议）：<see cref="ISessionStore.Exists"/>
+    /// 是<b>同步属性</b>，会在这一个 Task 上等（一遍会话一次）。带真 <c>await</c> 的实现会让那次等待落到调用线程，
+    /// 在 Unity 主线程上就是掉帧甚至死锁。</remarks>
     Task<bool> ExistsAsync(string relativePath, CancellationToken ct);
 
     /// <summary>读全文；<b>文件不存在返回 <c>null</c></b>（空文件与没有文件是两件事）。</summary>

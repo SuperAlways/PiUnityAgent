@@ -26,7 +26,8 @@ namespace PiUnityAgent.Runtime.Facts;
 /// <para><b>不做的事</b>：不建目录（第一次 <see cref="AppendAsync"/> 之前文件不存在是合法状态——懒创建，<c>19</c> §B.6.1）、
 /// 不校验父链、不排序（顺序就是文件顺序，<c>20</c> §5.2）。</para>
 /// <para><b>不是线程安全的</b>：一个实例归一个会话所有（<c>SessionHost</c> 每个 key 一份）。<see cref="LastSkippedLineCount"/> /
-/// <see cref="LastSkippedSummaries"/> 是"上次 <see cref="ReadAllAsync"/> 的结果"，并发读时后完成的那次覆盖先完成的。</para>
+/// <see cref="LastSkippedSummaries"/> 是"上次 <see cref="ReadAllAsync"/> 的结果"，并发读时后完成的那次覆盖先完成的；
+/// <see cref="Exists"/> 的缓存字段同理（竞态最多让它多问一次盘）。</para>
 /// </remarks>
 public sealed class JsonlSessionStore : ISessionStore
 {
@@ -44,6 +45,12 @@ public sealed class JsonlSessionStore : ISessionStore
 
     private readonly IFileStore _files;
     private readonly string _relativePath;
+
+    // "文件在不在"的缓存：null = 还没问过，问过就记住（Exists 是同步属性，不许每次打盘——review I-1）。
+    private bool? _exists;
+
+    // 本实例写过至少一行：写过就必然存在，比缓存更硬。DeleteAsync 会把它清掉。
+    private bool _written;
 
     private int _skippedLineCount;
     private IReadOnlyList<string> _skippedSummaries = Array.Empty<string>();
@@ -66,27 +73,37 @@ public sealed class JsonlSessionStore : ISessionStore
 
     /// <inheritdoc />
     /// <remarks>
-    /// <para><b>同步属性 + 异步端口</b>：接口定的是 <c>bool Exists { get; }</c>（spec §4.3），而 <see cref="IFileStore"/> 只有
-    /// <see cref="IFileStore.ExistsAsync"/>，所以这里同步等它完成。<c>MemoryFileStore</c> 的 Task 永远已完成（零等待）；
-    /// Unity 侧（P5.9）的 <c>ExistsAsync</c> 应当是 <c>Task.FromResult(File.Exists(...))</c> 这类同步实现——
-    /// <b>若某个实现真的异步，这里会在调用线程上等一次</b>。</para>
-    /// <para><b>为什么不用缓存</b>：<see cref="Exists"/> 决定"续上还是新建"（<c>20</c> §11.1），缓存一旦与磁盘不一致就是
-    /// 静默走错分支；每次现问，错不了。</para>
+    /// <para><b>为什么可以同步</b>：这个属性<b>一生只问一次盘</b>——问过的答案缓存在 <see cref="_exists"/>，自己写过就
+    /// <see cref="_written"/> 直接为真，之后都是纯内存读。所以整条会话生命周期里最多一次同步等待，不是"每次打盘"
+    /// （review I-1：<c>SessionFile</c> 逐帧读、<c>SetSessionName</c> 逐次读，若每次打盘就是掉帧 / 死锁面）。</para>
+    /// <para><b>端口侧的前提</b>：<see cref="IFileStore.ExistsAsync"/> 必须对本地文件<b>立即完成</b>
+    /// （<c>Task.FromResult(File.Exists(...))</c> 这类）——P5.9 的 <c>UnityHost.Files</c> 是契约要求，不是建议。
+    /// 带真 <c>await</c> 的实现会让这一次等待落到调用线程上。</para>
+    /// <para><b>谁不许把 <see cref="Exists"/> 放进热路径</b>：调用方（<c>SessionFacts</c>）不许逐帧 / 逐 append 问它。
+    /// 一遍会话里"文件在不在"的常态答案由调用方自己那颗布尔记（<c>SessionFacts</c> 的"已写过 header"就是那颗）；
+    /// 本属性只在"打开会话 / 第一次落盘判定"时问一次。</para>
+    /// <para><b>缓存的代价</b>：文件被<b>外部</b>删掉 / 创建时本实例不察觉。本实例是这条路径的唯一写者，唯一会变的是
+    /// 玩家手删：那时 <see cref="ReadAllAsync"/> 会因"读不到 header"抛 <see cref="InvalidDataException"/>——
+    /// 这是有意的，静默当"没有文件"会让上层在无 header 的文件上继续 append，造出一份永久读不回来的文件
+    /// （review §六-2 的反证）。</para>
     /// </remarks>
-    public bool Exists => _files.ExistsAsync(_relativePath, CancellationToken.None).GetAwaiter().GetResult();
+    public bool Exists
+        => _written || (_exists ??= _files.ExistsAsync(_relativePath, CancellationToken.None).GetAwaiter().GetResult());
 
     /// <summary>上次 <see cref="ReadAllAsync"/> 跳过的坏行数（不含空行；给 <c>SessionFacts</c> 取诊断用）。</summary>
     /// <remarks>每次读都重置。header 无效时读会抛，两个诊断属性都停在 0 / 空——抛出的那次没有"哪些行坏了"可谈。</remarks>
     internal int LastSkippedLineCount => _skippedLineCount;
 
-    /// <summary>上次 <see cref="ReadAllAsync"/> 的坏行摘要（形如 <c>L4: JsonException</c>，<b>不含行内容</b>）。</summary>
+    /// <summary>上次 <see cref="ReadAllAsync"/> 的坏行摘要（形如 <c>L4: NotSupportedException</c>，<b>不含行内容</b>）。</summary>
     /// <remarks>
     /// <para><b>为什么不含内容</b>：行里可能整段是玩家对话，而诊断包是给作者看的（<c>23</c> 附六 的脱敏要求，
     /// <c>21</c> §4.2 的三条 payload 纪律之一）。行号 + 原因够定位。</para>
-    /// <para><b><c>JsonException</c> 是读侧的伞名，不是异常类型的断言</b>：<see cref="EntrySerializer.TryDeserialize"/>
-    /// 把 <see cref="System.Text.Json.JsonException"/> 与 <see cref="NotSupportedException"/> 都吞成 <c>null</c>
-    /// （两者都会随 STJ 版本变），所以这里<b>分不出</b>具体是哪种——标签只表示"这行解析不出条目"。
-    /// 中途又出现的第二条 header 行另标 <c>NotAnEntry</c>：它是合法 JSON，只是不是 entry。</para>
+    /// <para><b>标的是实际吞掉的异常类型</b>（<see cref="System.Text.Json.JsonException"/> / <see cref="NotSupportedException"/>），
+    /// 由 <see cref="EntrySerializer.TryDeserialize"/> 带出来——固定写 <c>JsonException</c> 会在最常见的
+    /// "手改丢了 <c>type</c>"（<c>{}</c>）上说假话（review I-2）。<b>但那两个类型随 STJ 版本漂移</b>（.NET 10 的 STJ 10
+    /// 与 Unity 的 STJ 8.0.5 不是同一套触发条件），所以 P5.8 只该把它当"这行为什么没用"的线索，不该当稳定分类，
+    /// 更不该拿它去分支。</para>
+    /// <para>中途又出现的第二条 header 行另标 <c>NotAnEntry</c>：它是合法 JSON，只是不是 entry。</para>
     /// </remarks>
     internal IReadOnlyList<string> LastSkippedSummaries => _skippedSummaries;
 
@@ -105,6 +122,10 @@ public sealed class JsonlSessionStore : ISessionStore
         ct.ThrowIfCancellationRequested();
 
         await _files.AppendLineAsync(_relativePath, EntrySerializer.Serialize(entry), ct).ConfigureAwait(false);
+
+        // 追加成功 = 文件一定在：此后 Exists 不必再问盘（flush 抛了也一样——行已经进了文件）。
+        _exists = true;
+        _written = true;
 
         if (IsDurable(entry))
             await _files.FlushAsync(_relativePath, ct).ConfigureAwait(false);
@@ -152,7 +173,7 @@ public sealed class JsonlSessionStore : ISessionStore
 
             if (header is null)
             {
-                header = EntrySerializer.TryDeserialize(line) as SessionHeader;
+                header = EntrySerializer.TryDeserialize(line, out _) as SessionHeader;
                 if (header is null)
                     throw new InvalidDataException(
                         "会话文件 " + _relativePath + " 的 header 无效：第 " + lineNumber + " 行不是 {\"type\":\"session\"} 行。");
@@ -164,11 +185,12 @@ public sealed class JsonlSessionStore : ISessionStore
                 continue;
             }
 
-            var entry = EntrySerializer.TryDeserialize(line);
+            var entry = EntrySerializer.TryDeserialize(line, out var failure);
             if (entry is null)
             {
+                // failure 是**这次实际吞掉的异常类型**（JsonException / NotSupportedException），不是写死的伞名。
                 skippedCount++;
-                if (skipped.Count < MaxSkippedSummaries) skipped.Add("L" + lineNumber + ": JsonException");
+                if (skipped.Count < MaxSkippedSummaries) skipped.Add("L" + lineNumber + ": " + failure);
                 continue;
             }
 
@@ -197,8 +219,19 @@ public sealed class JsonlSessionStore : ISessionStore
     public Task FlushAsync(CancellationToken ct) => _files.FlushAsync(_relativePath, ct);
 
     /// <inheritdoc />
-    /// <remarks>直接转发（幂等：文件不存在不报错）。</remarks>
-    public Task DeleteAsync(CancellationToken ct) => _files.DeleteAsync(_relativePath, ct);
+    /// <remarks>
+    /// <para>直接转发（幂等：文件不存在不报错）。成功后把"在不在"的缓存清成 <c>false</c>（<see cref="Exists"/> 的第二句是
+    /// <see cref="_exists"/>，不清的话下一读还当文件在）。</para>
+    /// <para><b>不清 <see cref="LastSkippedLineCount"/> / <see cref="LastSkippedSummaries"/></b>：它们是"上次读"的结果，
+    /// 与删文件无关；要看新数字就再读一次。</para>
+    /// </remarks>
+    public async Task DeleteAsync(CancellationToken ct)
+    {
+        await _files.DeleteAsync(_relativePath, ct).ConfigureAwait(false);
+
+        _exists = false;
+        _written = false;
+    }
 
     /// <summary>把业务键变成文件名的一段：<c>[A-Za-z0-9_-]</c> 之外一律替成 <c>_</c>（spec §4.4）。</summary>
     /// <remarks>

@@ -360,7 +360,8 @@ public class FactSerializationTests
         await files.AppendLineAsync(SessionPath, EntrySerializer.Serialize(Header()), CancellationToken.None);
         await files.AppendLineAsync(SessionPath, good(1), CancellationToken.None);
         await files.AppendLineAsync(SessionPath, good(2), CancellationToken.None);
-        await files.AppendLineAsync(SessionPath, "{\"type\":\"message\",\"id\":", CancellationToken.None);   // 手改 / 磁盘损坏
+        await files.AppendLineAsync(SessionPath, "{\"type\":\"message\",\"id\":", CancellationToken.None);   // 半行：JsonException
+        await files.AppendLineAsync(SessionPath, "{}", CancellationToken.None);                            // 合法 JSON、缺 type：NotSupportedException
         await files.AppendLineAsync(SessionPath, good(3), CancellationToken.None);
 
         var store = new JsonlSessionStore(files, SessionPath);
@@ -368,9 +369,28 @@ public class FactSerializationTests
 
         // 中间行坏的待遇是"跳过 + 计数"（20 §1.4：丢一条比整段打不开好），后面那条必须还在。
         Assert.Equal(4, read.Count);                       // header + 3 条完整的
-        Assert.Equal(1, store.LastSkippedLineCount);
-        Assert.Equal("L4: JsonException", store.LastSkippedSummaries[0]);
+        Assert.Equal(2, store.LastSkippedLineCount);
+
+        // 摘要写的是**这次实际吞掉的异常类型**，不是写死的 "JsonException"：
+        // 半行/坏 JSON → JsonException；`{}`（手改丢了 type，20 §2.2 最常见的坏法）→ NotSupportedException。
+        // 这条断言就是 review I-2 的钉：改回固定串，第二项立刻红。
+        Assert.Equal(
+            new[] { "L4: JsonException", "L5: NotSupportedException" },
+            store.LastSkippedSummaries);
         Assert.Equal("e003", ((SessionEntry)read[3]).Id);
+    }
+
+    [Fact]
+    public async Task Reading_a_file_that_does_not_exist_returns_empty_and_does_not_throw()
+    {
+        // "没有文件"与"空文件"是两件事（20 §12.3）：前者返回空列表、不抛，后者抛 InvalidDataException。
+        // 这条分支是懒创建的要害——删掉 `if (!Exists) return ...`，新会话第一次读就会走到"没有 header"那里抛。
+        var store = new JsonlSessionStore(new MemoryFileStore(), "World_w1/sessions/none.jsonl");
+
+        Assert.False(store.Exists);
+        Assert.Empty(await store.ReadAllAsync(CancellationToken.None));
+        Assert.Equal(0, store.LastSkippedLineCount);
+        Assert.False(store.Exists);   // 读完之后仍然是不存在（缓存的答案不许被读操作改写）
     }
 
     [Fact]
