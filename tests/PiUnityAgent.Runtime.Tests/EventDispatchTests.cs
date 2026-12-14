@@ -270,6 +270,20 @@ public sealed class EventDispatchTests
         Assert.Equal(2, d.SubscriberCount);         // **关键**：20 次过滤抛没有把它退订掉
     }
 
+    // 第 16 条（pre-review 补）：Drain 的返回值问的是「事件送到没有」，不是「有没有人处理成功」——
+    // 全部回调都抛，这条事件仍算送达（spec §7.7 的判定：事件确实送到了，是订阅者自己炸的）。
+    [Fact]
+    public void An_event_whose_callbacks_all_throw_still_counts_as_delivered()
+    {
+        var d = new EventDispatcher("k");
+        using var bad = d.Subscribe(_ => throw new InvalidOperationException("boom"), null);
+
+        d.Publish(AgentSessionEventKind.TurnStarted, null);
+
+        Assert.Equal(1, d.Drain());          // 送达了，只是没人成功处理
+        Assert.Equal(0, d.Count);            // 它已经离开队列，不是「还留着」
+    }
+
     /// <summary>自定义集合：枚举即抛（模拟 mod 写坏的 <c>IReadOnlyCollection</c>）。</summary>
     /// <remarks>
     /// <c>IReadOnlyCollection&lt;T&gt;</c> 没有 <c>Contains</c> 成员——<see cref="EventDispatcher"/> 里那句
