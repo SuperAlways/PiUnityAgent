@@ -621,9 +621,18 @@ public sealed class RunLifecycleTests
         Assert.False((await loop.AbortAsync(AbortReason.SessionClosing)).StoppedRun);
     }
 
-    /// <summary>T：abort 恰好落在 run 收尾那一瞬（快照到活跃 run 后、<c>Cancel()</c> 前 CTS 已被 Dispose）——10 个并发全不抛。</summary>
-    /// <remarks>不是"跑完再顺序调 10 次"（那样每次都只走 ① 的早退，测不到竞态）：从 Faux 响应工厂里放行，
-    /// 让 10 个 <c>AbortAsync</c> 与 run 的收尾（Dispose CTS + 清 <c>_activeRun</c>）抢同一个瞬间；重复 20 轮加宽覆盖。</remarks>
+    /// <summary>T：abort 打在“run 在飞”与“run 收尾那一瞬”（快照到活跃 run 后、<c>Cancel()</c> 前 CTS 已被 Dispose）——全部不抛。</summary>
+    /// <remarks>
+    /// <para><b>受控 Faux（TaskCompletionSource）</b>：默认 Faux 在 <c>TokensPerSecond = 0</c> 时整条 run 同步跑完，
+    /// <c>RunAsync</c> 返回时 <c>_activeRun</c> 已是 <c>null</c>——那 10 次 <c>AbortAsync</c> 只会走①的早退。
+    /// 这里让响应工厂停在 <c>release</c> 上：run 真正悬在 provider 回合里，<c>_activeRun</c> 非 null。</para>
+    /// <para>① 先在“确实在飞”时打一发：同步段会 <c>Cancel()</c> 活着的 CTS，然后停在“等一次收口”上（断言 <c>IsCompleted == false</c>、
+    /// 结果 <c>StoppedRun == true</c>、终态 <c>Aborted</c>——没有这次取消，受控工厂返回后应是 Completed）。</para>
+    /// <para>② 放行收尾的同一瞬间再并发打 10 发（<see cref="Task.Run(Func{Task})"/>），与 run 的收尾
+    /// （清 <c>_activeRun</c> → Dispose CTS → 完成收口）抢时间；任何逃逸的 <see cref="ObjectDisposedException"/> 都会在 <c>WhenAll</c> 炸。
+    /// 重复 20 轮加宽覆盖。<b>已知局限</b>：快照与 <c>Cancel()</c> 相邻两条语句之间无法从外部稳定插入停顿，
+    /// 不保证这 10 发必然命中“CTS 已 Dispose”分支（见报告 Fix round 1）。</para>
+    /// </remarks>
     [Fact]
     public async Task Abort_at_the_instant_the_run_ends_does_not_throw()
     {
@@ -631,35 +640,53 @@ public sealed class RunLifecycleTests
 
         for (var round = 0; round < 20; round++)
         {
-            var atTheEnd = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             port.Faux.SetResponses(new FauxResponseStep[]
             {
-                new FauxResponseStep.Factory((_, _, _, _) =>
+                new FauxResponseStep.Factory(async (_, _, _, _) =>
                 {
-                    atTheEnd.TrySetResult(true);   // 响应即将返回 → run 进入收尾
-                    return Task.FromResult(Faux.AssistantMessage("about to end"));
+                    entered.TrySetResult(true);
+                    await release.Task.ConfigureAwait(false);   // 受控：run 停在 provider 回合里，由测试决定何时收尾
+                    return Faux.AssistantMessage("about to end");
                 }),
             });
 
             var runTask = loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
-            await atTheEnd.Task;
+            await entered.Task;   // run 真的在飞（_activeRun 非 null）
 
-            var aborts = new Task<AbortResult>[10];
-            for (var i = 0; i < aborts.Length; i++) aborts[i] = loop.AbortAsync();
+            // ① 在飞时的一发：同步段 Cancel 活着的 CTS，然后等 Completion（尚未完成）。
+            var inFlight = loop.AbortAsync();
+            Assert.False(inFlight.IsCompleted);
 
-            var results = await Task.WhenAll(aborts);   // 任何 ObjectDisposedException 逃出来都会在这里炸
+            // ② 放行收尾，同时并发 10 发去打“收尾那一瞬”。
+            release.TrySetResult(true);
+            var racing = new Task<AbortResult>[10];
+            for (var i = 0; i < racing.Length; i++)
+                racing[i] = Task.Run<AbortResult>(() => loop.AbortAsync());
 
+            var all = new Task<AbortResult>[racing.Length + 1];
+            all[0] = inFlight;
+            Array.Copy(racing, 0, all, 1, racing.Length);
+
+            // 任何 ObjectDisposedException（或别的异常）逃出来都会在 WhenAll 这里炸
+            var results = await Task.WhenAll(all);
+
+            Assert.True(results[0].StoppedRun, "在飞的那一发必须快照到活跃 run");
             Assert.All(results, r =>
             {
+                Assert.NotNull(r);
                 Assert.False(r.StoppedCompaction);
                 Assert.False(r.StoppedRetry);
+                Assert.Equal(0, r.WaitedWriteCount);
+                Assert.True(r.WaitedMs >= 0, $"WaitedMs = {r.WaitedMs}");
                 Assert.Null(r.QuarantineId);
             });
 
             var result = await runTask;
-            Assert.True(
-                result.Status == RunStatus.Completed || result.Status == RunStatus.Aborted,
-                $"round {round}: unexpected status {result.Status}");
+            // 在飞时已经 Cancel 过 CTS：run 停在边界上（Aborted 终态），而不是受控工厂本来会给出的 Completed
+            Assert.Equal(RunStatus.Aborted, result.Status);
+            Assert.Equal(AgentPhase.Idle, loop.State.Status.Phase);
         }
     }
 
@@ -746,17 +773,49 @@ public sealed class RunLifecycleTests
         Assert.Contains(loop.State.Messages.OfType<AssistantMessage>(), m => m.StopReason == StopReason.Stop);
     }
 
-    /// <summary>T20：run 中再调 <c>RunAsync</c> → 排队（等单 runner 锁），两个都完成，第二个在第一个结束之后开始（§4.11 重入）。</summary>
+    /// <summary>T20：run 进行中再调 <c>RunAsync</c> → 排队（等单 runner 锁）：run2 已发出但还没开始，run1 结束后才开始（§4.11 重入）。</summary>
+    /// <remarks>
+    /// <para><b>受控 Faux（TaskCompletionSource）</b>：默认 Faux 在 <c>TokensPerSecond = 0</c> 时 run 同步跑完——
+    /// 第一个 <c>RunAsync</c> 返回前就结束了，第二个根本进不到“等门”，这条测试会空转（删掉 <c>_gate</c> 也绿）。
+    /// 这里让 run1 的响应工厂停在 <c>releaseFirst</c> 上：run1 占着门在飞，此时发 run2。</para>
+    /// <para>中段断言：run2 的 task 未完成、事件流里只有 run1 的一条 <c>RunStarted</c>、还没有任何 <c>RunEnded</c>
+    /// —— 没有门（或 <c>RunAsync</c> 不排队）时 run2 会在 <c>RunAsync</c> 调用内同步开跑，这里立刻红。</para>
+    /// <para>放行 run1 后：两个都完成，且 <c>Seq</c> 上第二个 <c>RunStarted</c> 晚于第一个 <c>RunEnded</c>。</para>
+    /// </remarks>
     [Fact]
     public async Task Second_Run_queues_behind_the_first()
     {
         var (loop, port, events, _) = TestLoop.Create();
-        port.Faux.SetResponses(new[] { Reply("first")[0], Reply("second")[0] });
+        var enteredFirst = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirst = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        port.Faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Factory(async (_, _, _, _) =>
+            {
+                enteredFirst.TrySetResult(true);
+                await releaseFirst.Task.ConfigureAwait(false);   // run1 停在 provider 回合里（门还被它占着）
+                return Faux.AssistantMessage("first");
+            }),
+            Reply("second")[0],
+        });
         var got = new List<AgentSessionEvent>();
         using var _ = events.Subscribe(got.Add, kinds: null);
 
         var first = loop.RunAsync(new UserTrigger("one"), CancellationToken.None);
+        await enteredFirst.Task;   // run1 确实在飞
+
         var second = loop.RunAsync(new UserTrigger("two"), CancellationToken.None);
+        await Task.Delay(50);      // 给第二个 run 的续体一个抢门的机会（没有门的话它早就在调用内跑完了）
+        events.Drain();
+        var beforeRelease = got.ToArray();
+
+        // run2 已经发出，但还没开始：没有第二条 RunStarted、没有 RunEnded，两个 task 都未完成
+        Assert.False(first.IsCompleted);
+        Assert.False(second.IsCompleted);
+        Assert.Equal(1, beforeRelease.Count(e => e.Kind == AgentSessionEventKind.RunStarted));
+        Assert.DoesNotContain(beforeRelease, e => e.Kind == AgentSessionEventKind.RunEnded);
+
+        releaseFirst.TrySetResult(true);   // 放行 run1
 
         var results = await Task.WhenAll(first, second);
         events.Drain();
