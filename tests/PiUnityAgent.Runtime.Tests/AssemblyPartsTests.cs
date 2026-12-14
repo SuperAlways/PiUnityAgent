@@ -19,7 +19,7 @@ public sealed class AssemblyPartsTests
     public void Every_part_can_be_constructed_as_a_shell()
     {
         var host = new TestHost();
-        var facts = SessionFacts.Create(null, "w1", "k");
+        var facts = SessionFacts.Create(null, "w1", "k", files: null);
         var ctx = new ContextAssembler(facts, null);
         var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>());
         var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), null, host);
@@ -34,7 +34,7 @@ public sealed class AssemblyPartsTests
     public void Dispose_is_idempotent_for_every_part()
     {
         var host = new TestHost();
-        var facts = SessionFacts.Create(null, "w1", "k");
+        var facts = SessionFacts.Create(null, "w1", "k", files: null);
         var ctx = new ContextAssembler(facts, null);
         var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>());
         var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), null, host);
@@ -51,7 +51,7 @@ public sealed class AssemblyPartsTests
     public void ExtensionHost_seal_is_idempotent()
     {
         var host = new TestHost();
-        var facts = SessionFacts.Create(null, "w1", "k");
+        var facts = SessionFacts.Create(null, "w1", "k", files: null);
         var ext = new ExtensionHost(facts, new ContextAssembler(facts, null), new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>()));
         ext.Seal(); ext.Seal();
         Assert.True(ext.IsSealed);

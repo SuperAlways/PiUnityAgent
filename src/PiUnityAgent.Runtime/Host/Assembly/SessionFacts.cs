@@ -49,21 +49,11 @@ internal sealed class SessionFacts : IDisposable
     /// <summary>本实现认的会话格式版本（<c>20</c> §1.2：从 1 带起，省得以后特判"没有版本号的旧格式"）。</summary>
     private const int HeaderVersion = 1;
 
-    /// <summary>11 种 entry 的全部取值。</summary>
-    /// <remarks>"整份文件顺序"只能经 <see cref="EntryIndex.Tail"/> 取，而它对 <c>kinds == null</c> 的语义是
-    /// "除 <see cref="EntryKind.Custom"/> 外全部"（那是给 UI 的最近列表定的）。要真的一份全部，只能显式给全集。</remarks>
-    private static readonly EntryKind[] AllKinds =
-    {
-        EntryKind.Message, EntryKind.CustomMessage, EntryKind.BranchSummary, EntryKind.Compaction,
-        EntryKind.ThinkingLevelChange, EntryKind.ModelChange, EntryKind.Usage, EntryKind.Label,
-        EntryKind.SessionInfo, EntryKind.Custom, EntryKind.ContextEdit,
-    };
-
     private readonly string _worldId;
     private readonly string _key;
 
     // 导出要写"另一份新文件"，而 ISessionStore 的 6 个成员里没有整份写（它只追加自己那一条路径）。
-    // 所以 IFileStore 单独给：Create 的第 4 个参数，默认 null = 本会话不导出。
+    // 所以 IFileStore 单独给：Create 的第 4 个参数，null = 本会话不导出。
     private readonly IFileStore? _files;
 
     // 后台写的续体（SetSessionName 那条路）与写失败诊断都会跨线程碰这两样东西。
@@ -96,9 +86,11 @@ internal sealed class SessionFacts : IDisposable
     /// <param name="store">会话存储；<c>null</c> = 本会话不落盘（P5.1 的合法空状态）。</param>
     /// <param name="worldId">写进 header 的世界 id（<c>20</c> §1.1）。Task 5 阶段由工厂传空串，Task 6 换成真值。</param>
     /// <param name="key">业务键（原始 key、未 sanitize，<c>20</c> §1.2 的权威字段）。</param>
-    /// <param name="files">导出用的文件端口；<c>null</c> = 本会话不导出（<see cref="ExportAsync"/> 会明确拒绝，不是静默失败）。</param>
+    /// <param name="files">导出用的文件端口；<c>null</c> = 本会话不导出（<see cref="ExportAsync"/> 会明确拒绝，不是静默失败）。
+    /// <b>没有默认值</b>：<c>Create(store, "w", "k")</c> 能编译而导出在运行期才炸，是最贵的一种"看起来能跑"
+    /// ——端口在这里缺了就该编译期报出来。</param>
     /// <exception cref="ArgumentNullException"><paramref name="worldId"/> 或 <paramref name="key"/> 为 <c>null</c>。</exception>
-    internal static SessionFacts Create(ISessionStore? store, string worldId, string key, IFileStore? files = null)
+    internal static SessionFacts Create(ISessionStore? store, string worldId, string key, IFileStore? files)
     {
         if (worldId is null) throw new ArgumentNullException(nameof(worldId));
         if (key is null) throw new ArgumentNullException(nameof(key));
@@ -112,13 +104,18 @@ internal sealed class SessionFacts : IDisposable
     /// <para><b>沿用 header 的 Id 作 SessionId</b>（<c>20</c> §11.2）：恢复之后的会话必须还是同一个 id，
     /// 否则 mod 侧存的 id 全部失效。header 本身也原样留着——导出要照抄它，不重新生成
     /// （Version / Id / WorldId / Key / CreatedAt / ParentSessionId 一个都不许变，spec §4.8）。</para>
-    /// <para><b>只该在 <see cref="Create"/> 之后、任何写入之前调一次</b>：它整份换掉索引，写过的条目会从内存里消失。
-    /// 所以有写入历史时直接抛——静默丢弃是那种要查一整晚的 bug。</para>
+    /// <para><b>key 不一致只记诊断、不抛</b>（<c>20</c> §1.2 / spec §4.4）：文件里的 key 是权威，路径只作提示。
+    /// 两个 key 的真相在这一个方法里同时到场（构造时的 <c>_key</c> 与 <c>header.Key</c>），别处都看不到
+    /// ——<see cref="JsonlSessionStore"/> 只拿一条 sanitize 过的相对路径。所以判定只能在这里做。</para>
+    /// <para><b>只能在还没有任何写入历史时调</b>（<b>不是</b>"只能调一次"：空列表连调两次是允许的、也无害）：
+    /// 它整份换掉索引，写过的条目会从内存里消失。所以有写入历史时直接抛——静默丢弃是那种要查一整晚的 bug。
+    /// <b>冷唤醒要注意</b>：<c>20</c> §11.2 的 Cold → 重读若复用同一个 <c>SessionFacts</c>，会被这条守卫挡住；
+    /// 那时要么加一个 <c>Reload</c>、要么新建一个实例换引用（P5.4 / P5.6 决定）。</para>
     /// <para><b>空列表是合法输入</b>（文件不存在 / 刚建）：索引仍是空的，<c>_headerWritten</c> 仍是 false，
     /// 首条对话时照样从 header 写起。</para>
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="entries"/> 为 <c>null</c>。</exception>
-    /// <exception cref="InvalidOperationException">本实例已经写过东西（<see cref="LoadFrom"/> 调晚了）。</exception>
+    /// <exception cref="InvalidOperationException">本实例已有写入历史（<see cref="LoadFrom"/> 调晚了）。</exception>
     internal void LoadFrom(IReadOnlyList<FileEntry> entries)
     {
         if (entries is null) throw new ArgumentNullException(nameof(entries));
@@ -126,7 +123,7 @@ internal sealed class SessionFacts : IDisposable
         lock (_gate)
         {
             if (_headerWritten || _pendingWrites.Count > 0 || _pendingSetup.Count > 0)
-                throw new InvalidOperationException("LoadFrom 只在 Create 之后、任何写入之前调一次（它会整份换掉索引）");
+                throw new InvalidOperationException("LoadFrom 只能在还没有任何写入历史时调（它会整份换掉索引）");
         }
 
         SessionHeader? header = null;
@@ -153,6 +150,16 @@ internal sealed class SessionFacts : IDisposable
         _header = header;
         if (header.Id.Length > 0) _sessionId = header.Id;
         _headerWritten = true;
+
+        // key 对不上 = 路径提示与文件内容不是同一个会话（sanitize 撞名 / 手改过路径 / 拿错了文件）。
+        // 按 20 §1.2 走 header，但这件事必须留痕，否则"打开的是另一个档"永远查不出来。
+        if (!string.Equals(header.Key, _key, StringComparison.Ordinal))
+        {
+            AddDiagnostic(
+                string.Empty,   // 不贴文件路径：它只作提示，而且那一截就是 key 的 sanitize 结果，贴上去只会绕晕人
+                "会话文件 header 里的 key「" + header.Key + "」与请求的 key「" + _key + "」不一致（以 header 为准）",
+                DiagnosticSeverity.Warning);
+        }
 
         ReadSkippedLineDiagnostics();
     }
@@ -181,7 +188,7 @@ internal sealed class SessionFacts : IDisposable
     /// <summary>会话树的内存索引（父链 / leaf / 尾部 / 分叉点）。<b>不碰 IO</b>。</summary>
     internal EntryIndex Index => _index;
 
-    /// <summary>本会话的诊断（坏行 / 写失败），供 P5.8 的 <c>GetDiagnosticsAsync</c> 取。</summary>
+    /// <summary>本会话的诊断（坏行 / 写失败 / header 与请求的 key 不一致），供 P5.8 的 <c>GetDiagnosticsAsync</c> 取。</summary>
     /// <remarks>
     /// <para><b>返回快照，不是活视图</b>：后台写的续体会往里面加，返回 <see cref="List{T}"/> 本身会让调用方
     /// 在枚举时撞上 <c>InvalidOperationException</c>。诊断是低频读，复制一份不值一提。</para>
@@ -301,91 +308,107 @@ internal sealed class SessionFacts : IDisposable
     /// <param name="q">查询。游标是 entryId。</param>
     /// <param name="ct">取消（开头检查一次：都在内存里算完了）。</param>
     /// <remarks>
-    /// <para><b>翻的是文件顺序（<c>20</c> §5.2），不是当前分支</b>：<see cref="EntryIndex"/> 只给两种顺序——
-    /// <see cref="EntryIndex.Path"/>（当前分支，root→leaf）与 <see cref="EntryIndex.Tail"/>（文件顺序）。
-    /// 历史是"这个会话里发生过什么"，被放弃的分支也在里面（D-127 ① 要求它们可审计），所以用文件顺序。
-    /// 只看当前分支的消费者应该去读 <see cref="EntryIndex.Path"/>。</para>
+    /// <para><b>翻的是当前分支（<see cref="EntryIndex.Path"/>，root→leaf），不是整份文件</b>：
+    /// <c>GetHistoryAsync</c> 与 <c>ExportJsonlAsync</c> 是同一个 API 家族，口径必须一致
+    /// （<c>23</c> 附六 §三 的"当前分支，不是整棵树"）。被放弃的分支留在<b>文件</b>里可审计（D-127 ①），
+    /// 但不进历史——否则"重新生成"之后旧的回答会与新回答并排出现在 UI 上，而 <c>Kinds</c> / <c>Roles</c> /
+    /// <c>SearchText</c> 一个都筛不掉它。<b>P5.2 之前这条是文件顺序</b>，那是 review 抓到的 I1。</para>
+    /// <para><b><see cref="SessionInfoEntry"/> 不在历史里</b>：<see cref="EntryIndex.Path"/> 按 D-282 跳过它。
+    /// 名字走 <see cref="SessionName"/>，不进消息流。直接后果：<c>Kinds = { SessionInfo }</c> 恒空——
+    /// 与"改名不是一条对话"一致，不是漏写。</para>
     /// <para><b>游标不含自己</b>：<c>Backward</c> 取比它更早的、<c>Forward</c> 取更新的（两个方向都不重复给游标那一条），
     /// 否则翻页会卡在同一条上。</para>
-    /// <para><b>Items 永远是文件顺序（旧→新）</b>，不管方向：两个方向都按"发现顺序"取，<c>Backward</c> 取完再反转。
-    /// <c>NextCursor</c> 是<b>按取值方向</b>的最后一条（<c>Backward</c> 是这一页里最旧的那条），这样下一次翻页
-    /// 从它继续，不会漏。</para>
+    /// <para><b>Items 永远是分支顺序（旧→新）</b>，不管方向：两个方向都按"发现顺序"取，<c>Backward</c> 取完再反转。
+    /// <c>NextCursor</c> 是<b>按取值方向</b>的最后一条（<c>Backward</c> 是这一页里最旧的那条），
+    /// <b>没有更多时是 <c>null</c></b>（§4.6："没有更多 → null"）：调用方靠它停机，末页还给一个 id
+    /// 会多翻一次空页。</para>
     /// <para><b>Kinds 的过滤交给 <see cref="EntryIndex.Tail"/></b>：kind 的判别只有索引里有（按类型模式切 11 种），
-    /// 在这里再写一遍就是两处真相。连 <c>Kinds == null</c> 的"除 <c>Custom</c> 外全部"也一起交给它。</para>
+    /// 在这里再写一遍就是两处真相。连 <c>Kinds == null</c> 的"除 <c>Custom</c> 外全部"也一起交给它——
+    /// 拿回来的是一份 id 集合，再与分支求交，顺序仍由分支给。</para>
     /// <para><b>Roles / SearchText 只对 <see cref="MessageEntry"/> 生效</b>：其他 kind 不受影响（否则一开搜索，
-    /// 改名与压缩记录全部消失，UI 会以为会话被清空了）。<c>SearchText</c> 走
+    /// 压缩记录与分叉摘要全部消失，UI 会以为会话被清空了）。<c>SearchText</c> 走
     /// <see cref="EntrySerializer.ExtractText"/> 且忽略大小写（<c>OrdinalIgnoreCase</c>：不随机器区域变）。</para>
     /// <para><b><see cref="MessageRole"/> 只有 4 档</b>（User / Assistant / ToolResult / Custom），<b>没有 System</b>：
     /// 一旦给了 <c>Roles</c>，<see cref="SystemMessage"/> 条目就筛不中——它的角色在枚举里没有对应值。
     /// 要系统消息就不要传 <c>Roles</c>。</para>
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="q"/> 为 <c>null</c>。</exception>
-    /// <exception cref="ArgumentException"><see cref="HistoryQuery.Cursor"/> 指向的条目不在本会话里（含被丢掉的孤立条目）。</exception>
+    /// <exception cref="ArgumentException"><see cref="HistoryQuery.Cursor"/> 指向的条目不在<b>当前分支</b>上
+    /// （含被放弃的分支、被丢掉的孤立条目、别的会话的 id）。</exception>
     internal Task<HistoryPage> HistoryAsync(HistoryQuery q, CancellationToken ct)
     {
         if (q is null) throw new ArgumentNullException(nameof(q));
         ct.ThrowIfCancellationRequested();
 
-        // 整份文件顺序：游标定位与"还有没有更多"都要它在场（过滤后的那份看不见被筛掉的条目）。
-        var universe = _index.Tail(int.MaxValue, AllKinds);
+        // Path 每次 get 都重走父链（索引有意不缓存），所以取一次快照——遍历一份会变的列表，
+        // "数第 n 条"和"写第 n 条"就会对不上。
+        var branch = _index.Path;
 
-        // Kinds 已经由索引筛过；Roles / SearchText 在这里筛（它们只认 message 的正文与角色）。
-        var pageable = q.Kinds is null ? _index.Tail(int.MaxValue, null) : _index.Tail(int.MaxValue, q.Kinds);
+        // Kinds 由索引判（它才有类型模式的 11 路判别），拿回 id 集合，再与分支求交。
+        var kindOk = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var entry in q.Kinds is null ? _index.Tail(int.MaxValue, null) : _index.Tail(int.MaxValue, q.Kinds))
+            kindOk.Add(entry.Id);
 
         var wanted = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var entry in pageable)
+        foreach (var entry in branch)
         {
-            if (Matches(q, entry)) wanted.Add(entry.Id);
+            if (!kindOk.Contains(entry.Id)) continue;
+            if (!Matches(q, entry)) continue;
+
+            wanted.Add(entry.Id);
         }
 
         var limit = q.Limit <= 0 ? 1 : q.Limit;   // §4.6：<= 0 视为 1；不设上限（都在内存里）
         var backward = q.Direction == HistoryDirection.Backward;
 
-        var cursor = backward ? universe.Count : -1;   // Cursor == null：Backward 从末端、Forward 从头
+        var cursor = backward ? branch.Count : -1;   // Cursor == null：Backward 从 leaf 端、Forward 从根端
         if (q.Cursor is not null)
         {
             cursor = -1;
-            for (var i = 0; i < universe.Count; i++)
+            for (var i = 0; i < branch.Count; i++)
             {
-                if (!string.Equals(universe[i].Id, q.Cursor, StringComparison.Ordinal)) continue;
+                if (!string.Equals(branch[i].Id, q.Cursor, StringComparison.Ordinal)) continue;
                 cursor = i;
                 break;
             }
 
-            // 游标不在本会话里 = 调用方拿了一个别的会话（或已被丢掉的孤立条目）的 id：
+            // 游标不在当前分支上 = 调用方拿了一个被放弃分支 / 孤立条目 / 别的会话的 id：
             // 继续翻只会给出无关的一页，明确抛出来比静默瞎翻便宜。
             if (cursor < 0)
-                throw new ArgumentException("游标指向的条目不在本会话里：" + q.Cursor, nameof(q));
+                throw new ArgumentException("游标指向的条目不在当前分支上：" + q.Cursor, nameof(q));
         }
 
-        var picked = new List<SessionEntry>(limit < universe.Count ? limit : universe.Count);
+        var picked = new List<SessionEntry>(limit < branch.Count ? limit : branch.Count);
         var hasMore = false;
 
         if (backward)
         {
             for (var i = cursor - 1; i >= 0; i--)
             {
-                if (!wanted.Contains(universe[i].Id)) continue;
+                if (!wanted.Contains(branch[i].Id)) continue;
                 if (picked.Count == limit) { hasMore = true; break; }
 
-                picked.Add(universe[i]);
+                picked.Add(branch[i]);
             }
 
             picked.Reverse();   // 取的时候是新→旧，交出去要旧→新
         }
         else
         {
-            for (var i = cursor + 1; i < universe.Count; i++)
+            for (var i = cursor + 1; i < branch.Count; i++)
             {
-                if (!wanted.Contains(universe[i].Id)) continue;
+                if (!wanted.Contains(branch[i].Id)) continue;
                 if (picked.Count == limit) { hasMore = true; break; }
 
-                picked.Add(universe[i]);
+                picked.Add(branch[i]);
             }
         }
 
         // 按取值方向的最后一条：Backward 反转后最旧的在 [0]，Forward 最新的在末尾。
-        var nextCursor = picked.Count == 0 ? null : backward ? picked[0].Id : picked[picked.Count - 1].Id;
+        // 没有更多 → null（§4.6）：末页还给 id 会骗调用方再翻一次。
+        var nextCursor = !hasMore || picked.Count == 0
+            ? null
+            : backward ? picked[0].Id : picked[picked.Count - 1].Id;
 
         return Task.FromResult(new HistoryPage(picked, nextCursor, hasMore));
     }
@@ -551,7 +574,10 @@ internal sealed class SessionFacts : IDisposable
     /// <summary>一条写失败诊断：条目类型 + 异常类型，<b>不带正文</b>。</summary>
     private void AddWriteFailure(SessionEntry entry, Exception failure)
     {
-        AddDiagnostic("写 " + entry.GetType().Name + " 失败：" + failure.GetType().Name);
+        AddDiagnostic(
+            _store?.Location ?? string.Empty,
+            "写 " + entry.GetType().Name + " 失败：" + failure.GetType().Name,
+            DiagnosticSeverity.Error);
     }
 
     /// <summary>把 <see cref="JsonlSessionStore"/> 上次读到的坏行摘要搬进本会话的诊断。</summary>
@@ -588,11 +614,9 @@ internal sealed class SessionFacts : IDisposable
         }
     }
 
-    private void AddDiagnostic(string message)
+    private void AddDiagnostic(string sourcePath, string message, DiagnosticSeverity severity)
     {
-        var path = _store?.Location ?? string.Empty;
-
-        lock (_gate) _diagnostics.Add(new ResourceDiagnostic(path, message, DiagnosticSeverity.Error));
+        lock (_gate) _diagnostics.Add(new ResourceDiagnostic(sourcePath, message, severity));
     }
 
     /// <summary>Roles / SearchText 这两个过滤器（只对 <see cref="MessageEntry"/> 生效）。</summary>

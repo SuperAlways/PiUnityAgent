@@ -371,6 +371,162 @@ public class FactWiringTests
         Assert.True(await files.ExistsAsync(copy, CancellationToken.None));
     }
 
+    /// <summary>I1（review 后改行为）：`GetHistoryAsync` 只翻<b>当前分支</b>，被放弃的分支不进历史。</summary>
+    /// <remarks><para>样本与 <c>Export_writes_header_plus_the_current_branch_only</c> 同形：文件 5 条
+    /// （<c>u1 a1 u2 a2 u3</c>），<c>u2/a2</c> 是 <c>u1</c> 之后分叉、又被放弃的线，leaf 是 <c>u3</c>，所以分支只有 3 条。</para>
+    /// <para>走 <c>LoadFrom</c> 而不是 <c>AppendAsync</c>：分叉是 P5.4 的 navigate 造的，<c>AppendAsync</c> 只会一路往后接。</para>
+    /// <para>为什么这条必须存在：`GetHistoryAsync` 是 mod 唯一的历史读面（`EntryIndex.Path` 是 internal），
+    /// 而"重新生成"之后旧回答与新回答若并排出现，`Kinds` / `Roles` / `SearchText` 一个都筛不掉。</para></remarks>
+    [Fact]
+    public async Task History_only_returns_the_current_branch()
+    {
+        var files = new MemoryFileStore();
+        var store = new JsonlSessionStore(files, SessionPath);
+
+        await files.AppendLineAsync(SessionPath, EntrySerializer.Serialize(Header()), CancellationToken.None);
+        await files.AppendLineAsync(SessionPath, EntrySerializer.Serialize(User("u1", null, "药老，在吗？", 1)), CancellationToken.None);
+        await files.AppendLineAsync(SessionPath, EntrySerializer.Serialize(Assistant("a1", "u1", 2)), CancellationToken.None);
+        await files.AppendLineAsync(SessionPath, EntrySerializer.Serialize(User("u2", "u1", "被放弃的提问", 3)), CancellationToken.None);
+        await files.AppendLineAsync(SessionPath, EntrySerializer.Serialize(Assistant("a2", "u2", 4)), CancellationToken.None);
+        await files.AppendLineAsync(SessionPath, EntrySerializer.Serialize(User("u3", "a1", "那丹药呢？", 5)), CancellationToken.None);
+
+        var facts = SessionFacts.Create(store, "w1", "yaolao/chat", files);
+        facts.LoadFrom(await store.ReadAllAsync(CancellationToken.None));
+
+        Assert.Equal(3, facts.Index.Path.Count);   // 分支：u1 → a1 → u3（文件里是 5 条）
+
+        var page = await facts.HistoryAsync(new HistoryQuery(Limit: 50), CancellationToken.None);
+
+        Assert.Equal(3, page.Items.Count);                                     // ← 改之前这里是 5
+        Assert.Equal(new[] { "u1", "a1", "u3" }, page.Items.Select(e => e.Id).ToArray());   // 分支顺序（旧→新）
+        Assert.False(page.HasMore);
+        Assert.Null(page.NextCursor);
+    }
+
+    /// <summary>I4：`Backward` + 中间游标——从游标的<b>前一条</b>开始取，游标自己不出现在结果里。</summary>
+    [Fact]
+    public async Task History_backward_from_a_middle_cursor_starts_before_it()
+    {
+        var files = new MemoryFileStore();
+        var store = new JsonlSessionStore(files, SessionPath);
+        var facts = SessionFacts.Create(store, "w1", "yaolao/chat", files);
+
+        // 分支：m1 → a1 → m2 → a2 → m3（AppendAsync 一路往后接，正好是线性分支）
+        var m1 = await facts.AppendAsync(User("m1", null, "一", 1), CancellationToken.None);
+        await facts.AppendAsync(Assistant("a1", "m1", 2), CancellationToken.None);
+        var m2 = await facts.AppendAsync(User("m2", null, "二", 3), CancellationToken.None);
+        var a2 = await facts.AppendAsync(Assistant("a2", "m2", 4), CancellationToken.None);
+        var m3 = await facts.AppendAsync(User("m3", null, "三", 5), CancellationToken.None);
+
+        var page = await facts.HistoryAsync(new HistoryQuery(Cursor: m3.Id, Limit: 2), CancellationToken.None);
+
+        Assert.Equal(new[] { m2.Id, a2.Id }, page.Items.Select(e => e.Id).ToArray());   // 比 m3 早的最近两条，旧→新
+        Assert.True(page.HasMore);                                                     // 更早还有 a1 / m1
+        Assert.Equal(m2.Id, page.NextCursor);                                          // 本页最早那条
+        Assert.DoesNotContain(m3.Id, page.Items.Select(e => e.Id));                     // 游标自己不给
+    }
+
+    /// <summary>I4：末页 `HasMore == false` 且 `NextCursor == null`（§4.6「没有更多 → null」）。</summary>
+    /// <remarks>两页翻到底：第一页给游标，第二页给 null。末页还给一个 id 会骗调用方再翻一次空页。</remarks>
+    [Fact]
+    public async Task History_last_page_has_no_more_and_a_null_cursor()
+    {
+        var files = new MemoryFileStore();
+        var store = new JsonlSessionStore(files, SessionPath);
+        var facts = SessionFacts.Create(store, "w1", "yaolao/chat", files);
+
+        var m1 = await facts.AppendAsync(User("m1", null, "一", 1), CancellationToken.None);
+        var a1 = await facts.AppendAsync(Assistant("a1", "m1", 2), CancellationToken.None);
+        var m2 = await facts.AppendAsync(User("m2", null, "二", 3), CancellationToken.None);
+
+        var first = await facts.HistoryAsync(new HistoryQuery(Limit: 2), CancellationToken.None);
+        Assert.Equal(new[] { a1.Id, m2.Id }, first.Items.Select(e => e.Id).ToArray());   // 末尾 2 条
+        Assert.True(first.HasMore);
+        Assert.Equal(a1.Id, first.NextCursor);
+
+        var last = await facts.HistoryAsync(new HistoryQuery(Cursor: first.NextCursor, Limit: 2), CancellationToken.None);
+        Assert.Single(last.Items);
+        Assert.Equal(m1.Id, last.Items[0].Id);
+        Assert.False(last.HasMore);
+        Assert.Null(last.NextCursor);   // ← 这一版之前给的是 m1.Id
+    }
+
+    /// <summary>I4：`Kinds` / `Roles` / `SearchText` 三个过滤器（review 说 T10 不会覆盖它们）。</summary>
+    /// <remarks><para><c>Kinds == null</c> 不是"不过滤"：除 <see cref="EntryKind.Custom"/> 外全部（<c>19</c> v5.32）。
+    /// 这条顺便证明 `Custom` 条目不会混进默认历史。</para>
+    /// <para><c>Roles</c> 只对 message 生效；<c>SearchText</c> 只搜 message 的正文且忽略大小写；
+    /// <c>Limit &lt;= 0</c> 视为 1。</para></remarks>
+    [Fact]
+    public async Task History_filters_narrow_by_kind_role_and_case_insensitive_text()
+    {
+        var files = new MemoryFileStore();
+        var store = new JsonlSessionStore(files, SessionPath);
+        var facts = SessionFacts.Create(store, "w1", "yaolao/chat", files);
+
+        var u1 = await facts.AppendAsync(User("u1", null, "药老，在吗？", 1), CancellationToken.None);
+        var a1 = await facts.AppendAsync(Assistant("a1", "u1", 2), CancellationToken.None);
+        var u2 = await facts.AppendAsync(User("u2", "a1", "Healing Pill", 3), CancellationToken.None);
+        var c1 = await facts.AppendAsync(new CustomEntry { CustomType = "mod.note" }, CancellationToken.None);
+
+        // 默认：除 Custom 外全部
+        var all = await facts.HistoryAsync(new HistoryQuery(Limit: 50), CancellationToken.None);
+        Assert.Equal(new[] { u1.Id, a1.Id, u2.Id }, all.Items.Select(e => e.Id).ToArray());
+        Assert.DoesNotContain(c1.Id, all.Items.Select(e => e.Id));
+
+        // Kinds 显式给 Custom：只剩它
+        var custom = await facts.HistoryAsync(
+            new HistoryQuery(Limit: 50, Kinds: new[] { EntryKind.Custom }), CancellationToken.None);
+        Assert.Equal(c1.Id, Assert.Single(custom.Items).Id);
+
+        // Roles 只对 message 生效：assistant 被筛掉
+        var users = await facts.HistoryAsync(
+            new HistoryQuery(Limit: 50, Roles: new[] { MessageRole.User }), CancellationToken.None);
+        Assert.Equal(new[] { u1.Id, u2.Id }, users.Items.Select(e => e.Id).ToArray());
+
+        // SearchText：只搜 message 正文，忽略大小写（"healing" 命中 "Healing Pill"）
+        var searched = await facts.HistoryAsync(
+            new HistoryQuery(Limit: 50, SearchText: "healing"), CancellationToken.None);
+        Assert.Equal(u2.Id, Assert.Single(searched.Items).Id);
+
+        // Limit <= 0 视为 1，取的是分支末尾那一条
+        var one = await facts.HistoryAsync(new HistoryQuery(Limit: 0), CancellationToken.None);
+        Assert.Equal(u2.Id, Assert.Single(one.Items).Id);
+    }
+
+    /// <summary>I3：header 里的 key 与请求的 key 不一致 → 一条诊断，然后<b>按 header 走</b>（<c>20</c> §1.2 / spec §4.4）。</summary>
+    /// <remarks><para><c>JsonlSessionStore</c> 只拿一条 sanitize 过的相对路径，不知道原始 key；`LoadFrom` 是唯一
+    /// 同时看得见构造时的 <c>_key</c> 与 <c>header.Key</c> 的地方，所以判定只能在这里做。</para>
+    /// <para><b>不贴文件路径</b>：路径只作提示，而且它那一截就是 key 的 sanitize 结果（<c>a/b</c> 与 <c>a_b</c> 撞名时
+    /// 贴上去只会绕晕人）。说清"哪两个 key"就够了。</para></remarks>
+    [Fact]
+    public async Task A_header_key_that_differs_from_the_request_is_reported_as_a_diagnostic()
+    {
+        var files = new MemoryFileStore();
+        var store = new JsonlSessionStore(files, SessionPath);
+
+        await files.AppendLineAsync(SessionPath, EntrySerializer.Serialize(new SessionHeader
+        {
+            Version = 1,
+            Id = "deadbeef",
+            WorldId = "w1",
+            Key = "other/key",              // 与下面 Create 的 key 不同（路径是 yaolao_chat.jsonl）
+            CreatedAtUtcTicks = 1764000000000L,
+        }), CancellationToken.None);
+
+        var facts = SessionFacts.Create(store, "w1", "yaolao/chat", files);
+        facts.LoadFrom(await store.ReadAllAsync(CancellationToken.None));
+
+        var diagnostic = Assert.Single(facts.Diagnostics);
+        Assert.Equal(DiagnosticSeverity.Warning, diagnostic.Severity);
+        Assert.Contains("other/key", diagnostic.Message);        // 说清是哪个 key
+        Assert.Contains("yaolao/chat", diagnostic.Message);
+        Assert.DoesNotContain("World_w1", diagnostic.Message);     // 不贴文件路径
+        Assert.DoesNotContain(".jsonl", diagnostic.Message);
+        Assert.Equal(string.Empty, diagnostic.SourcePath);
+
+        Assert.Equal("other/key", facts.Header.Key);              // 以 header 为准，不抛
+    }
+
     // 一整份文件的每一行（JSONL 用 \n 拼回，见 MemoryFileStore.Snapshot）。
     private static string[] Lines(MemoryFileStore files, string path) => files.Snapshot()[path].Split('\n');
 

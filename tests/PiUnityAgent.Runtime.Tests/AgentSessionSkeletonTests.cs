@@ -57,7 +57,7 @@ public sealed class AgentSessionSkeletonTests
     public async Task DisposeAsync_is_idempotent_and_disposes_parts()
     {
         var host = new TestHost();
-        var facts = SessionFacts.Create(null, "w1", "k");
+        var facts = SessionFacts.Create(null, "w1", "k", files: null);
         var ctx = new ContextAssembler(facts, null);
         var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>());
         var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), null, host);
@@ -100,7 +100,7 @@ public sealed class AgentSessionSkeletonTests
     private static (AgentSession Session, AgentSessionOptions Options) NewSkeletonWithOptions()
     {
         var host = new TestHost();
-        var facts = SessionFacts.Create(null, "w1", "k");
+        var facts = SessionFacts.Create(null, "w1", "k", files: null);
         var ctx = new ContextAssembler(facts, null);
         var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>());
         var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), null, host);
