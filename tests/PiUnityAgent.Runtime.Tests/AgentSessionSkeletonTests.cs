@@ -27,8 +27,9 @@ public sealed class AgentSessionSkeletonTests
         // 实现要求，C# 只让它出现一次——所以这里数出来正好 55，不是 56。
         Assert.Equal(55, PublicMembers(t).Length);
 
-        // 两个 internal 属性不进 55（internal 不算对外面），但 Task 5/6 要靠它们：
-        // Key 给 SessionHost 断言"同 key 同对象"，Options 给工厂与测试回读。
+        // internal 属性不进 55（internal 不算对外面），但装配与测试要靠它们（现有四个）：
+        // Key（SessionHost 断言"同 key 同对象"）/ Options（工厂与测试回读）/
+        // Facts（P5.2 加，SessionHost 调 Flush/Delete）/ Dispatcher（P5.3 加，端到端测试用）。
         var (session, options) = NewSkeletonWithOptions();
         Assert.Equal("k", session.Key);
         Assert.Same(options, session.Options);
