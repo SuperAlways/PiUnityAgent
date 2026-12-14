@@ -101,15 +101,14 @@ public sealed class SessionHost : ISessionHost
 
     /// <inheritdoc />
     /// <remarks>
-    /// <para><b>五步（spec §4.1）</b>：① 标记 closing → ② Abort → ③ flush → ④ 逐个 <c>DisposeAsync</c> → ⑤ 移出 <c>_live</c>；
+    /// <para><b>五步（spec §4.1 / §4.9）</b>：① 标记 closing → ② Abort → ③ flush → ④ 逐个 <c>DisposeAsync</c> → ⑤ 移出 <c>_live</c>；
     /// <b>然后</b>才改 <see cref="WorldId"/>。旧档的文件<b>不删</b>（读另一个存档不改写上一个）。</para>
-    /// <para><b>③ 是真的 flush（P5.2）</b>：<see cref="CloseLiveAsync"/> 对每个 live session 先
-    /// <see cref="SessionFacts.FlushAsync"/> 再 <c>DisposeAsync</c>；<b>①② 仍只记 trace</b>（spec §4.1 / §7.6）——
-    /// <see cref="IAgentSession.AbortAsync"/> 这一阶段 <c>throw</c>（P5.4），调了 T4/T5 必红。
-    /// "旧会话真的被 abort 过"要到 P5.4 才有意义，本阶段断的是顺序与最终状态。</para>
-    /// <para><b><paramref name="ct"/> 用在两处</b>：门外的等待，以及 ③ 的 flush（每个会话各一次）。五步本身不可拆
-    /// （拆到一半就串档），所以 ④ 的 <c>DisposeAsync</c> 不再接受取消；取消意图必须在动 <c>_live</c> 之前、
-    /// 或最晚在"写还没推下去"的那一刻生效。</para>
+    /// <para><b>②②′③④ 全在 <c>DisposeAsync</c> 里（spec §4.9）</b>：<see cref="CloseLiveAsync"/> 对每个 live session
+    /// 只调 <c>BeginClosing()</c>（第 ① 步前置）+ <c>DisposeAsync</c>（abort → 等门 → flush → 拆件）。
+    /// <b>容器不再单独调 <c>FlushAsync</c></b>——那会在 abort 之前刷盘（spec §4.9 的 ②′ 顺序），而把五步拆到两个类里
+    /// 谁都能调反；<b>①②③ 仍只记 trace</b>，真正的动作在调用点 / <c>DisposeAsync</c> 内部。</para>
+    /// <para><b><paramref name="ct"/> 只用在门外的等待</b>：五步本身不可拆（拆到一半就串档），所以 <c>DisposeAsync</c>
+    /// 不接受取消；flush 用 <c>CancellationToken.None</c>（销毁不设取消窗口，半截的 flush 与没 flush 一样糟）。</para>
     /// </remarks>
     public async Task SetWorldAsync(string worldId, CancellationToken ct)
     {
@@ -315,16 +314,17 @@ public sealed class SessionHost : ISessionHost
         }
     }
 
-    /// <summary>换档五步的 ①–⑤（spec §4.1）：<b>调用方必须已持门</b>，本方法不改 <see cref="WorldId"/>。</summary>
+    /// <summary>换档五步的 ①–⑤（spec §4.1 / §4.9）：<b>调用方必须已持门</b>，本方法不改 <see cref="WorldId"/>。</summary>
     /// <remarks>
-    /// <para><b>①② 只记 trace</b>（<see cref="TraceCloseSteps"/>），不调用 <see cref="IAgentSession.AbortAsync"/>
-    /// ——它这一阶段 <c>throw</c>（P5.4）。</para>
-    /// <para><b>③ 是真的 flush（P5.2）</b>：每个 live session 先 <see cref="SessionFacts.FlushAsync"/> 再
-    /// <c>DisposeAsync</c>。两处都 flush 是有意的重复——③ 属于关闭五步（"停写之后、拆之前把在飞的写推下去"），
-    /// <c>DisposeAsync</c> 自己那次兜的是"mod 直接销毁、没走五步"那条路（spec §5 表第 5 行）。flush 幂等，重复无副作用。</para>
-    /// <para><b>一个会话抛了不跳过其余（<c>23</c> 附二）</b>：③ 与 ④ 各自包一层，第一个异常记下来、
-    /// <b>继续关下一个会话</b>，全部走完再上抛。<b>⑤ 仍在 <c>finally</c></b>：容器不变量（"关闭之后 <c>_live</c> 空"）
-    /// 优先于"某个会话关失败"。反过来写（第 n 个抛 → n+1 之后整个跳过）的后果是"容器空了、部件全泄漏"。</para>
+    /// <para><b>每个会话只调 <c>BeginClosing()</c> + <c>DisposeAsync</c></b>（spec §4.9）：① 的前置在容器侧（本方法），
+    /// ② abort → ②′ 等门 → ③ flush → ④ 拆件全在 <c>AgentSession.DisposeAsync</c> 里——<b>五步只在一个方法里</b>，
+    /// 容器只负责第 ① 步的前置与第 ⑤ 步。<b>容器不再单独 flush</b>：那会发生在 abort 之前（旧写法的顺序 bug）。</para>
+    /// <para><b>一个会话抛了不跳过其余（<c>23</c> 附二）</b>：每个会话的 <c>BeginClosing</c> 与 <c>DisposeAsync</c> 各自包一层，
+    /// 第一个异常记下来、<b>继续关下一个会话</b>，全部走完再上抛。<b>⑤ 仍在 <c>finally</c></b>：容器不变量
+    /// （"关闭之后 <c>_live</c> 空"）优先于"某个会话关失败"。反过来写（第 n 个抛 → n+1 之后整个跳过）的后果是
+    /// "容器空了、部件全泄漏"。</para>
+    /// <para><b><paramref name="ct"/> 在本方法里不再使用</b>：flush 已收进 <c>DisposeAsync</c>，那里是 <c>CancellationToken.None</c>。
+    /// 保留参数是为了让调用方（换档 / 全关 / 销毁）的取消语境在签名上仍然可见——真正的取消点只剩门外那次 <c>WaitAsync</c>。</para>
     /// <para><b>测试覆盖</b>：<see cref="DeleteAsync"/> 那一条读 ①②③ 三个名字（单删与换档共用同一套）；
     /// ③ 真的刷了盘由 <c>FactWiringTests.Set_world_flushes_before_switching</c> 钉（它卡住 store 的 flush，
     /// 换档必须停在那里、且停下时 <see cref="WorldId"/> 还是旧档）。</para>
@@ -332,28 +332,29 @@ public sealed class SessionHost : ISessionHost
     private async Task CloseLiveAsync(CancellationToken ct)
     {
         TraceCloseSteps();
+        _ = ct;   // 取消窗口只剩门外那次 WaitAsync；DisposeAsync 里的 flush 用 None（spec §4.9）
 
         Exception? failure = null;
 
         try
         {
-            // ④ 对每个 live session 关闭。_live.Values 是快照，且门在手，循环期间没有别的写者。
+            // 对每个 live session 关闭。_live.Values 是快照，且门在手，循环期间没有别的写者。
             foreach (var entry in _live.Values)
             {
                 var session = await entry.Value.ConfigureAwait(false);
 
-                // ③ flush：把每个会话排队中的写推下去（关闭之后没有第二次机会）。
-                // Facts 是 internal（不进 55 个成员），只能经具体类型拿——见 DeleteAsync 的同款注释。
+                // ① 标 closing、拒收新触发（幂等；DisposeAsync 内部还会再调一次）。
+                // 容器只负责这第 ① 步的前置与第 ⑤ 步（spec §4.9）——必须在 DisposeAsync 之前，新触发立刻被拒。
                 try
                 {
-                    await ((AgentSession)session).Facts.FlushAsync(ct).ConfigureAwait(false);
+                    ((AgentSession)session).BeginClosing();
                 }
                 catch (Exception ex)
                 {
                     failure ??= ex;   // 先到先得：第一个异常最接近根因
                 }
 
-                // ④ 拆（DisposeAsync 内部同样"每步独立、走完再抛"，所以它抛了也不代表一件没拆）。
+                // ②②′③④ 拆（abort → 等门 → flush → 拆件；内部"每步独立、走完再抛"，所以它抛了也不代表一件没拆）。
                 try
                 {
                     await ((IAsyncDisposable)session).DisposeAsync().ConfigureAwait(false);  // 二义见 DeleteAsync 的同款注释
@@ -380,9 +381,9 @@ public sealed class SessionHost : ISessionHost
     /// <see cref="DisposeAsync"/> 走 <see cref="CloseLiveAsync"/>，<see cref="DeleteAsync"/> 走自己那一份——三处都是
     /// "先标记 closing → 再 abort → 再 flush → 才真正释放"的同一套顺序，名字分成两套只会让排障时以为有两条关闭路径。</para>
     /// <para><b>差别落在调用点，不在名字上</b>：换档作用在 <c>_live</c> 全体，单删只作用在一个会话——所以这里只收名字、
-    /// 不收对象。P5.4 的 <c>AbortAsync</c> 要到那时才在调用点上长出来；<b>③ 的 flush 在 P5.2 已经落到调用点上了</b>
-    /// （<see cref="CloseLiveAsync"/> 每个会话一次、<see cref="AgentSession.DisposeAsync"/> 内部再一次）——
-    /// 所以这个 <c>close:flush</c> 名字现在描述的是"刚刚刷过盘"，不再是个空转的占位。</para>
+    /// 不收对象。P5.4 起 <b>② abort 与 ③ flush 都在 <see cref="AgentSession.DisposeAsync"/> 内部</b>（经
+    /// <see cref="AgentLoop.QuiesceAsync"/> 与 <c>SessionFacts.FlushAsync</c>，spec §4.9：五步只在一个方法里），
+    /// 容器侧的调用点只有 <c>BeginClosing()</c> 前置与 <c>DisposeAsync</c>。名字照旧三次——三条 trace 与单删 / 换档同口径。</para>
     /// </remarks>
     private void TraceCloseSteps()
     {

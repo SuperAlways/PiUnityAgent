@@ -649,6 +649,10 @@ public class FactWiringTests
     /// <c>FirstFlushWorldId == "w1"</c> 证明"③ 在改档之前"（<c>_worldId = worldId</c> 是第 ⑤ 步之后的事）。</para>
     /// <para>先聊一句才让这把闸门有意义：没落过盘的会话 <c>FlushAsync</c> 直接返回（"flush 不建文件"），
     /// 那就测不到 ③ 是否被 await。</para>
+    /// <para><b>P5.4 Task 10 起总数是 1 不是 2</b>（spec §4.9）：五步收进 <c>AgentSession.DisposeAsync</c> 内部
+    /// （<c>CloseLiveAsync</c> 只调 <c>BeginClosing</c> + <c>DisposeAsync</c>，不再自己 <c>FlushAsync</c>），
+    /// 所以 flush 只有 <c>DisposeAsync</c> 的 ③ 这一次。原先的 "2" 编码的是 CloseLive 与 DisposeAsync 的有意重复 flush，
+    /// 那条重复已被 spec §4.9 删除——断言收紧成"恰好一次"，仍然钉住换档会等在 flush 上、且在 flush 时还是旧档。</para>
     /// </remarks>
     [Fact]
     public async Task Set_world_flushes_before_switching()
@@ -676,9 +680,9 @@ public class FactWiringTests
         Assert.Equal("w2", h.WorldId);                  // 五步走完才改档
         Assert.Equal(0, h.LiveCount);
 
-        // 两份 flush：五步的 ③ 一次、DisposeAsync 内部一次（spec §5 表第 5 行）。少一次就是 ③ 被删了——
-        // 上面 "IsCompleted == false" 分辨不出这两次（两次都在改档之前），所以总数才是 ③ 的存在性证据。
-        Assert.Equal(2, store.FlushCalls);
+        // 一次 flush：就在 DisposeAsync 的 ③（spec §4.9：容器不再单独 flush，flush 在 abort / 等门之后）。
+        // 少一次或两次都说明五步被拆到两个类里了——上面 "IsCompleted == false" 分辨不出这一点，总数才是存在性证据。
+        Assert.Equal(1, store.FlushCalls);
     }
 
     /// <summary><c>DeleteAsync</c> 真的把会话文件删了（不是只把它移出 <c>_live</c>）。</summary>
@@ -924,7 +928,7 @@ public class FactWiringTests
         /// <summary>第一次 <see cref="FlushAsync"/> 发生时 <see cref="WorldId"/> 的读数（关闭五步的 ③ 必须在改档之前）。</summary>
         public string? FirstFlushWorldId { get; private set; }
 
-        /// <summary><see cref="FlushAsync"/> 被调用了几次（关闭五步一次 + <c>DisposeAsync</c> 内部再一次）。</summary>
+        /// <summary><see cref="FlushAsync"/> 被调用了几次（P5.4 Task 10 起五步只在 <c>DisposeAsync</c> 内部，所以是一次）。</summary>
         public int FlushCalls { get; private set; }
 
         /// <summary>读当前档的回调（在 flush 那一刻调用，取的是"当时"的档）。</summary>

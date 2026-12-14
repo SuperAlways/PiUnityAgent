@@ -30,7 +30,7 @@ namespace PiUnityAgent.Runtime.Host;
 /// <see cref="ExportJsonlAsync"/> 七个成员一句话转发到 <see cref="SessionFacts"/>——本类不判断、不缓存、不换算，
 /// 事实的真相只有一处。<b>P5.3 的接线面</b>：<see cref="Subscribe"/> 转发到 <see cref="EventDispatcher"/>，
 /// 生产端那一侧是 <see cref="Publish"/>（<c>internal</c>：mod 不能伪造事件）。
-/// <see cref="DisposeAsync"/> 先 flush、再作废订阅、最后倒序释放。<b>P5.4 的接线面</b>：<see cref="Status"/> /
+/// <see cref="DisposeAsync"/> 走五步：① 标 closing → ② abort → ②′ 等门 → ③ flush → ④ 作废订阅并倒序释放。<b>P5.4 的接线面</b>：<see cref="Status"/> /
 /// <see cref="Messages"/> / <see cref="GetCurrentPartialAsync"/> 转发 <see cref="AgentLoop.State"/>；<see cref="GetQueued"/> /
 /// <see cref="EnqueueSteer"/> / <see cref="EnqueueFollowUp"/> / <see cref="ClearQueue"/> / <see cref="SetQueuePolicy"/> 经
 /// <see cref="AgentLoop"/>（刷新 <c>Status</c> 与 <c>SignalIdle</c> 在 loop 那一侧，本类不碰队列字段）；<see cref="RunAsync"/> /
@@ -95,9 +95,9 @@ public sealed class AgentSession : IAgentSession
     /// <summary>事实底座（第 ② 步的 <see cref="SessionFacts"/>）：本类不复制它的任何状态。</summary>
     /// <remarks>
     /// <para><b>不算 55 个对外成员</b>：<c>internal</c> 不进 public 面，同 <see cref="Key"/> / <see cref="Options"/> 的口径。</para>
-    /// <para><b>谁在用</b>：<c>SessionHost</c> 的关闭五步——第 ③ 步要 flush（<see cref="SessionFacts.FlushAsync"/>）、
-    /// <see cref="SessionHost.DeleteAsync"/> 要拿 <see cref="SessionFacts.Store"/> 删文件。那七个 public 成员只暴露
-    /// 事实的<b>投影</b>，flush 与删文件不属于任何公开面，所以只能走这个内部口。</para>
+    /// <para><b>谁在用</b>：<see cref="SessionHost.DeleteAsync"/> 要拿 <see cref="SessionFacts.Store"/> 删文件；
+    /// 关闭五步的 ③ flush 已经在 <see cref="DisposeAsync"/> 内部（spec §4.9：五步只在一个方法里，容器不再单独 flush）。
+    /// 那七个 public 成员只暴露事实的<b>投影</b>，删文件与 flush 不属于任何公开面，所以只能走这个内部口。</para>
     /// </remarks>
     internal SessionFacts Facts => _facts;
 
@@ -407,9 +407,13 @@ public sealed class AgentSession : IAgentSession
     /// <see cref="SessionHost"/> 的关闭路径（P5.4 Task 10）——mod 不自己关闸，关闸是销毁的前置。</remarks>
     internal void BeginClosing() => _loop.BeginClosing();
 
-    /// <summary>先 flush、再作废事件订阅，最后按装配倒序释放五个部件；<b>任何一步抛都不中断后续步骤</b>，走完再汇总上抛。</summary>
+    /// <summary>关闭五步：① 标 closing → ② abort → ②′ 等门（带超时）→ ③ flush → ④ 作废订阅并倒序释放五个部件；<b>任何一步抛都不中断后续步骤</b>，走完再汇总上抛。</summary>
     /// <remarks>
-    /// <para><b>flush 在最前</b>（spec §5 表第 5 行）：<see cref="SessionFacts.Dispose"/> 是同步的、<b>不 await 任何东西</b>
+    /// <para><b>①②②′ 在最前</b>（spec §4.9 / <c>23</c> 附二）：<see cref="BeginClosing"/> 拒收新触发（幂等，<c>SessionHost</c>
+    /// 可能已调过）；<see cref="AgentLoop.QuiesceAsync"/> 取消在飞的 run 并等它释放单 runner 门（<c>AbortTimeout</c>，
+    /// 超时也继续，不无限等）。<b>顺序不可反</b>：先等门再 abort 会死锁（门在正在跑的 run 手里，而它不会自己停）；
+    /// 先 flush 再 abort 会让在飞的写落在 flush 之后。① 不持门，所以 <c>RunAsync</c> 拿门后重判一次 <c>_closing</c>（§4.2 ②′）。</para>
+    /// <para><b>③ flush 在等门之后</b>（spec §5 表第 5 行）：<see cref="SessionFacts.Dispose"/> 是同步的、<b>不 await 任何东西</b>
     /// （它只放引用），所以"等完在飞的写"只能由这里先做。顺序反了就是丢最后几条——一份会话最后写的那条
     /// <c>session_info</c> / 消息正好是玩家最想保住的。<c>CancellationToken.None</c>：销毁不设取消窗口，
     /// 半截的 flush 与没 flush 一样糟。</para>
@@ -438,22 +442,43 @@ public sealed class AgentSession : IAgentSession
         // 第一个失败的步骤原样留着（23 附二：全部走完再汇总异常）。只记第一个，后面的不覆盖。
         Exception? failure = null;
 
-        // 第 ② 步：flush。唯一会 await、唯一真的碰 IO 的一步，也是唯一在真实盘上会抛的一步。
+        // 第 ① 步：标 closing、拒收新触发（幂等；SessionHost 的关闭路径可能已调过；不持门）。
         try
         {
-            await _facts.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+            BeginClosing();
         }
         catch (Exception ex)
         {
             failure = ex;
         }
 
-        // 第 ③ 步：作废订阅（spec §4.6）。此后 Drain 恒 0、Subscribe 抛、Publish 静默丢弃。
+        // 第 ② ②′ 步：abort 当前 run + 等门排空（带 AbortTimeout，超时不无限等、不抛）。
+        // 必须在 flush 之前：否则在飞的 run 会在 flush 之后继续 append（spec §4.9 / §4.2 ②′）。
+        try
+        {
+            await _loop.QuiesceAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            failure ??= ex;
+        }
+
+        // 第 ③ 步：flush。唯一会 await、唯一真的碰 IO 的一步，也是唯一在真实盘上会抛的一步。
+        try
+        {
+            await _facts.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            failure ??= ex;
+        }
+
+        // 第 ④ 步：作废订阅（spec §4.6）。此后 Drain 恒 0、Subscribe 抛、Publish 静默丢弃。
         // 位置必须在五件之前：extensions 拆卸时可能发事件，那时订阅已死，事件只是丢弃而不是「入队后永不投递」。
         // 不包 DisposeQuietly、不进 failure 链——它不抛（EventDispatcher.Dispose 里只有一次 lock 与数组遍历）。
         _dispatcher.Dispose();
 
-        // 第 ④–⑧ 步：1 extensions（挂着 facts / context / tools）→ 2 loop（挂着它们 + host）→ 3 tools → 4 context → 5 facts。
+        // 第 ⑤ 步：1 extensions（挂着 facts / context / tools）→ 2 loop（挂着它们 + host）→ 3 tools → 4 context → 5 facts。
         // 每一件都单独兜：P5.1 的 Dispose 是幂等空壳（不抛），但 23 附二不靠"它们不抛"这个前提。
         DisposeQuietly(_extensions, ref failure);
         DisposeQuietly(_loop, ref failure);
@@ -461,7 +486,7 @@ public sealed class AgentSession : IAgentSession
         DisposeQuietly(_context, ref failure);
         DisposeQuietly(_facts, ref failure);
 
-        // 八步都走过了才抛：异常保留原始堆栈（ExceptionDispatchInfo 而不是 throw failure）。
+        // 五步都走过了才抛：异常保留原始堆栈（ExceptionDispatchInfo 而不是 throw failure）。
         if (failure is not null) ExceptionDispatchInfo.Capture(failure).Throw();
     }
 

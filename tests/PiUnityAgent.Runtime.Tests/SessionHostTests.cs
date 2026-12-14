@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Reflection;
 using PiUnityAgent.Ai.Providers;
 using PiUnityAgent.Ai.Types;
@@ -487,5 +488,215 @@ public sealed class SessionHostTests
         var waiting = session.WaitForIdleAsync(CancellationToken.None);
         Assert.True(waiting.IsCompleted);                          // 空闲 → 直接返回（§4.8）
         await waiting;
+    }
+
+    // —— P5.4 Task 10：DisposeAsync 五步 + SessionHost.CloseLiveAsync（spec §4.9 / 23 附二）——
+
+    /// <summary>§4.9 / 23 附二：flush 必须在关闸 → abort → 等门<b>之后</b>——它是最后一条 store 调用，之后不再有 append。</summary>
+    /// <remarks>
+    /// <para><b>为什么用慢流</b>：让 dispose 发生在 run 正在流式的窗口里。顺序反了（先 flush 再 abort/等门）时，
+    /// flush 会撞在 run 中途——<c>PhaseAtFlush</c> 不是 <see cref="AgentPhase.Idle"/>，而且之后那次 assistant 落盘
+    /// 会出现在 flush 之后（旧实现更直接：flush 之后 run 继续跑，status 是 Completed 而不是 Aborted）。</para>
+    /// <para><b>为什么 "flush 之后不再 append" 能区分顺序</b>：新顺序里 <c>QuiesceAsync</c> 等到门排空（run 已收尾、
+    /// 已定稿的 assistant 已落盘）才做 ③ flush；反过来的实现会让 run 的后续 append 落在 flush 之后。</para>
+    /// </remarks>
+    [Fact]
+    public async Task Flush_is_the_last_store_call_when_disposing()
+    {
+        var files = new MemoryFileStore();
+        var port = SlowPort();
+        var store = new RecordingStore(new JsonlSessionStore(files, SessionPath));
+        await using var h = NewModelHost(port, files);
+        var opts = new AgentSessionOptions("k", string.Empty, Array.Empty<ITool>()) { Store = store };
+        var session = await h.GetOrCreateSessionAsync("k", opts, default);
+        store.PhaseAtFlushProbe = () => session.Status.Phase;
+
+        port.Faux.SetResponses(Reply(new string('z', 200)));       // 100 字/秒 × 1 字/块 → 约 2 秒窗口
+        var run = session.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        await WaitUntil(() => session.Status.Phase == AgentPhase.Streaming);
+
+        var disposeTask = ((IAsyncDisposable)session).DisposeAsync().AsTask();
+        var finished = await Task.WhenAny(disposeTask, Task.Delay(TimeSpan.FromSeconds(3)));
+        Assert.Same(disposeTask, finished);                        // 不无限等：abort + 等门后自己收尾
+        await disposeTask;
+
+        Assert.Equal(RunStatus.Aborted, (await run).Status);       // ② abort 真的打在在飞的 run 上
+
+        var calls = store.Calls;
+        var lastFlush = Array.LastIndexOf(calls, "flush");
+        Assert.True(lastFlush >= 0, "store.FlushAsync 一次都没被调用：" + string.Join(",", calls));
+        Assert.DoesNotContain("append", calls.Skip(lastFlush + 1));   // flush 之后不再出现 AppendAsync
+        Assert.Equal(lastFlush, calls.Length - 1);                     // flush 是最后一条 store 调用
+        Assert.Equal(AgentPhase.Idle, store.PhaseAtFlush);             // ③ 在等门之后：flush 那一刻 run 已收尾
+    }
+
+    /// <summary>§4.9：销毁之后再 <c>RunAsync</c> 抛 <c>InvalidOperationException</c>（closing 已被 DisposeAsync 的 ① 标上）。</summary>
+    [Fact]
+    public async Task Run_after_Dispose_throws()
+    {
+        await using var h = NewModelHost(new FauxModelPort());
+        var session = await h.GetOrCreateSessionAsync("k", null, default);
+
+        await ((IAsyncDisposable)session).DisposeAsync();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => session.RunAsync(new UserTrigger("hi"), CancellationToken.None));
+        Assert.Equal(EnqueueDisposition.Rejected, session.EnqueueSteer(new UserTrigger("迟到的 steer")));
+    }
+
+    /// <summary>T27：run1 慢流 + run2 排队 + <c>DisposeAsync</c> → run2 抛 <see cref="InvalidOperationException"/>，且没写任何 entry。</summary>
+    /// <remarks>
+    /// <para><b>②′ 重判的端到端证据</b>（spec §4.2 / §7.9）：run2 在 run1 还持门时发出，落在"等门"上；
+    /// <c>DisposeAsync</c> 的 ① 标 closing 不持门 → ② abort run1 → 门一放，run2 拿到门重判 <c>_closing</c> → 抛 → 放门。</para>
+    /// <para><b>run1 必须是 Aborted</b>：没有 ② abort 的实现在 run1 自然流完后才放开 run2，run1 的终态会是 Completed；
+    /// 同时条目只有 run1 的一问一答（run2 连投影都没进）。</para>
+    /// </remarks>
+    [Fact]
+    public async Task Queued_run_does_not_start_after_closing()
+    {
+        var files = new MemoryFileStore();
+        var port = SlowPort();
+        await using var h = NewModelHost(port, files);
+        var session = await h.GetOrCreateSessionAsync("k", null, default);
+        port.Faux.SetResponses(Reply(new string('t', 200)));
+
+        var run1 = session.RunAsync(new UserTrigger("first"), CancellationToken.None);
+        await WaitUntil(() => session.Status.Phase == AgentPhase.Streaming);
+
+        var run2 = session.RunAsync(new UserTrigger("second"), CancellationToken.None);   // 排在门后
+        var disposeTask = ((IAsyncDisposable)session).DisposeAsync().AsTask();
+        var finished = await Task.WhenAny(disposeTask, Task.Delay(TimeSpan.FromSeconds(3)));
+        Assert.Same(disposeTask, finished);
+        await disposeTask;
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => run2);
+        Assert.Equal(RunStatus.Aborted, (await run1).Status);
+
+        // run2 没写 entry：条目只有 run1 的一问一答（assistant 是 Aborted 终态）。
+        var entries = session.GetRecentEntries(50, new[] { EntryKind.Message }).OfType<MessageEntry>().ToArray();
+        Assert.Equal(2, entries.Length);
+        Assert.Equal("user", entries[0].Message.Role);
+        Assert.Equal("assistant", entries[1].Message.Role);
+        Assert.Equal(StopReason.Aborted, Assert.IsType<AssistantMessage>(entries[1].Message).StopReason);
+    }
+
+    /// <summary>§4.9：<c>DisposeAsync</c> 幂等——第二次直接返回，不抛、也不再 flush。</summary>
+    [Fact]
+    public async Task Dispose_is_idempotent()
+    {
+        var files = new MemoryFileStore();
+        var port = new FauxModelPort();
+        var store = new RecordingStore(new JsonlSessionStore(files, SessionPath));
+        await using var h = NewModelHost(port, files);
+        var opts = new AgentSessionOptions("k", string.Empty, Array.Empty<ITool>()) { Store = store };
+        var session = await h.GetOrCreateSessionAsync("k", opts, default);
+
+        port.Faux.SetResponses(Reply("ok"));
+        await session.RunAsync(new UserTrigger("hi"), CancellationToken.None);   // 落过盘，flush 真的会碰 store
+
+        await ((IAsyncDisposable)session).DisposeAsync();
+        await ((IAsyncDisposable)session).DisposeAsync();   // 幂等：第二次不抛也不重拆
+
+        Assert.Equal(1, store.Calls.Count(c => c == "flush"));
+        var callsAfterSecond = store.Calls.Length;
+        await ((IAsyncDisposable)session).DisposeAsync();
+        Assert.Equal(callsAfterSecond, store.Calls.Length);   // 第三次连 store 都不碰
+    }
+
+    /// <summary>回归：换档把旧会话关掉——<c>_live</c> 空、旧会话不可再 Run、在飞的 run 被 abort。</summary>
+    /// <remarks>旧实现（CloseLive 只 flush + 旧 DisposeAsync 不 abort）里，在飞 run 会自己流完变成 Completed；这里钉 Aborted。</remarks>
+    [Fact]
+    public async Task SetWorld_closes_old_sessions()
+    {
+        var files = new MemoryFileStore();
+        var port = SlowPort();
+        await using var h = NewModelHost(port, files);
+        var session = (AgentSession)await h.GetOrCreateSessionAsync("k", null, default);
+
+        port.Faux.SetResponses(Reply(new string('s', 200)));
+        var run = session.RunAsync(new UserTrigger("old"), CancellationToken.None);
+        await WaitUntil(() => session.Status.Phase == AgentPhase.Streaming);
+
+        var switching = h.SetWorldAsync("w2", default);
+        var finished = await Task.WhenAny(switching, Task.Delay(TimeSpan.FromSeconds(3)));
+        Assert.Same(switching, finished);                          // 换档不卡在慢流上
+        await switching;
+
+        Assert.Equal("w2", h.WorldId);
+        Assert.Equal(0, h.LiveCount);
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => session.RunAsync(new UserTrigger("late"), CancellationToken.None));
+        Assert.Equal(EnqueueDisposition.Rejected, session.EnqueueSteer(new UserTrigger("late steer")));
+        Assert.Equal(RunStatus.Aborted, (await run).Status);       // 旧会话的在飞 run 被 ② abort 了
+    }
+
+    // —— 帮手 ——
+
+    /// <summary>等一个条件成立（轮询）；超时抛 <see cref="TimeoutException"/>，让"没等到"变成失败而不是挂住。</summary>
+    private static async Task WaitUntil(Func<bool> condition, int timeoutMs = 5000)
+    {
+        var sw = Stopwatch.StartNew();
+        while (!condition())
+        {
+            if (sw.ElapsedMilliseconds > timeoutMs)
+                throw new TimeoutException($"条件在 {timeoutMs}ms 内没有成立");
+            await Task.Delay(2);
+        }
+    }
+
+    /// <summary>慢速 Faux 端口：每块 1 个字符、每秒 100 块 → 流式持续几百毫秒以上，够在 run 中途打 Dispose / 换档。</summary>
+    private static FauxModelPort SlowPort()
+        => new FauxModelPort(new FauxProvider(new FauxProviderOptions
+        {
+            TokensPerSecond = 100,
+            MinTokenSize = 1,
+            MaxTokenSize = 1,
+        }));
+
+    /// <summary>记录 store 调用顺序（"append" / "flush"），并可探测 flush 那一刻的会话 Phase（测"③ 在等门之后"）。</summary>
+    private sealed class RecordingStore : ISessionStore
+    {
+        private readonly ISessionStore _inner;
+        private readonly object _gate = new object();
+        private readonly List<string> _calls = new List<string>();
+
+        internal RecordingStore(ISessionStore inner) => _inner = inner;
+
+        /// <summary>flush 那一刻读一次调用方的 Phase（只取第一次）。</summary>
+        internal Func<AgentPhase>? PhaseAtFlushProbe { get; set; }
+
+        /// <summary>第一次 <c>FlushAsync</c> 被调用时的 Phase 读数。</summary>
+        internal AgentPhase? PhaseAtFlush { get; private set; }
+
+        /// <summary>到目前为止的调用名快照（按发生顺序）。</summary>
+        internal string[] Calls
+        {
+            get { lock (_gate) return _calls.ToArray(); }
+        }
+
+        public string? Location => _inner.Location;
+
+        public bool Exists => _inner.Exists;
+
+        public Task AppendAsync(FileEntry entry, CancellationToken ct)
+        {
+            lock (_gate) _calls.Add("append");
+            return _inner.AppendAsync(entry, ct);
+        }
+
+        public Task<IReadOnlyList<FileEntry>> ReadAllAsync(CancellationToken ct) => _inner.ReadAllAsync(ct);
+
+        public Task FlushAsync(CancellationToken ct)
+        {
+            lock (_gate)
+            {
+                _calls.Add("flush");
+                PhaseAtFlush ??= PhaseAtFlushProbe?.Invoke();
+            }
+
+            return _inner.FlushAsync(ct);
+        }
+
+        public Task DeleteAsync(CancellationToken ct) => _inner.DeleteAsync(ct);
     }
 }
