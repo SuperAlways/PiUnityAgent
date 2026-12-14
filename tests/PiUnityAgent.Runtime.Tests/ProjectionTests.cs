@@ -88,7 +88,7 @@ public class ProjectionTests
         Assert.Equal("现在的时间是辰时", Assert.IsType<TextContent>(projected.Value[0]).Text);
     }
 
-    /// <summary>§6.4：这六种是"七种空产出"里的六个，<b>不是</b>跳过（不进 <c>SkippedKinds</c>）。</summary>
+    /// <summary>§6.4 / P5.4：九种返回 <c>[]</c> = 六种静默 + 三种跳过（记 <c>SkippedKinds</c>）；这六种是静默的一半，<b>不是</b>跳过（不进 <c>SkippedKinds</c>）。</summary>
     [Fact]
     public void Six_kinds_produce_no_messages()
     {

@@ -527,7 +527,7 @@ public interface IAgentSessionRead
     IReadOnlyList<ThinkingLevel> GetAvailableThinkingLevels();
 
     // 听 · 唯一有副作用的成员。回调**在主线程、随帧分发**（不在 loop 线程）
-    // 只收低频结构化事件；高频 delta 走 UiDelta 队列
+    // 只收低频结构化事件；高频 delta 走 UiDelta 队列（P5.4 起暂不提供，流式走 GetCurrentPartialAsync；TODO 给 P5.9）
     // kinds = null 表示订阅全部；给了只推这几类（回调里不用 switch）
     // 名字是 AgentSessionEvent 不是 AgentEvent —— 后者是 Core 里的 10 种（27 §8.2）
     IDisposable Subscribe(

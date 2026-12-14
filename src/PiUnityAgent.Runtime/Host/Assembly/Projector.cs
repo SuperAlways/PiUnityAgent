@@ -11,8 +11,9 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 // 所以还没切过的 path 直接就是输入（"窗口 = 整条当前分支"）。
 //
 // 六条不能改错的规则：
-//  ① 产出照 20 §6.4 的十一种表。七种返回 []；其中 compaction / branch_summary / context_edit 还进
-//     SkippedKinds——本阶段没有 API 能造出它们（压缩 = P5.6，导航 = P5.6，重试 = P5.8），
+//  ① 产出照 20 §6.4 的十一种表。九种返回 []：六种静默（thinking_level_change / model_change / usage /
+//     label / session_info / custom）+ 三种跳过（compaction / branch_summary / context_edit，还进
+//     SkippedKinds）——本阶段没有 API 能造出它们（压缩 = P5.6，导航 = P5.6，重试 = P5.8），
 //     所以"克制没做"这件事要交给调用方记一条诊断，不能在这里静默吞掉（23 附六：诊断给作者看）。
 //  ② 状态旁路必须扫**完整 path**（20 §6.6 / §6.8 第 3 条）：压缩会吃掉早期的 model_change，而"现在用什么模型"
 //     要回溯到压缩之前。ScanState 的形参刻意叫 path——P5.6 引入 window / contextEntries 之后，
