@@ -18,7 +18,7 @@ namespace PiUnityAgent.Runtime.Types;
 /// （候选值 ≤ 11 个，调用方 LINQ 判就行）。类型名一改，调用方传 <c>HashSet&lt;T&gt;</c> 仍然成立。</para>
 /// </remarks>
 public sealed record HistoryQuery(
-    string? Cursor = null,                                   // entryId（append-only 的天然键）
+    string? Cursor = null,                                   // 当前分支上的 entryId；分支外的 id 抛 ArgumentException
     int Limit = 50,
     HistoryDirection Direction = HistoryDirection.Backward,
     string? SearchText = null,

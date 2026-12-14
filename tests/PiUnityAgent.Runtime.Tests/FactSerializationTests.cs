@@ -162,10 +162,13 @@ public class FactSerializationTests
         ParentSessionId = null,
     };
 
-    // 11 个实例，每个字段都给非默认值（D-274 的口径：默认值 = "没填"，用默认值验往返等于验"没丢"）。
+    // 12 个样本 = 11 种 entry（message 给两个：user + assistant），每个字段都给非默认值
+    // （D-274 的口径：默认值 = "没填"，用默认值验往返等于验"没丢"）。
     // 两个例外照实说：MessageContent 用 Text 而不是 Blocks——Blocks 里的 IReadOnlyList 是引用相等，
     // 整对象 Assert.Equal 一定红；那不是序列化的错，是 record 的相等语义（详见每条断言上的注释）。
-    private static (string Type, FileEntry Sample)[] ElevenSamples() => new (string, FileEntry)[]
+    // 第 12 个样本（AssistantMessage，终审 M1）专门补这一课：Content 本来就是 IReadOnlyList，
+    // 无论如何都会撞上同一个相等语义，所以它在断言里逐块比，不整对象比。
+    private static (string Type, FileEntry Sample)[] TwelveSamples() => new (string, FileEntry)[]
     {
         ("message", new MessageEntry
         {
@@ -231,6 +234,34 @@ public class FactSerializationTests
         {
             Id = "e00b", ParentId = "e00a", TimestampUtcTicks = 1764000000013L, Name = "药老线",
         }),
+        // 第 12 个：AssistantMessage 是 P5.2 之前从没序列化过的那个形态（D-283 的原话），
+        // 而它的 6 个 required 字段正是 `39` 的验收④（`31` 发现 1）。Content 走**数组形态**（不是 From(string)
+        // 的字符串形态），Usage / StopReason / Api / Provider / Model 全给非默认值。
+        ("message", new MessageEntry
+        {
+            Id = "e00c", ParentId = "e00b", TimestampUtcTicks = 1764000000014L,
+            Message = new AssistantMessage
+            {
+                Timestamp = 1764000000015L,
+                Content = new ContentBlock[] { new TextContent { Text = "在，药老。" } },
+                Api = "anthropic-messages",
+                Provider = "anthropic",
+                Model = "claude-sonnet-4",
+                Usage = new Usage
+                {
+                    Input = 11, Output = 22, CacheRead = 33, CacheWrite = 44,
+                    CacheWrite1h = 55, Reasoning = 66, TotalTokens = 77,
+                    Cost = new UsageCost
+                    {
+                        Input = 0.11, Output = 0.22, CacheRead = 0.33, CacheWrite = 0.44,
+                        Total = 0.55, TotalFromProvider = false,
+                    },
+                },
+                StopReason = StopReason.ToolUse,
+                ResponseModel = "claude-sonnet-4-20250514",
+                ResponseId = "msg_01",
+            },
+        }),
     };
 
     [Fact]
@@ -238,15 +269,15 @@ public class FactSerializationTests
     {
         var files = new MemoryFileStore();
         var store = new JsonlSessionStore(files, SessionPath);
-        var samples = ElevenSamples();
+        var samples = TwelveSamples();
 
         await store.AppendAsync(Header(), CancellationToken.None);
         foreach (var (_, sample) in samples) await store.AppendAsync(sample, CancellationToken.None);
 
         var read = await store.ReadAllAsync(CancellationToken.None);
 
-        // 读回来是"header + 11"，顺序 = 文件顺序（20 §5.2：排序靠物理顺序，不靠 id）。
-        Assert.Equal(12, read.Count);
+        // 读回来是"header + 12 个样本"（11 种 entry，message 两种），顺序 = 文件顺序（20 §5.2：排序靠物理顺序，不靠 id）。
+        Assert.Equal(13, read.Count);
         Assert.IsType<SessionHeader>(read[0]);
         Assert.Equal(0, store.LastSkippedLineCount);
 
@@ -275,6 +306,33 @@ public class FactSerializationTests
                     var got = Assert.IsType<ContextEditEntry>(actual);
                     Assert.Equal(edit.TargetId, got.TargetId);
                     Assert.Equal(edit.Replacement!.Content.ToJsonString(), got.Replacement!.Content.ToJsonString());
+                    break;
+                }
+
+                // AssistantMessage（第 12 个样本）：`Content` 是 IReadOnlyList，record 的相等语义是按引用比
+                // ——整对象比一定红，而那不是"哪一位丢了"的信号。所以逐字段比：Content 逐块、其余五个
+                // required 字段（Usage / StopReason / Api / Provider / Model）按值比。这是 `39` 验收④的那条。
+                case MessageEntry { Message: AssistantMessage assistant }:
+                {
+                    var got = Assert.IsType<MessageEntry>(actual);
+                    var wire = Assert.IsType<AssistantMessage>(got.Message);
+
+                    Assert.Equal(assistant.Content.Count, wire.Content.Count);
+                    for (var b = 0; b < assistant.Content.Count; b++)
+                    {
+                        var expectedBlock = Assert.IsType<TextContent>(assistant.Content[b]);
+                        var actualBlock = Assert.IsType<TextContent>(wire.Content[b]);
+                        Assert.Equal(expectedBlock.Text, actualBlock.Text);
+                    }
+
+                    Assert.Equal(assistant.Timestamp, wire.Timestamp);
+                    Assert.Equal(assistant.Api, wire.Api);
+                    Assert.Equal(assistant.Provider, wire.Provider);
+                    Assert.Equal(assistant.Model, wire.Model);
+                    Assert.Equal(assistant.Usage, wire.Usage);            // 含嵌套 UsageCost，record 逐字段
+                    Assert.Equal(assistant.StopReason, wire.StopReason);   // 枚举走 wire 串（StopReasonJsonConverter）
+                    Assert.Equal(assistant.ResponseModel, wire.ResponseModel);
+                    Assert.Equal(assistant.ResponseId, wire.ResponseId);
                     break;
                 }
 

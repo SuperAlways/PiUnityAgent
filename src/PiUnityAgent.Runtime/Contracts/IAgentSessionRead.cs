@@ -51,6 +51,18 @@ public interface IAgentSessionRead
     Task<IReadOnlyList<ModelInfo>> ListAvailableModelsAsync(CancellationToken ct);
 
     /// <summary>历史翻页（返回 entry 原料，不是投好的 UI 项）。</summary>
+    /// <remarks>
+    /// <para><b>只当前分支</b>：走 <c>EntryIndex.Path</c>（root→leaf），被放弃分支的 entry 不出现——
+    /// 与 <c>ExportJsonlAsync</c> 同一口径（<c>23</c> 附六 §三）。</para>
+    /// <para><b>不含 <see cref="SessionInfoEntry"/></b>：<c>Path</c> 按 D-282 跳过它。直接后果：
+    /// <c>Kinds = { SessionInfo }</c> <b>恒空</b>——不是漏写，是"改名不是一条对话"。读名字走 <see cref="SessionName"/>。</para>
+    /// <para><b><see cref="HistoryQuery.Kinds"/> <c>== null</c> = 除 <see cref="EntryKind.Custom"/> 外全部</b>，
+    /// 不是"不过滤"（与 <see cref="GetRecentEntries"/> 同一语义，<c>19</c> v5.32 收口 / <c>20</c> §4.6.7）。</para>
+    /// <para><b>分支外的 <see cref="HistoryQuery.Cursor"/> 抛 <see cref="ArgumentException"/></b>：游标域 = <b>当前分支上的 entryId</b>。
+    /// 注意它与 <see cref="GetRecentEntries"/> 的 id <b>不互通</b>——后者按文件顺序、含被放弃分支，拿它返回的 id 当游标会抛。</para>
+    /// </remarks>
+    /// <exception cref="ArgumentException"><see cref="HistoryQuery.Cursor"/> 指向的条目不在当前分支上
+    /// （被放弃的分支、被丢掉的孤立条目、别的会话的 id）。</exception>
     Task<HistoryPage> GetHistoryAsync(HistoryQuery q, CancellationToken ct);
 
     /// <summary>最近的若干条 entry，可按 kind 过滤。</summary>
