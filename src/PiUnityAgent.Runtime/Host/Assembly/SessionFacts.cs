@@ -1,38 +1,688 @@
 using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+using PiUnityAgent.Ai.Types;
+using PiUnityAgent.Runtime.Entries;
+using PiUnityAgent.Runtime.Facts;
+using PiUnityAgent.Runtime.Types;
 
 namespace PiUnityAgent.Runtime.Host.Assembly;
 
 // 六步里的第 ② 步（18 §二 L86-119）：Session.Open(store) 的落点。
 // 内部件，不进公共 API；mod 看不到它，也实现不了它。
+//
+// 本类管三件事，而且**只有它同时看得见 store 与 index**，所以三件都落在这里（spec §4.2 / §4.7 / §4.11）：
+//  ① 懒创建：首条 user / assistant 消息之前不建文件（19 B.6.1 / G6）；
+//  ② 两个队列：_pendingSetup（首写之前攒的 setup 条目）与 _pendingWrites（文件已建之后排的写）；
+//  ③ 诊断：坏行摘要 + 写失败，两条都**不带正文**（23 附六 的脱敏）。
+//
+// 六条不能改错的规则：
+//  ① **不许调 store.Exists**（裁决 9）：它是同步属性，逐 append 问它就把 Ruling 8 的"一生一问"退回"每次都等盘"。
+//     文件在不在由 _headerWritten 自己记——那是"我写过 header"这个事实，比问盘更硬。
+//  ② **首写顺序不可换**：header → _pendingSetup（按加入顺序）→ 触发落盘的那条（spec §4.2 的 ②③④）。
+//     换顺序会让 parentId 指向后面才写的节点，读回时那条链被判孤立。
+//  ③ **写失败的那条不进索引**（§4.2 末）：否则内存里有一条 parentId 指向"文件里不存在"的节点，
+//     之后每次 append 都继承这个断链。反过来"索引先更新、落盘后到"只用在同步成员（SetSessionName）上——
+//     那条路没有 await 可用，所以失败**不回退**索引，只记诊断（§7.7）。
+//  ④ **方法体里不许 .GetAwaiter().GetResult()**（反目标 §2.3 第三条）：SetSessionName 只入队，不阻塞等 IO。
+//  ⑤ **诊断不带正文**：行内容可能是玩家对话，而诊断包是给作者看的。只留行号 + 异常类型 + 条目类型。
+//  ⑥ **Dispose 不 await 任何东西**：flush 是 FlushAsync 的事（spec §5 表第 5 行）。
 
-/// <summary>会话的事实底座（<c>18</c> §二 第 ② 步的 <c>Session.Open(store)</c>）。</summary>
+/// <summary>会话的事实底座（<c>18</c> §二 第 ② 步的 <c>Session.Open(store)</c>）：索引 + 落盘时机 + 诊断。</summary>
 /// <remarks>
-/// <para><b>P5.1 的空壳</b>：只有构造函数与 Dispose；行为归 P5.x。</para>
 /// <para><b>为什么叫 <c>SessionFacts</c> 而不是 <c>Session</c></b>：<c>PiUnityAgent.Core</c> 已有 <c>Agent</c> 一整套，
 /// mod 同时 <c>using</c> 两个命名空间时通用名最容易撞（<c>27</c> §8.2 的 <c>AgentEvent</c> 就是这个病）；
 /// 且它只是事实底座，不承担会话的控制面（spec §4.2 的括注）。</para>
-/// <para><b>store 可为 null</b>：P5.1 的第 ① 步只解析 <c>options.Store</c>，<c>JsonlSessionStore</c> 是 P5.2 的产物，
-/// 所以"没有 store"在本阶段是合法状态（spec §4.2 第 ① 步 / D-043 seam）。</para>
+/// <para><b>store 可为 null</b>：<c>19</c> §二的第 ① 步只解析 <c>options.Store</c>，"没有 store"是合法状态
+/// （spec §4.2 第 ① 步 / D-043 seam）。没有 store 时没有 IO 可失败也没有文件可写，所有条目只活在索引里。</para>
+/// <para><b>构造是同步的</b>（plan Ruling 1）：读盘是工厂的事，它本来就是 async 的那一方。这样装配与
+/// 五个已有测试调用点都不必为"读一次文件"全部 async 化。</para>
+/// <para><b>线程</b>：单写者（D-079）。<see cref="_pendingWrites"/> 与 <see cref="_diagnostics"/> 会被
+/// 后台写的续体碰，所以由 <see cref="_gate"/> 保护；<see cref="_pendingSetup"/> 与索引只有 loop 线程碰
+/// （<see cref="AppendAsync"/> / <see cref="SetSessionName"/> / <see cref="FlushAsync"/> 的调用方——关闭五步的
+/// 第 ③ 步本来就在 loop 停下之后），<b>不加锁</b>——加锁换来的只是"看起来线程安全"，
+/// 而它会在每次 append 上多一次同步原语。</para>
 /// </remarks>
 internal sealed class SessionFacts : IDisposable
 {
+    /// <summary>本实现认的会话格式版本（<c>20</c> §1.2：从 1 带起，省得以后特判"没有版本号的旧格式"）。</summary>
+    private const int HeaderVersion = 1;
+
+    /// <summary>11 种 entry 的全部取值。</summary>
+    /// <remarks>"整份文件顺序"只能经 <see cref="EntryIndex.Tail"/> 取，而它对 <c>kinds == null</c> 的语义是
+    /// "除 <see cref="EntryKind.Custom"/> 外全部"（那是给 UI 的最近列表定的）。要真的一份全部，只能显式给全集。</remarks>
+    private static readonly EntryKind[] AllKinds =
+    {
+        EntryKind.Message, EntryKind.CustomMessage, EntryKind.BranchSummary, EntryKind.Compaction,
+        EntryKind.ThinkingLevelChange, EntryKind.ModelChange, EntryKind.Usage, EntryKind.Label,
+        EntryKind.SessionInfo, EntryKind.Custom, EntryKind.ContextEdit,
+    };
+
+    private readonly string _worldId;
+    private readonly string _key;
+
+    // 导出要写"另一份新文件"，而 ISessionStore 的 6 个成员里没有整份写（它只追加自己那一条路径）。
+    // 所以 IFileStore 单独给：Create 的第 4 个参数，默认 null = 本会话不导出。
+    private readonly IFileStore? _files;
+
+    // 后台写的续体（SetSessionName 那条路）与写失败诊断都会跨线程碰这两样东西。
+    private readonly object _gate = new object();
+    private readonly List<Task> _pendingWrites = new List<Task>();
+    private readonly List<ResourceDiagnostic> _diagnostics = new List<ResourceDiagnostic>();
+
+    // 首写之前攒下的 setup 条目（改名 / 用量 / 思考档位 / 自定义……）：等首条对话时一起写（§4.2 的"不能省"）。
+    // 只有 loop 线程碰它（单写者，见类型 remarks）。
+    private readonly List<SessionEntry> _pendingSetup = new List<SessionEntry>();
+
     private ISessionStore? _store;
+    private EntryIndex _index = new EntryIndex(Array.Empty<SessionEntry>());
+    private SessionHeader _header;
+    private string _sessionId;
+    private bool _headerWritten;
     private bool _disposed;
 
-    private SessionFacts(ISessionStore? store) => _store = store;
+    private SessionFacts(ISessionStore? store, IFileStore? files, string worldId, string key)
+    {
+        _store = store;
+        _files = files;
+        _worldId = worldId;
+        _key = key;
+        _sessionId = Guid.NewGuid().ToString("N");   // LoadFrom 之后被 header.Id 覆盖（跨恢复不变）
+        _header = NewHeader();
+    }
 
-    /// <summary>第 ② 步的唯一入口：<b>只存引用、不解引用</b>（<paramref name="store"/> 可为 <c>null</c>）。</summary>
-    internal static SessionFacts Open(ISessionStore? store) => new SessionFacts(store);
+    /// <summary>第 ② 步的唯一入口：<b>只建空索引、只存引用</b>（<paramref name="store"/> 可为 <c>null</c>）。</summary>
+    /// <param name="store">会话存储；<c>null</c> = 本会话不落盘（P5.1 的合法空状态）。</param>
+    /// <param name="worldId">写进 header 的世界 id（<c>20</c> §1.1）。Task 5 阶段由工厂传空串，Task 6 换成真值。</param>
+    /// <param name="key">业务键（原始 key、未 sanitize，<c>20</c> §1.2 的权威字段）。</param>
+    /// <param name="files">导出用的文件端口；<c>null</c> = 本会话不导出（<see cref="ExportAsync"/> 会明确拒绝，不是静默失败）。</param>
+    /// <exception cref="ArgumentNullException"><paramref name="worldId"/> 或 <paramref name="key"/> 为 <c>null</c>。</exception>
+    internal static SessionFacts Create(ISessionStore? store, string worldId, string key, IFileStore? files = null)
+    {
+        if (worldId is null) throw new ArgumentNullException(nameof(worldId));
+        if (key is null) throw new ArgumentNullException(nameof(key));
+
+        return new SessionFacts(store, files, worldId, key);
+    }
+
+    /// <summary>装载一份<b>已经读出来的</b>文件（工厂 <c>await ReadAllAsync(ct)</c> 之后调它）。</summary>
+    /// <param name="entries"><see cref="ISessionStore.ReadAllAsync"/> 的结果：第 0 个是 header，其后按文件顺序是 entry。</param>
+    /// <remarks>
+    /// <para><b>沿用 header 的 Id 作 SessionId</b>（<c>20</c> §11.2）：恢复之后的会话必须还是同一个 id，
+    /// 否则 mod 侧存的 id 全部失效。header 本身也原样留着——导出要照抄它，不重新生成
+    /// （Version / Id / WorldId / Key / CreatedAt / ParentSessionId 一个都不许变，spec §4.8）。</para>
+    /// <para><b>只该在 <see cref="Create"/> 之后、任何写入之前调一次</b>：它整份换掉索引，写过的条目会从内存里消失。
+    /// 所以有写入历史时直接抛——静默丢弃是那种要查一整晚的 bug。</para>
+    /// <para><b>空列表是合法输入</b>（文件不存在 / 刚建）：索引仍是空的，<c>_headerWritten</c> 仍是 false，
+    /// 首条对话时照样从 header 写起。</para>
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="entries"/> 为 <c>null</c>。</exception>
+    /// <exception cref="InvalidOperationException">本实例已经写过东西（<see cref="LoadFrom"/> 调晚了）。</exception>
+    internal void LoadFrom(IReadOnlyList<FileEntry> entries)
+    {
+        if (entries is null) throw new ArgumentNullException(nameof(entries));
+
+        lock (_gate)
+        {
+            if (_headerWritten || _pendingWrites.Count > 0 || _pendingSetup.Count > 0)
+                throw new InvalidOperationException("LoadFrom 只在 Create 之后、任何写入之前调一次（它会整份换掉索引）");
+        }
+
+        SessionHeader? header = null;
+        var parsed = new List<SessionEntry>(entries.Count);
+
+        foreach (var entry in entries)
+        {
+            // 第 0 个是 header；中途再出现的 header（文件被拼接 / 手改）store 已经按坏行跳过了，
+            // 这里再挡一次是因为本方法也可能被别的调用方喂进来（它只看"是不是 entry"）。
+            if (entry is SessionHeader candidate)
+            {
+                if (header is null) header = candidate;
+                continue;
+            }
+
+            if (entry is SessionEntry sessionEntry) parsed.Add(sessionEntry);
+        }
+
+        _index = new EntryIndex(parsed);
+
+        if (header is null) return;
+
+        // 文件里的 header 是权威（20 §1.2）：Id / Key / WorldId / CreatedAt 都以它为准，不重新生成。
+        _header = header;
+        if (header.Id.Length > 0) _sessionId = header.Id;
+        _headerWritten = true;
+
+        ReadSkippedLineDiagnostics();
+    }
 
     /// <summary>构造时给的那份 store（可为 <c>null</c>）；<see cref="Dispose"/> 之后恒为 <c>null</c>。</summary>
     internal ISessionStore? Store => _store;
 
-    /// <summary>幂等（重复调用不抛）：把字段置 <c>null</c> 并置 <c>_disposed</c>。</summary>
+    /// <summary>会话 id（第 3 层）：<see cref="LoadFrom"/> 之前是新发的 Guid("N")，之后是 header 的 Id。</summary>
+    internal string SessionId => _sessionId;
+
+    /// <summary>会话文件的相对路径（与 <see cref="ISessionStore.Location"/> 同口径）；<b>懒创建：写过 header 才有</b>。</summary>
+    /// <remarks>
+    /// <para><b>不调 <see cref="ISessionStore.Exists"/></b>（裁决 9）：那是同步属性，逐帧读它等于每帧等一次盘。
+    /// "文件在不在"由 <see cref="_headerWritten"/> 表达——它是"我自己写过 header"这个事实，比问盘更硬，
+    /// 而且一次 append 之后这个属性是纯内存读。</para>
+    /// <para><b>内存 store 永远是 <c>null</c></b>：它的 <see cref="ISessionStore.Location"/> 是 <c>null</c>
+    /// ——"没有文件"与"还没写"是两件事，这里不合并。</para>
+    /// </remarks>
+    internal string? SessionFile => _headerWritten ? _store?.Location : null;
+
+    /// <summary>会话名：文件顺序里最后一条 <see cref="SessionInfoEntry"/> 的 <see cref="SessionInfoEntry.Name"/>。</summary>
+    /// <remarks>三级兜底的第一级由<b>消费方</b>拼（<c>SessionName ?? DisplayName ?? Key 末段</c>），
+    /// 本成员只给第一级（spec §4.6）。末条是"清空名字"时返回 <c>null</c>，不回退到上一条。</remarks>
+    internal string? SessionName => _index.LatestSessionName;
+
+    /// <summary>会话树的内存索引（父链 / leaf / 尾部 / 分叉点）。<b>不碰 IO</b>。</summary>
+    internal EntryIndex Index => _index;
+
+    /// <summary>本会话的诊断（坏行 / 写失败），供 P5.8 的 <c>GetDiagnosticsAsync</c> 取。</summary>
+    /// <remarks>
+    /// <para><b>返回快照，不是活视图</b>：后台写的续体会往里面加，返回 <see cref="List{T}"/> 本身会让调用方
+    /// 在枚举时撞上 <c>InvalidOperationException</c>。诊断是低频读，复制一份不值一提。</para>
+    /// <para><b>每条都不含正文</b>（<c>23</c> 附六 的脱敏）：<see cref="ResourceDiagnostic.Message"/> 只有
+    /// 行号 + 异常类型 / 条目类型。行内容可能是玩家对话，而诊断包是要给作者看的。</para>
+    /// </remarks>
+    internal IReadOnlyList<ResourceDiagnostic> Diagnostics
+    {
+        get
+        {
+            lock (_gate) return _diagnostics.ToArray();
+        }
+    }
+
+    /// <summary>首次落盘时写第一行；恢复之后是<b>文件里那一份</b>（导出照抄，不重新生成）。</summary>
+    internal SessionHeader Header => _header;
+
+    /// <summary>按 id 取条目（被当孤立丢掉的取不到）。</summary>
+    /// <param name="id">条目 id；<c>null</c> 返回 <c>null</c>（根条目的 <c>ParentId</c> 就是 null）。</param>
+    internal SessionEntry? Get(string id) => _index.Get(id);
+
+    /// <summary>最近 <paramref name="max"/> 条（文件顺序，旧→新）；<paramref name="kinds"/> 为 <c>null</c> 时除 <see cref="EntryKind.Custom"/> 外全部。</summary>
+    /// <param name="max">最多几条；<c>&lt;= 0</c> → 空。</param>
+    /// <param name="kinds">要哪几类；<b><c>null</c> 不等于"不过滤"</b>（<c>19</c> v5.32 收口）。</param>
+    internal IReadOnlyList<SessionEntry> Tail(int max, IReadOnlyCollection<EntryKind>? kinds) => _index.Tail(max, kinds);
+
+    /// <summary>当前分支上的分叉点（root→leaf 顺序）。</summary>
+    internal IReadOnlyList<ForkPoint> ForkPoints() => _index.ForkPoints();
+
+    /// <summary>追加一条会话条目：<b>首条对话时懒创建文件</b>，其余情况按"先落盘、成功后才进索引"。</summary>
+    /// <param name="entry">还没填 <c>Id</c> / <c>ParentId</c> / <c>TimestampUtcTicks</c> 的条目（本方法负责 Stamp）。</param>
+    /// <param name="ct">取消。只在写盘那一段生效；已经排队的内存条目不受影响。</param>
+    /// <returns><b>盖过章的那一条</b>（id / parentId / 时间已填）——调用方要用 id 才能引用它（P5.4 的事件与预写日志）。</returns>
+    /// <remarks>
+    /// <para><b>三条路</b>（spec §4.2 的判定树）：</para>
+    /// <list type="bullet">
+    /// <item><b>没有 store</b> → 只进索引（+ 非对话条目进 <see cref="_pendingSetup"/>）。没有 IO 可失败。</item>
+    /// <item><b>不是对话 且 文件还没建</b> → 只进索引与 <see cref="_pendingSetup"/>（懒创建：不建空文件）。</item>
+    /// <item><b>其余</b>（是对话，或文件已建）→ header + <see cref="_pendingSetup"/> + 这一条依次落盘，
+    /// <b>成功之后</b>才进索引。首写顺序不可换（规则 ②）。</item>
+    /// </list>
+    /// <para><b>为什么对话的判据是 user / assistant</b>（而不是"任意 message"）：<c>toolResult</c> 必然跟在一条
+    /// 带 <c>toolCall</c> 的 assistant 后面，单独出现是不可能的路径；判据窄一点更好测。
+    /// 判据本身在 <see cref="EntryIndex.IsConversation"/>——一处定义，两处用。</para>
+    /// <para><b>是对话才"聊活会话"</b>：工具结果 / 系统消息都不算。它们只会跟在已经有对话的会话里，
+    /// 所以走"文件已建"那条路。</para>
+    /// <para><b>失败照常抛给调用方</b>（loop 要把失败告诉玩家），另记一条不带正文的诊断；索引里不留它。</para>
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="entry"/> 为 <c>null</c>。</exception>
+    internal async Task<SessionEntry> AppendAsync(SessionEntry entry, CancellationToken ct)
+    {
+        if (entry is null) throw new ArgumentNullException(nameof(entry));
+        ct.ThrowIfCancellationRequested();
+
+        var stamped = _index.Stamp(entry);
+        var store = _store;
+
+        // 没有 store：没有 IO 可失败，"索引 + 内存队列"就是全部（P5.1 的 Store=null 合法状态）。
+        if (store is null)
+        {
+            _index.Append(stamped);
+            if (!EntryIndex.IsConversation(stamped)) _pendingSetup.Add(stamped);
+            return stamped;
+        }
+
+        // 懒创建期里的非对话条目：只排队（G6：没有对话就不建文件）。
+        if (!_headerWritten && !EntryIndex.IsConversation(stamped))
+        {
+            _index.Append(stamped);
+            _pendingSetup.Add(stamped);
+            return stamped;
+        }
+
+        try
+        {
+            await WriteSetupFirstAsync(ct).ConfigureAwait(false);   // header → _pendingSetup（顺序不可换）
+            await AwaitPendingWritesAsync().ConfigureAwait(false);   // 排队里的写先落地：文件顺序 = 链顺序
+            await store.AppendAsync(stamped, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!(ex is OperationCanceledException))
+        {
+            AddWriteFailure(stamped, ex);
+            throw;
+        }
+
+        _index.Append(stamped);   // 落盘成功之后才进索引（规则 ③）
+        return stamped;
+    }
+
+    /// <summary>改名：追加一条 <see cref="SessionInfoEntry"/>。<b>同步</b>（<c>19</c> L624 冻结）。</summary>
+    /// <param name="name">新名字；<c>null</c> = 清空名字。</param>
+    /// <remarks>
+    /// <para><b>先更索引、后落盘</b>（§4.7）：<see cref="SessionName"/> 要立刻可见，同步成员也不能等 IO。
+    /// 文件还没建时只排进 <see cref="_pendingSetup"/>，等首条对话一起写（T20：既不建空文件、也不丢名字）。</para>
+    /// <para><b>文件已建时排队写</b>：本方法是同步的，所以只能把 <see cref="ISessionStore.AppendAsync"/> 的
+    /// <see cref="Task"/> 存进 <see cref="_pendingWrites"/>，由 <see cref="FlushAsync"/> 统一等。
+    /// <b>失败不回退索引</b>（§7.7 的取舍）：回退会让"名字闪一下又变回去"，而索引里那条与磁盘的差异
+    /// 最多活到下次重启——重启后以文件为准，正是我们想要的。</para>
+    /// </remarks>
+    internal void SetSessionName(string name)
+    {
+        var entry = _index.Stamp(new SessionInfoEntry { Name = name });
+        _index.Append(entry);   // 立刻可见
+
+        var store = _store;
+        if (store is null || !_headerWritten)
+        {
+            _pendingSetup.Add(entry);
+            return;
+        }
+
+        var write = WriteQueuedAsync(store, entry);
+        lock (_gate) _pendingWrites.Add(write);
+    }
+
+    /// <summary>历史翻页（游标 + 方向 + 三个过滤器，spec §4.6）。</summary>
+    /// <param name="q">查询。游标是 entryId。</param>
+    /// <param name="ct">取消（开头检查一次：都在内存里算完了）。</param>
+    /// <remarks>
+    /// <para><b>翻的是文件顺序（<c>20</c> §5.2），不是当前分支</b>：<see cref="EntryIndex"/> 只给两种顺序——
+    /// <see cref="EntryIndex.Path"/>（当前分支，root→leaf）与 <see cref="EntryIndex.Tail"/>（文件顺序）。
+    /// 历史是"这个会话里发生过什么"，被放弃的分支也在里面（D-127 ① 要求它们可审计），所以用文件顺序。
+    /// 只看当前分支的消费者应该去读 <see cref="EntryIndex.Path"/>。</para>
+    /// <para><b>游标不含自己</b>：<c>Backward</c> 取比它更早的、<c>Forward</c> 取更新的（两个方向都不重复给游标那一条），
+    /// 否则翻页会卡在同一条上。</para>
+    /// <para><b>Items 永远是文件顺序（旧→新）</b>，不管方向：两个方向都按"发现顺序"取，<c>Backward</c> 取完再反转。
+    /// <c>NextCursor</c> 是<b>按取值方向</b>的最后一条（<c>Backward</c> 是这一页里最旧的那条），这样下一次翻页
+    /// 从它继续，不会漏。</para>
+    /// <para><b>Kinds 的过滤交给 <see cref="EntryIndex.Tail"/></b>：kind 的判别只有索引里有（按类型模式切 11 种），
+    /// 在这里再写一遍就是两处真相。连 <c>Kinds == null</c> 的"除 <c>Custom</c> 外全部"也一起交给它。</para>
+    /// <para><b>Roles / SearchText 只对 <see cref="MessageEntry"/> 生效</b>：其他 kind 不受影响（否则一开搜索，
+    /// 改名与压缩记录全部消失，UI 会以为会话被清空了）。<c>SearchText</c> 走
+    /// <see cref="EntrySerializer.ExtractText"/> 且忽略大小写（<c>OrdinalIgnoreCase</c>：不随机器区域变）。</para>
+    /// <para><b><see cref="MessageRole"/> 只有 4 档</b>（User / Assistant / ToolResult / Custom），<b>没有 System</b>：
+    /// 一旦给了 <c>Roles</c>，<see cref="SystemMessage"/> 条目就筛不中——它的角色在枚举里没有对应值。
+    /// 要系统消息就不要传 <c>Roles</c>。</para>
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="q"/> 为 <c>null</c>。</exception>
+    /// <exception cref="ArgumentException"><see cref="HistoryQuery.Cursor"/> 指向的条目不在本会话里（含被丢掉的孤立条目）。</exception>
+    internal Task<HistoryPage> HistoryAsync(HistoryQuery q, CancellationToken ct)
+    {
+        if (q is null) throw new ArgumentNullException(nameof(q));
+        ct.ThrowIfCancellationRequested();
+
+        // 整份文件顺序：游标定位与"还有没有更多"都要它在场（过滤后的那份看不见被筛掉的条目）。
+        var universe = _index.Tail(int.MaxValue, AllKinds);
+
+        // Kinds 已经由索引筛过；Roles / SearchText 在这里筛（它们只认 message 的正文与角色）。
+        var pageable = q.Kinds is null ? _index.Tail(int.MaxValue, null) : _index.Tail(int.MaxValue, q.Kinds);
+
+        var wanted = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var entry in pageable)
+        {
+            if (Matches(q, entry)) wanted.Add(entry.Id);
+        }
+
+        var limit = q.Limit <= 0 ? 1 : q.Limit;   // §4.6：<= 0 视为 1；不设上限（都在内存里）
+        var backward = q.Direction == HistoryDirection.Backward;
+
+        var cursor = backward ? universe.Count : -1;   // Cursor == null：Backward 从末端、Forward 从头
+        if (q.Cursor is not null)
+        {
+            cursor = -1;
+            for (var i = 0; i < universe.Count; i++)
+            {
+                if (!string.Equals(universe[i].Id, q.Cursor, StringComparison.Ordinal)) continue;
+                cursor = i;
+                break;
+            }
+
+            // 游标不在本会话里 = 调用方拿了一个别的会话（或已被丢掉的孤立条目）的 id：
+            // 继续翻只会给出无关的一页，明确抛出来比静默瞎翻便宜。
+            if (cursor < 0)
+                throw new ArgumentException("游标指向的条目不在本会话里：" + q.Cursor, nameof(q));
+        }
+
+        var picked = new List<SessionEntry>(limit < universe.Count ? limit : universe.Count);
+        var hasMore = false;
+
+        if (backward)
+        {
+            for (var i = cursor - 1; i >= 0; i--)
+            {
+                if (!wanted.Contains(universe[i].Id)) continue;
+                if (picked.Count == limit) { hasMore = true; break; }
+
+                picked.Add(universe[i]);
+            }
+
+            picked.Reverse();   // 取的时候是新→旧，交出去要旧→新
+        }
+        else
+        {
+            for (var i = cursor + 1; i < universe.Count; i++)
+            {
+                if (!wanted.Contains(universe[i].Id)) continue;
+                if (picked.Count == limit) { hasMore = true; break; }
+
+                picked.Add(universe[i]);
+            }
+        }
+
+        // 按取值方向的最后一条：Backward 反转后最旧的在 [0]，Forward 最新的在末尾。
+        var nextCursor = picked.Count == 0 ? null : backward ? picked[0].Id : picked[picked.Count - 1].Id;
+
+        return Task.FromResult(new HistoryPage(picked, nextCursor, hasMore));
+    }
+
+    /// <summary>导出当前分支成一份<b>新文件</b>，返回写出的相对路径（spec §4.8）。</summary>
+    /// <param name="outputPath"><c>null</c> = 由 <see cref="ISessionStore.Location"/> 推一个默认名。</param>
+    /// <param name="ct">取消。</param>
+    /// <remarks>
+    /// <para><b>拒同路径</b>（Ruling 11）：<paramref name="outputPath"/> 解析后等于 <see cref="ISessionStore.Location"/>
+    /// 时抛 <see cref="ArgumentException"/>。导出是整份替换写，写回源文件等于把这份会话<b>裁剪成只剩当前分支</b>——
+    /// 被放弃的分支（玩家可能还要回去看的那些）永久消失，而 <c>20</c> §3.3 把减体积写成"导出到新文件 <b>+</b> 删旧文件"
+    /// 两步，说明这不是一步能做的事。守卫在这里而不是 <see cref="JsonlExporter"/>：那边只知道"要写到哪"，
+    /// 不知道"源是谁"（Task 4 review 的原话）。</para>
+    /// <para><b>Location 为 null 时不在这里拦</b>：内存 store 没有物理位置，那是 <see cref="JsonlExporter"/> 自己的
+    /// <see cref="InvalidOperationException"/>（"必须给 outputPath"）——同一件事只该有一处判定。</para>
+    /// <para><b>要求空闲</b>的判定归 P5.4（<c>// P5.4: 检查 Phase != Running</c>）：P5.2 的 <c>RunAsync</c> 还是 throw，
+    /// 天然空闲（spec §4.8）。</para>
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">没有 <see cref="ISessionStore"/> / 没有 <see cref="IFileStore"/>。</exception>
+    /// <exception cref="ArgumentException"><paramref name="outputPath"/> 指向源会话文件。</exception>
+    internal Task<string> ExportAsync(string? outputPath, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        var store = _store
+            ?? throw new InvalidOperationException("没有 store 的会话没有可导出的文件（Store 为 null）");
+        var files = _files
+            ?? throw new InvalidOperationException("导出要 IFileStore：Create 时没给 files，无处落笔");
+
+        var location = store.Location;
+        if (outputPath is not null && location is not null && SamePath(outputPath, location))
+            throw new ArgumentException(
+                "导出不能写回源会话文件（会整份覆盖、被放弃的分支永久消失）：" + outputPath, nameof(outputPath));
+
+        return JsonlExporter.ExportAsync(files, store, _index, _header, outputPath, ct);
+    }
+
+    /// <summary>把已写的都刷到物理介质：等完<b>所有</b>排队写，再 <see cref="ISessionStore.FlushAsync"/>。</summary>
+    /// <param name="ct">取消。排队中的写已经发出去了，取消不再撤回它们。</param>
+    /// <remarks>
+    /// <para><b>不建文件</b>：一遍都没落过盘时直接返回。flush 是"把已有内容推下去"，不是"把会话变成有文件"
+    /// ——后者会绕过懒创建（G6）。</para>
+    /// <para><b>顺手补写 <see cref="_pendingSetup"/> 里卡住的条目</b>：首写中途失败会留下"header 已写、setup 没写完"
+    /// 的状态，此后 <see cref="AppendAsync"/> 会重试，但关闭时若再没有 append，那些条目就永远只在内存里。
+    /// 只有在 header 已经写出去时才补——否则就是"flush 造出一个空文件"。</para>
+    /// </remarks>
+    internal async Task FlushAsync(CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        var store = _store;
+        if (store is null) return;   // 内存会话：没有可刷的东西
+
+        if (_headerWritten) await WriteSetupFirstAsync(ct).ConfigureAwait(false);
+
+        await AwaitPendingWritesAsync().ConfigureAwait(false);
+
+        if (!_headerWritten) return;   // 一遍都没落过盘：没有文件可 flush
+
+        ct.ThrowIfCancellationRequested();
+        await store.FlushAsync(ct).ConfigureAwait(false);
+    }
+
+    /// <summary>幂等（重复调用不抛）：放掉引用、清掉队列，<b>不 await 任何东西</b>。</summary>
+    /// <remarks>
+    /// <para><b>flush 不在这里</b>（spec §5 表第 5 行）：<c>Dispose</c> 是同步的（P5.1 已 review 过的形状），
+    /// 而"等所有写在飞"必须 await。关闭五步的第 ③ 步与 <c>AgentSession.DisposeAsync</c> 先
+    /// <see cref="FlushAsync"/>、再 Dispose——顺序反了就是丢最后几条。</para>
+    /// <para><b>清 <see cref="_pendingWrites"/> 只是放引用</b>：已经发出去的写照常完成（它们自己捕获异常并记诊断），
+    /// 这里不给"调用 Dispose 之后的写"再挂队列。</para>
+    /// </remarks>
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
 
         _store = null;
+        _pendingSetup.Clear();
+
+        lock (_gate)
+        {
+            _pendingWrites.Clear();
+            _diagnostics.Clear();
+        }
     }
+
+    /// <summary>header → <b>按加入顺序</b>写 <see cref="_pendingSetup"/>（规则 ②）。</summary>
+    /// <remarks>
+    /// <para><b>写在 <see cref="_pendingSetup"/> 里的条目都已经在索引里</b>（它们是排队那一刻 <c>Stamp</c> 过的），
+    /// 所以这里只负责落盘，不动索引。</para>
+    /// <para><b>只摘掉写成功的那几条</b>：写第 k 条失败时前 k 条已经在盘上，第 k 条留在队里等下次重试。
+    /// 一次全清会让失败的那条从内存里消失、盘上也没有——那才是真丢。</para>
+    /// <para><b>header 成了就置 <see cref="_headerWritten"/></b>：<see cref="SessionFile"/> 从这一刻起非 null，
+    /// 而不是等整个队列写完（盘上确实已经有 header 了）。</para>
+    /// <para><b>"文件已建之后 <see cref="_pendingSetup"/> 还非空"只有一种来历</b>：首写时 header 写成功、后续条目失败。
+    /// 那时 <see cref="SetSessionName"/> 可能又排进一条写，于是盘上顺序变成"排队的那条先、卡住的 setup 后"——
+    /// 后者的 <c>parentId</c> 指向的节点会出现在它之后，读回时被当孤立丢掉。<b>这条不做处理</b>：修它要把
+    /// 两条写路径合成一条串行链，代价远大于"两次连续 IO 失败之后丢一条改名"，而重启后以文件为准本来就正确。</para>
+    /// </remarks>
+    private async Task WriteSetupFirstAsync(CancellationToken ct)
+    {
+        var store = _store!;
+
+        if (!_headerWritten)
+        {
+            await store.AppendAsync(_header, ct).ConfigureAwait(false);
+            _headerWritten = true;
+        }
+
+        var written = 0;
+        try
+        {
+            for (; written < _pendingSetup.Count; written++)
+                await store.AppendAsync(_pendingSetup[written], ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (written > 0) _pendingSetup.RemoveRange(0, written);
+        }
+    }
+
+    /// <summary>等完 <see cref="_pendingWrites"/> 里的每一个，清空队列。</summary>
+    /// <remarks>
+    /// <para><b>先取快照再清空</b>：清空发生在 <c>await</c> 之前（同一把锁里），所以并发的
+    /// <see cref="FlushAsync"/> 不会把同一批任务等两遍；而等待期间新加的写会留给下一次 flush——
+    /// 那是对的，它们在这次快照之后才发出。</para>
+    /// <para><b>不传 <paramref name="ct"/></b>：这些写已经发出去了，取消它们只会让调用方以为"没写"、
+    /// 实际盘上有一半。取消的语义在"要不要发"那一刻，不在"等不等"。</para>
+    /// </remarks>
+    private async Task AwaitPendingWritesAsync()
+    {
+        Task[] snapshot;
+
+        lock (_gate)
+        {
+            if (_pendingWrites.Count == 0) return;
+
+            snapshot = _pendingWrites.ToArray();
+            _pendingWrites.Clear();
+        }
+
+        await Task.WhenAll(snapshot).ConfigureAwait(false);
+    }
+
+    /// <summary>同步成员那条路的后台写：先等闸门（无闸门时立即），失败只记诊断。</summary>
+    /// <remarks>
+    /// <b>吞掉异常</b>：<see cref="SetSessionName"/> 早就返回了，没有地方能再抛给它；能做的只有把"哪一类写失败"
+    /// 记进诊断（不含正文）。任务本身因此不会 fault——<see cref="AwaitPendingWritesAsync"/> 的
+    /// <see cref="Task.WhenAll"/> 也就不会被一条失败的改名炸掉整次 flush。
+    /// </remarks>
+    private async Task WriteQueuedAsync(ISessionStore store, SessionEntry entry)
+    {
+        try
+        {
+            await store.AppendAsync(entry, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!(ex is OperationCanceledException))
+        {
+            AddWriteFailure(entry, ex);
+        }
+    }
+
+    /// <summary>一条写失败诊断：条目类型 + 异常类型，<b>不带正文</b>。</summary>
+    private void AddWriteFailure(SessionEntry entry, Exception failure)
+    {
+        AddDiagnostic("写 " + entry.GetType().Name + " 失败：" + failure.GetType().Name);
+    }
+
+    /// <summary>把 <see cref="JsonlSessionStore"/> 上次读到的坏行摘要搬进本会话的诊断。</summary>
+    /// <remarks>
+    /// <para><b>为什么是类型判定</b>：坏行摘要是 <see cref="JsonlSessionStore"/> 的实现细节，
+    /// <see cref="ISessionStore"/> 的 6 个成员里没有它（spec §4.3 刻意定的）。要给别的实现留口子就得加第 7 个成员
+    /// = 改契约并同步 <c>HostContractTests</c>，不在本阶段。</para>
+    /// <para><b>摘要是前 N 条、计数是全量</b>：坏行极多时（&gt; 20）多记一条"还有几条没列出"，
+    /// 否则诊断看起来在说"只坏了 20 行"。</para>
+    /// <para><b>一条摘要 = 一条诊断</b>：摘要形如 <c>L4: JsonException</c>，已经不含正文（脱敏在 store 那一侧做的）。</para>
+    /// </remarks>
+    private void ReadSkippedLineDiagnostics()
+    {
+        if (_store is not JsonlSessionStore jsonl) return;
+
+        var skipped = jsonl.LastSkippedLineCount;
+        if (skipped == 0) return;
+
+        var path = jsonl.Location ?? string.Empty;
+        var summaries = jsonl.LastSkippedSummaries;
+
+        lock (_gate)
+        {
+            foreach (var summary in summaries)
+                _diagnostics.Add(new ResourceDiagnostic(path, summary, DiagnosticSeverity.Warning));
+
+            if (skipped > summaries.Count)
+            {
+                _diagnostics.Add(new ResourceDiagnostic(
+                    path,
+                    "另有 " + (skipped - summaries.Count) + " 行坏行未列出（摘要只留前 " + summaries.Count + " 条）",
+                    DiagnosticSeverity.Warning));
+            }
+        }
+    }
+
+    private void AddDiagnostic(string message)
+    {
+        var path = _store?.Location ?? string.Empty;
+
+        lock (_gate) _diagnostics.Add(new ResourceDiagnostic(path, message, DiagnosticSeverity.Error));
+    }
+
+    /// <summary>Roles / SearchText 这两个过滤器（只对 <see cref="MessageEntry"/> 生效）。</summary>
+    private static bool Matches(HistoryQuery q, SessionEntry entry)
+    {
+        if (entry is not MessageEntry message) return true;   // 别的 kind 不受这两个过滤器影响
+
+        var body = message.Message;
+        if (q.Roles is not null && (body is null || !RoleWanted(q.Roles, body))) return false;
+
+        var search = q.SearchText;
+        if (!string.IsNullOrEmpty(search))
+        {
+            var text = body is null ? string.Empty : TextOf(body);
+            if (text.IndexOf(search, StringComparison.OrdinalIgnoreCase) < 0) return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>消息的角色在不在 <paramref name="roles"/> 里。</summary>
+    /// <remarks><see cref="SystemMessage"/> 返回 <c>false</c>：<see cref="MessageRole"/> 只有四档，没有 System
+    /// （见 <see cref="HistoryAsync"/> 的 remarks）。<see cref="MessageRole.Custom"/> 目前没有对应的消息类型，
+    /// 所以也永远筛不中——两种都是"枚举比消息类型窄"的直接后果，不是漏写。</remarks>
+    private static bool RoleWanted(IReadOnlyCollection<MessageRole> roles, Message message)
+    {
+        MessageRole role;
+        switch (message)
+        {
+            case UserMessage: role = MessageRole.User; break;
+            case AssistantMessage: role = MessageRole.Assistant; break;
+            case ToolResultMessage: role = MessageRole.ToolResult; break;
+            default: return false;
+        }
+
+        foreach (var wanted in roles)
+        {
+            if (wanted == role) return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>一条消息的正文（<see cref="EntrySerializer.ExtractText"/> 的统一口径）。</summary>
+    /// <remarks>assistant / toolResult 的 <c>Content</c> 是 <c>IReadOnlyList&lt;ContentBlock&gt;</c> 而不是
+    /// <see cref="MessageContent"/>，包一层 <see cref="MessageContent.From(IReadOnlyList{ContentBlock})"/> 就能复用
+    /// 同一段拼接逻辑——文本提取只有一处实现，多写一遍就是两处真相。</remarks>
+    private static string TextOf(Message message) => message switch
+    {
+        UserMessage user => EntrySerializer.ExtractText(user.Content),
+        AssistantMessage assistant => EntrySerializer.ExtractText(MessageContent.From(assistant.Content)),
+        ToolResultMessage tool => EntrySerializer.ExtractText(MessageContent.From(tool.Content)),
+        SystemMessage system => EntrySerializer.ExtractText(system.Content),
+        _ => string.Empty,
+    };
+
+    /// <summary>两个相对路径是不是同一个文件：分段归一（<c>\</c> → <c>/</c>、空段与 <c>.</c> 去掉）+ 忽略大小写。</summary>
+    /// <remarks>
+    /// <para><b>不做 <c>..</c> 解析</b>：<see cref="IFileStore"/> 在门口就拒含 <c>..</c> 的路径（<c>28</c> §四），
+    /// 这里再写一套解析只会与它漂移。归一的目标是"同一份路径的两种写法"（<c>a//b</c> / <c>a\.\b</c>），
+    /// 不是"任意别名"。</para>
+    /// <para><b>忽略大小写</b>：存档在 Windows / 多数 Unity 目标上是大小写不敏感的，<c>K.jsonl</c> 与 <c>k.jsonl</c>
+    /// 是同一个文件——把"只差大小写"判成不同，就等于放过一次覆盖。代价是极小概率误拒一个"看起来不同"的导出目标，
+    /// 换掉"被放弃的分支永久消失"，值。</para>
+    /// </remarks>
+    private static bool SamePath(string left, string right)
+        => string.Equals(NormalizePath(left), NormalizePath(right), StringComparison.OrdinalIgnoreCase);
+
+    private static string NormalizePath(string path)
+    {
+        var segments = path.Replace('\\', '/').Split('/');
+        var kept = new List<string>(segments.Length);
+
+        foreach (var segment in segments)
+        {
+            if (segment.Length == 0 || segment == ".") continue;
+            kept.Add(segment);
+        }
+
+        return string.Join("/", kept.ToArray());
+    }
+
+    private SessionHeader NewHeader() => new SessionHeader
+    {
+        Version = HeaderVersion,
+        Id = _sessionId,
+        WorldId = _worldId,
+        Key = _key,
+        // 与 SessionEntry.TimestampUtcTicks 同口径：Unix 毫秒（plan Ruling 7，20 §2.3 类推）。
+        CreatedAtUtcTicks = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+        ParentSessionId = null,   // P5.2 没有 fork（spec §4.8）
+    };
 }

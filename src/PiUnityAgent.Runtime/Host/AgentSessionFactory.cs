@@ -61,9 +61,11 @@ internal static class AgentSessionFactory
             trace?.Step("store");
             var store = options.Store;
 
-            // "session" —— 18 §二 第 ② 步：Session.Open(store)，只存引用、不解引用。
+            // "session" —— 18 §二 第 ② 步：Session.Create(store, worldId, key, files)。
+            // worldId 这里先给空串：工厂还拿不到它（只有 SessionHost 有），Task 6 会把真值加进签名一起传下来。
+            // 第 4 个参数是导出用的 IFileStore（ISessionStore 的 6 个成员里没有整份写），工厂手里正好有 host.Files。
             trace?.Step("session");
-            var facts = SessionFacts.Open(store);
+            var facts = SessionFacts.Create(store, string.Empty, key, host.Files);
             created.Add(facts);
 
             // "context" —— 18 §二 第 ③ 步：Context 依赖 Session。
