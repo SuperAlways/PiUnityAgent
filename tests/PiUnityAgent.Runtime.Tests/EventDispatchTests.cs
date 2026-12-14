@@ -23,6 +23,231 @@ public sealed class EventDispatchTests
         Assert.Equal(7, values.Length);
         Assert.Equal(HealthIssue.EventBacklog, values[6]);      // 追加在末尾，不动已有顺序
     }
+
+    // ——— EventDispatcher：14 条，分五组 ——
+    // ① 全送达 / 载荷身份（T1–T2）② 按帧上限 / 按事件计数（T7 + Review Focus #2）
+    // ③ 异常隔离 / 退订额度（T8–T10）④ 分发前过滤（T11–T12）⑤ 生命周期与作废（T13–T17）
+
+    // T1：24 种 Kind 一条不漏、顺序与枚举序一致——`Drain` 的外层循环必须按批次顺序走。
+    [Fact]
+    public void Every_one_of_the_24_kinds_reaches_a_full_subscriber()
+    {
+        var d = new EventDispatcher("k");
+        var got = new List<AgentSessionEvent>();
+        using var _ = d.Subscribe(got.Add, kinds: null);
+
+        foreach (AgentSessionEventKind kind in Enum.GetValues(typeof(AgentSessionEventKind)))
+            d.Publish(kind, null);
+
+        Assert.Equal(24, d.Drain());
+        Assert.Equal(24, got.Count);
+        Assert.Equal(Enum.GetValues(typeof(AgentSessionEventKind)).Cast<AgentSessionEventKind>(),
+                     got.Select(e => e.Kind));
+    }
+
+    // T2：载荷按引用交付，不复制、不序列化——订阅者拿到的是生产的那个对象（21 §4.2「不可变 record」的前提）。
+    [Fact]
+    public void Payload_is_delivered_by_reference_not_copied()
+    {
+        var d = new EventDispatcher("k");
+        var got = new List<AgentSessionEvent>();
+        using var _ = d.Subscribe(got.Add, null);
+        var payload = new PhaseChangedPayload { From = AgentPhase.Idle, To = AgentPhase.Thinking };
+
+        d.Publish(AgentSessionEventKind.PhaseChanged, payload);
+        d.Drain();
+
+        Assert.Same(payload, got[0].Payload);
+    }
+
+    // T7：每帧最多 64 条（21 §7.5）——多的留在队列里，`Count` 必须跟着掉。
+    [Fact]
+    public void Drain_respects_the_frame_budget()
+    {
+        var d = new EventDispatcher("k");
+        using var _ = d.Subscribe(_ => { }, null);
+        for (var i = 0; i < 200; i++) d.Publish(AgentSessionEventKind.TurnStarted, null);
+
+        Assert.Equal(64, d.Drain(64));
+        Assert.Equal(136, d.Count);
+        Assert.Equal(64, d.Drain(64));
+        Assert.Equal(72, d.Count);
+    }
+
+    // Review Focus #2：多订阅者下若 `Drain` 按回调计数，Task 2 的守恒等式（入队 = 抽出 + 余量 + 丢弃）就不成立。
+    // 2 个订阅者 × 3 条事件 = 6 次回调，但只送出 3 条事件。
+    [Fact]
+    public void Delivered_counts_events_not_callbacks()
+    {
+        var d = new EventDispatcher("k");
+        using var a = d.Subscribe(_ => { }, null);
+        using var b = d.Subscribe(_ => { }, null);
+        for (var i = 0; i < 3; i++) d.Publish(AgentSessionEventKind.TurnStarted, null);
+
+        Assert.Equal(3, d.Drain());
+    }
+
+    // T8：一个坏订阅者不拖垮别人（21 §7.4）——也不能把整批丢掉：好订阅者 5 条全收到，队列确实空了。
+    [Fact]
+    public void A_throwing_subscriber_does_not_starve_the_others()
+    {
+        var d = new EventDispatcher("k");
+        var good = new List<AgentSessionEvent>();
+        using var bad = d.Subscribe(_ => throw new InvalidOperationException("boom"), null);
+        using var ok = d.Subscribe(good.Add, null);
+        for (var i = 0; i < 5; i++) d.Publish(AgentSessionEventKind.TurnStarted, null);
+
+        d.Drain();
+
+        Assert.Equal(5, good.Count);
+        Assert.Equal(0, d.Drain());                 // 队列空了；**没有**因为坏订阅者把整批丢掉
+    }
+
+    // T9：连续 5 次失败自动退订 + 摘表（`SubscriberCount` 归零，否则表会一直长）+ 退订后的 Dispose 是空操作。
+    [Fact]
+    public void Five_consecutive_failures_auto_unsubscribe_and_dispose_is_a_no_op()
+    {
+        var d = new EventDispatcher("k");
+        var calls = 0;
+        var bad = d.Subscribe(_ => { calls++; throw new InvalidOperationException(); }, null);
+
+        for (var i = 0; i < 10; i++) d.Publish(AgentSessionEventKind.TurnStarted, null);
+        d.Drain();
+
+        Assert.Equal(5, calls);                     // 第 6 条起不再被调用
+        bad.Dispose();                              // mod 的 using 收尾：必须是空操作（不抛）
+        Assert.Equal(0, d.SubscriberCount);         // 自动退订必须**从表里移除**，不只是置 Disposed
+    }
+
+    // T10：成功一次就把「连续失败」清账——4 抛 + 1 成 + 4 抛 ≠ 退订，累计 9 次调用一次都没断。
+    [Fact]
+    public void A_success_resets_the_failure_streak()
+    {
+        var d = new EventDispatcher("k");
+        var calls = 0;
+        var flip = false;
+        using var s = d.Subscribe(_ => { calls++; if (flip) throw new InvalidOperationException(); }, null);
+
+        for (var i = 0; i < 4; i++) d.Publish(AgentSessionEventKind.TurnStarted, null);
+        d.Drain();                                  // 抛 4 次
+        flip = false;                               // 成功一次
+        d.Publish(AgentSessionEventKind.TurnStarted, null);
+        d.Drain();
+        flip = true;                                // 再抛 4 次
+        for (var i = 0; i < 4; i++) d.Publish(AgentSessionEventKind.TurnStarted, null);
+        d.Drain();
+
+        Assert.Equal(9, calls);                     // 一次都没被退订
+        Assert.Equal(1, d.SubscriberCount);
+    }
+
+    // T11：过滤器在回调之前起作用（21 §7.6）——24 条全发，只收到订阅的那一种。
+    [Fact]
+    public void Kind_filter_runs_before_the_callback()
+    {
+        var d = new EventDispatcher("k");
+        var got = new List<AgentSessionEvent>();
+        using var _ = d.Subscribe(got.Add, new[] { AgentSessionEventKind.ToolEnded });
+
+        foreach (AgentSessionEventKind kind in Enum.GetValues(typeof(AgentSessionEventKind)))
+            d.Publish(kind, null);
+        d.Drain();
+
+        Assert.Single(got);
+        Assert.Equal(AgentSessionEventKind.ToolEnded, got[0].Kind);
+    }
+
+    // T12：`null` = 全部；空集合 = 一条都不收。空集合不是「不过滤」（Review Focus #3）。
+    [Fact]
+    public void Null_kinds_means_all_but_an_empty_set_means_none()
+    {
+        var d = new EventDispatcher("k");
+        var all = new List<AgentSessionEvent>();
+        var none = new List<AgentSessionEvent>();
+        using var a = d.Subscribe(all.Add, null);
+        using var b = d.Subscribe(none.Add, Array.Empty<AgentSessionEventKind>());
+
+        d.Publish(AgentSessionEventKind.TurnStarted, null);
+        d.Publish(AgentSessionEventKind.ToolEnded, null);
+        d.Drain();
+
+        Assert.Equal(2, all.Count);
+        Assert.Empty(none);
+    }
+
+    // T13：退订即停送，且幂等（第二次 Dispose 不抛）——`using` 与手动退订可以同时存在。
+    [Fact]
+    public void Unsubscribe_stops_delivery_and_is_idempotent()
+    {
+        var d = new EventDispatcher("k");
+        var got = new List<AgentSessionEvent>();
+        var sub = d.Subscribe(got.Add, null);
+
+        d.Publish(AgentSessionEventKind.TurnStarted, null); d.Drain();
+        sub.Dispose(); sub.Dispose();                       // 第二次是空操作，不抛
+        d.Publish(AgentSessionEventKind.TurnStarted, null); d.Drain();
+
+        Assert.Single(got);
+        Assert.Equal(0, d.SubscriberCount);
+    }
+
+    // T14：同一个委托注册两次 = 两个独立订阅，退订按**实例身份**、不按委托相等。
+    [Fact]
+    public void The_same_listener_registered_twice_is_two_independent_subscriptions()
+    {
+        var d = new EventDispatcher("k");
+        var got = new List<AgentSessionEvent>();
+        Action<AgentSessionEvent> listener = got.Add;
+        var first = d.Subscribe(listener, null);
+        using var second = d.Subscribe(listener, null);
+
+        d.Publish(AgentSessionEventKind.TurnStarted, null); d.Drain();
+        first.Dispose();                                    // 只退第一个（身份驱动，不是委托相等）
+        d.Publish(AgentSessionEventKind.TurnStarted, null); d.Drain();
+
+        Assert.Equal(3, got.Count);                         // 第 1 条两次 + 第 2 条一次（first 已退）
+        Assert.Equal(1, d.SubscriberCount);
+    }
+
+    // T15：作废后不再送出，但队列不清——关闭时积了多少还要看得见（`Count` 仍读得到）。
+    [Fact]
+    public void Dispose_invalidates_every_subscription_but_keeps_the_count_visible()
+    {
+        var d = new EventDispatcher("k");
+        var got = new List<AgentSessionEvent>();
+        using var _ = d.Subscribe(got.Add, null);
+        d.Publish(AgentSessionEventKind.TurnStarted, null);
+
+        d.Dispose();
+
+        Assert.Equal(0, d.Drain());                 // 作废后不再送出
+        Assert.Equal(1, d.Count);                   // 队列不清（关闭时积了多少还看得见）
+        Assert.Empty(got);
+        Assert.Equal(0, d.SubscriberCount);
+    }
+
+    // T16：自动退订之后，mod 的 `using` 收尾再 Dispose 一次也不抛（Review Focus #4：不付第二次代价）。
+    [Fact]
+    public void Dispose_after_auto_unsubscribe_is_a_no_op()
+    {
+        var d = new EventDispatcher("k");
+        var bad = d.Subscribe(_ => throw new InvalidOperationException(), null);
+        for (var i = 0; i < 6; i++) d.Publish(AgentSessionEventKind.TurnStarted, null);
+        d.Drain();
+
+        var ex = Record.Exception(() => bad.Dispose());
+        Assert.Null(ex);
+    }
+
+    // T17：作废后再订阅是调用方的 bug，抛 ObjectDisposedException（`Publish` 才是静默的，见 T15 的对照）。
+    [Fact]
+    public void Subscribe_after_dispose_throws()
+    {
+        var d = new EventDispatcher("k");
+        d.Dispose();
+
+        Assert.Throws<ObjectDisposedException>(() => d.Subscribe(_ => { }, null));
+    }
 }
 
 /// <summary><see cref="EventQueue"/> 的断言：<c>Seq</c> 保序 / 满则丢最旧 / 丢事件留空洞（<c>21</c> §7.2–7.3）。</summary>
