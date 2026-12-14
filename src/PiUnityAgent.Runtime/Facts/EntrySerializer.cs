@@ -8,7 +8,8 @@ using PiUnityAgent.Runtime.Entries;
 namespace PiUnityAgent.Runtime.Facts;
 
 // JSONL 的序列化口：一行 = 一条 FileEntry（spec §4.1）。全仓唯一的 JsonSerializerOptions 就在这里。
-// 依赖方向（spec §3.3）：Facts/ 只碰 Entries/ 与 Ai.Types，不碰 Host/AgentSession.cs。
+// 依赖方向（spec §3.3）：Facts/ 碰 Entries/ + Ai.Types + Host 的两个端口（IFileStore / ISessionStore），
+// 不碰 Host/AgentSession.cs（否则 store 反依赖会话，装配环）。
 
 /// <summary>文件行的序列化 / 反序列化 / 文本提取（spec §4.1 / §4.5）。</summary>
 /// <remarks>

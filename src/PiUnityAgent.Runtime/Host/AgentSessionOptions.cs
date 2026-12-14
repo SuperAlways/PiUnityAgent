@@ -1,14 +1,17 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 using PiUnityAgent.Ai.Types;
 using PiUnityAgent.Runtime.Contracts;
+using PiUnityAgent.Runtime.Entries;
 using PiUnityAgent.Runtime.Types;
 
 namespace PiUnityAgent.Runtime.Host;
 
 // 装配输入：单会话的 options（18 §二 L216-232，3 个位置参数 + 8 个 init 属性 = 11 字段）
 // + 每 mod root 一份的 PiSettings（18 §PiSettings）+ 健康阈值 HealthPolicy（18 / 19 §B.6.10，**TODO #52**）
-// + 会话存储的实现面 ISessionStore（有意为空，TODO #16）。
+// + 会话存储的实现面 ISessionStore（P5.2 定的 6 个成员，spec §4.3）。
 // 默认值口径（spec §4.2 / D-274）：禁 required；非空 string = string.Empty；"没指定"用 null——18 §二 L232：
 // `null` 表达"这个 mod 没有"，空实现表达"有但是空的"；前者能被框架分辨并填默认值，后者不能。
 
@@ -118,12 +121,47 @@ public sealed record HealthPolicy
     public TimeSpan AbortTimeout { get; init; } = TimeSpan.FromSeconds(5);
 }
 
-/// <summary>会话存储的实现面（<see cref="AgentSessionOptions.Store"/> 的类型，D-043 seam）。</summary>
+/// <summary>会话存储的实现面（<see cref="AgentSessionOptions.Store"/> 的类型，D-043 seam；<b>6 个成员</b>，spec §4.3）。</summary>
 /// <remarks>
-/// <b>有意为空</b>：全仓只有名字、没有候选形状（<c>24-b</c> §五 已判"转出"，<c>TODO</c> #16）。写空接口让
+/// <para><b>P5.0 写它时是有意空的</b>：全仓只有名字、没有候选形状（<c>24-b</c> §五 已判"转出"，<c>TODO</c> #16）。写空接口让
 /// <see cref="AgentSessionOptions.Store"/> 成立，但 P5.2 之前没人能实现它——这正是"装配骨架"（P5.1）与"事实层"（P5.2）
-/// 分两步的原因。成员在 P5.2 写 <c>JsonlSessionStore</c> 时定；<b>本层不猜</b>。
+/// 分两步的原因。</para>
+/// <para><b>6 个成员是 P5.2 首次定义的</b>（spec §4.3 / <c>39</c> §三之二 的 D5 行授权），不是"补了几个"：每一条都有出处（各成员上）。
+/// <b>刻意不含</b>三个：<c>ReadHeader</c>（header 就是 <see cref="ReadAllAsync"/> 的第一个元素，多一个入口多一处能不一致）、
+/// <c>UpdateEntry</c>（<c>20</c> §3.1：只要出现"改一条 entry"的 API，append-only 就名存实亡）、
+/// <c>ReadTailAsync</c>（本层没有消费者：尾部与分页都走内存索引，而索引本来就要一次全量扫）。</para>
+/// <para><b>成员数是契约</b>（<c>HostContractTests.SessionStore_has_6_members</c>）：加成员 = 改契约，要记 DECISIONS
+/// 并同步改那条断言——但不许把断言放宽成"≥6"。</para>
 /// </remarks>
 public interface ISessionStore
 {
+    /// <summary>这份会话落盘在哪（<see cref="IFileStore"/> 口径的相对路径）；<b>内存实现返回 <c>null</c></b>。</summary>
+    /// <remarks>给导出默认路径与诊断包用（<c>23</c> 附六）；<c>null</c> = "这份会话没有文件"，不是"还没写"。</remarks>
+    string? Location { get; }
+
+    /// <summary>文件在不在（懒创建判定 + 恢复分支，<c>20</c> §11.1 的判定树）。</summary>
+    /// <remarks><b>同步属性、异步端口</b>：判定的实现是 <see cref="IFileStore.ExistsAsync"/>，这里同步等它完成
+    /// （实现见 <c>JsonlSessionStore</c>；内存实现的 Task 永远已完成，零等待）。</remarks>
+    bool Exists { get; }
+
+    /// <summary>追加一条文件行（header 与 11 种 entry 都走它；一行一次 append，<b>行尾的 <c>\n</c> 才是 commit point</b>）。</summary>
+    /// <remarks>出处：<c>20</c> §6.0 写入三步的 ②。写失败要让调用方回滚内存索引（该条不进索引）——否则内存里会有一条
+    /// <c>parentId</c> 指向文件里不存在的节点。</remarks>
+    Task AppendAsync(FileEntry entry, CancellationToken ct);
+
+    /// <summary>读回整个文件（<b>第 0 个元素是 header</b>，其后按文件顺序是 11 种 entry）。</summary>
+    /// <remarks>
+    /// <para>出处：磁盘恢复 / 冷唤醒 / <b>建索引</b>（<c>20</c> §11.2、§12.3）。</para>
+    /// <para><b>两种坏行待遇不同</b>（<c>20</c> §1.4）：header 无效 → 抛 <see cref="System.IO.InvalidDataException"/>
+    /// （玩家的资产坏了必须知道）；中间某行坏 → 跳过 + 计数（丢一条比整段打不开好）。文件不存在 → 空列表，不抛。</para>
+    /// </remarks>
+    Task<IReadOnlyList<FileEntry>> ReadAllAsync(CancellationToken ct);
+
+    /// <summary>把已写的内容刷到物理介质（关闭五步的第 ③ 步，<c>23</c> 附二）。</summary>
+    /// <remarks>内存实现是 no-op；真的 <c>Flush(true)</c> 在 <see cref="IFileStore.FlushAsync"/> 的实现里。</remarks>
+    Task FlushAsync(CancellationToken ct);
+
+    /// <summary>删掉这份会话的文件（"把这个档的会话彻底删了"，<c>20</c> §3.3 的三条删除路径之一）。</summary>
+    /// <remarks>文件不存在不报错（幂等）——与 <see cref="IFileStore.DeleteAsync"/> 同口径。</remarks>
+    Task DeleteAsync(CancellationToken ct);
 }

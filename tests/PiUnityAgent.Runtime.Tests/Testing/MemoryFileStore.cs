@@ -85,6 +85,15 @@ public sealed class MemoryFileStore : IFileStore
     }
 
     /// <inheritdoc />
+    /// <remarks>内存实现：no-op（没有任何缓冲需要刷）。真的 fsync 在 Unity 侧（P5.9）。</remarks>
+    public Task FlushAsync(string relativePath, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        Normalize(relativePath);   // 与其余 7 个成员同口径：路径语法（绝对路径 / ..）在门口就拒，不做静默放过
+        return Task.CompletedTask;
+    }
+
+    /// <inheritdoc />
     /// <remarks>模拟原子性：先写临时 key，再整份替换，最后清掉该路径的行缓冲（<c>28</c> §4.3）。</remarks>
     public Task WriteAllTextAsync(string relativePath, string content, CancellationToken ct)
     {

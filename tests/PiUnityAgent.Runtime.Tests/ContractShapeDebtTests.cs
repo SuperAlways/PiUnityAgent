@@ -190,13 +190,14 @@ public sealed class ContractShapeDebtTests
         Assert.Null(typeof(PiSettings).GetProperty("WorldId"));   // D-265：WorldId 是存档级，在 ISessionHost 上
     }
 
-    // TODO #16：会话存储的实现面只冻结名字，成员由 P5.2 的 JsonlSessionStore 定。
-    // 用 DoesNotContain 而不是 !Any 的 Empty——与 ContractShapeTests 里四个空子接口的写法一致（xUnit2029）。
+    // D5 到期（D-279）：ISessionStore 的成员由 P5.2 首次定义（spec §4.3 / TODO #16）——原来这条钉的是"零成员"，
+    // 现在改写成"恰好这 6 个名字"。数量在 HostContractTests.SessionStore_has_6_members 钉；这里钉**名字**：
+    // 把 Exists 改成 ExistsAsync、ReadAllAsync 改成 ReadAsync 都只动名字不动数量，只钉数量的话全绿。
     [Fact]
-    public void D5_ISessionStore_is_empty()
-        => Assert.DoesNotContain(
-            typeof(ISessionStore).GetMembers(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly),
-            m => m is MethodInfo { IsSpecialName: false } or PropertyInfo);
+    public void D5_ISessionStore_declares_exactly_the_six_named_members()
+        => Assert.Equal(
+            new[] { "AppendAsync", "DeleteAsync", "Exists", "FlushAsync", "Location", "ReadAllAsync" },
+            DeclaredMemberNames(typeof(ISessionStore)));
 
     // ═══ E · 签名而不是数量（欠账 5/6/7，Task 6/7/8）═══
 

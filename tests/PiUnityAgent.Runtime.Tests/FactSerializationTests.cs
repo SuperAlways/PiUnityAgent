@@ -1,15 +1,20 @@
 using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Threading;
+using System.Threading.Tasks;
 using PiUnityAgent.Ai.Types;
 using PiUnityAgent.Runtime.Entries;
 using PiUnityAgent.Runtime.Facts;
+using PiUnityAgent.Runtime.Host;
 using Xunit;
 
 namespace PiUnityAgent.Runtime.Tests;
 
-/// <summary>文件行的形状：12 个判别串逐字对 + <see cref="FileEntry"/> 零字段。T1 / T3（spec §9.2）。</summary>
+/// <summary>文件行的形状与往返：12 个判别串逐字对 + <see cref="FileEntry"/> 零字段 + JSONL 读写（spec §9.2）。</summary>
 public class FactSerializationTests
 {
     // T3：12 个判别串逐字对——不是"能往返"，是"写出来的字面量对"
@@ -138,6 +143,395 @@ public class FactSerializationTests
             Assert.True(root.TryGetProperty("timestamp", out var timestamp));
             Assert.Equal(99L, timestamp.GetInt64());
             Assert.False(root.TryGetProperty("timestampUtcTicks", out _));
+        }
+    }
+
+    // ═══ T2 / T4 / T5 / T6 / T17 / T18 / T19：JSONL 的读写往返（spec §4.4） ═══
+    // 一律是 MemoryFileStore + JsonlSessionStore 的真实组合，两侧都是实现、都不是 mock：
+    // 用 mock 测"我把参数传下去了"证明不了文件里那行读得回来。
+
+    private const string SessionPath = "World_w1/sessions/yaolao_chat.jsonl";
+
+    private static SessionHeader Header(long createdAtUtcTicks = 1764000000000L) => new SessionHeader
+    {
+        Version = 1,
+        Id = "8f3a7c21",
+        WorldId = "w1",
+        Key = "yaolao/chat",
+        CreatedAtUtcTicks = createdAtUtcTicks,
+        ParentSessionId = null,
+    };
+
+    // 11 个实例，每个字段都给非默认值（D-274 的口径：默认值 = "没填"，用默认值验往返等于验"没丢"）。
+    // 两个例外照实说：MessageContent 用 Text 而不是 Blocks——Blocks 里的 IReadOnlyList 是引用相等，
+    // 整对象 Assert.Equal 一定红；那不是序列化的错，是 record 的相等语义（详见每条断言上的注释）。
+    private static (string Type, FileEntry Sample)[] ElevenSamples() => new (string, FileEntry)[]
+    {
+        ("message", new MessageEntry
+        {
+            Id = "e001", ParentId = "e000", TimestampUtcTicks = 1764000000001L,
+            Message = new UserMessage { Content = MessageContent.From("药老，在吗？"), Timestamp = 1764000000002L },
+        }),
+        ("thinking_level_change", new ThinkingLevelChangeEntry
+        {
+            Id = "e002", ParentId = "e001", TimestampUtcTicks = 1764000000003L, ThinkingLevel = "high",
+        }),
+        ("model_change", new ModelChangeEntry
+        {
+            Id = "e003", ParentId = "e002", TimestampUtcTicks = 1764000000004L,
+            Provider = "anthropic", ModelId = "claude-sonnet-4",
+        }),
+        ("usage", new UsageEntry
+        {
+            Id = "e004", ParentId = "e003", TimestampUtcTicks = 1764000000005L,
+            Kind = "cache_warm", Provider = "anthropic", Model = "claude-sonnet-4",
+            Usage = new Usage
+            {
+                Input = 10, Output = 20, CacheRead = 3, CacheWrite = 4, CacheWrite1h = 5,
+                Reasoning = 6, TotalTokens = 30,
+                Cost = new UsageCost { Input = 0.1, Output = 0.2, CacheRead = 0.03, CacheWrite = 0.04, Total = 0.37, TotalFromProvider = true },
+            },
+            Note = "缓存预热",
+        }),
+        ("compaction", new CompactionEntry
+        {
+            Id = "e005", ParentId = "e004", TimestampUtcTicks = 1764000000006L,
+            Summary = "前情提要", FirstKeptEntryId = "e001", TokensBefore = 12345L,
+            SystemMessage = new SystemMessage { Content = MessageContent.From("系统提示"), Timestamp = 1764000000007L },
+            FromHook = true,
+            UsageStats = new Usage { Input = 1, Output = 2, TotalTokens = 3 },
+        }),
+        ("branch_summary", new BranchSummaryEntry
+        {
+            Id = "e006", ParentId = "e005", TimestampUtcTicks = 1764000000008L,
+            FromId = "e001", Summary = "另一条线", FromHook = true,
+            UsageStats = new Usage { Input = 7, Output = 8, TotalTokens = 15 },
+        }),
+        ("custom", new CustomEntry
+        {
+            Id = "e007", ParentId = "e006", TimestampUtcTicks = 1764000000009L,
+            CustomType = "yaolao.flags", Data = JsonNode.Parse("{\"met\":true}"),
+        }),
+        ("custom_message", new CustomMessageEntry
+        {
+            Id = "e008", ParentId = "e007", TimestampUtcTicks = 1764000000010L,
+            CustomType = "yaolao.note", Content = MessageContent.From("提示"), Display = true, Summarizable = false,
+        }),
+        ("context_edit", new ContextEditEntry
+        {
+            Id = "e009", ParentId = "e008", TimestampUtcTicks = 1764000000011L,
+            TargetId = "e001",
+            Replacement = new ContextEditReplacement { Content = JsonNode.Parse("{\"text\":\"改写\"}")! },
+        }),
+        ("label", new LabelEntry
+        {
+            Id = "e00a", ParentId = "e009", TimestampUtcTicks = 1764000000012L, TargetId = "e001", Label = "第三章",
+        }),
+        ("session_info", new SessionInfoEntry
+        {
+            Id = "e00b", ParentId = "e00a", TimestampUtcTicks = 1764000000013L, Name = "药老线",
+        }),
+    };
+
+    [Fact]
+    public async Task All_11_entry_kinds_round_trip_field_by_field()
+    {
+        var files = new MemoryFileStore();
+        var store = new JsonlSessionStore(files, SessionPath);
+        var samples = ElevenSamples();
+
+        await store.AppendAsync(Header(), CancellationToken.None);
+        foreach (var (_, sample) in samples) await store.AppendAsync(sample, CancellationToken.None);
+
+        var read = await store.ReadAllAsync(CancellationToken.None);
+
+        // 读回来是"header + 11"，顺序 = 文件顺序（20 §5.2：排序靠物理顺序，不靠 id）。
+        Assert.Equal(12, read.Count);
+        Assert.IsType<SessionHeader>(read[0]);
+        Assert.Equal(0, store.LastSkippedLineCount);
+
+        for (var i = 0; i < samples.Length; i++)
+        {
+            var expected = samples[i].Sample;
+            var actual = read[i + 1];
+
+            // 判别符读回同一类型——比 Assert 字符串强：它证明的是"type 认回来了"，不是"我写对了字面量"。
+            Assert.Equal(expected.GetType(), actual.GetType());
+
+            switch (expected)
+            {
+                // JsonNode 没有值相等（Equals 是引用相等），整对象比一定红——这两个类型逐字段比，
+                // 节点按 ToJsonString() 比（成员顺序由写入顺序决定，往返一次不变）。
+                case CustomEntry custom:
+                {
+                    var got = Assert.IsType<CustomEntry>(actual);
+                    Assert.Equal(custom.CustomType, got.CustomType);
+                    Assert.Equal(custom.Data!.ToJsonString(), got.Data!.ToJsonString());
+                    break;
+                }
+
+                case ContextEditEntry edit:
+                {
+                    var got = Assert.IsType<ContextEditEntry>(actual);
+                    Assert.Equal(edit.TargetId, got.TargetId);
+                    Assert.Equal(edit.Replacement!.Content.ToJsonString(), got.Replacement!.Content.ToJsonString());
+                    break;
+                }
+
+                // 其余 9 种：record 的值相等会把该类型的**每一个**字段都比一遍（含嵌套 Message / Usage）。
+                // 这比手写 11 段字段断言更难漏：加字段不改测试，字段丢了就红。
+                default:
+                    Assert.Equal(expected, actual);
+                    break;
+            }
+        }
+    }
+
+    [Fact]
+    public async Task Header_is_the_first_line_and_round_trips()
+    {
+        var files = new MemoryFileStore();
+        var store = new JsonlSessionStore(files, SessionPath);
+        var header = new SessionHeader
+        {
+            Version = 1,
+            Id = "8f3a7c21",
+            WorldId = "world_01",
+            Key = "yaolao/chat",
+            CreatedAtUtcTicks = 1764000000123L,
+            ParentSessionId = "parent-0001",
+        };
+
+        await store.AppendAsync(header, CancellationToken.None);
+        await store.AppendAsync(new LabelEntry
+        {
+            Id = "e001", ParentId = null, TimestampUtcTicks = 1764000000456L, TargetId = "e001", Label = "第一章",
+        }, CancellationToken.None);
+
+        var read = await store.ReadAllAsync(CancellationToken.None);
+
+        // header 是 ReadAllAsync 的**第一个元素**（ISessionStore 故意不另开 ReadHeader，spec §4.3）。
+        var first = Assert.IsType<SessionHeader>(read[0]);
+        Assert.Equal(header.Version, first.Version);
+        Assert.Equal(header.Id, first.Id);
+        Assert.Equal(header.WorldId, first.WorldId);
+        Assert.Equal(header.Key, first.Key);
+        Assert.Equal(header.CreatedAtUtcTicks, first.CreatedAtUtcTicks);
+        Assert.Equal(header.ParentSessionId, first.ParentSessionId);
+
+        // "第一个元素"还不够：文件的第一行字面量必须是它（读侧不看行号，写侧可能把它写到别处去）。
+        var firstLine = files.Snapshot()[SessionPath].Split('\n')[0];
+        Assert.StartsWith("{\"type\":\"session\"", firstLine);
+    }
+
+    [Fact]
+    public async Task Half_line_at_tail_is_skipped_and_counted()
+    {
+        var files = new MemoryFileStore();
+
+        // 绕过 store 手写：模拟"崩在写一半"——行尾 \n 才是 commit point（28 §4.0.1），没写完的那截就是半行。
+        var entryLine = EntrySerializer.Serialize(new LabelEntry
+        {
+            Id = "e001", ParentId = null, TimestampUtcTicks = 1764000000001L, TargetId = "e001", Label = "第一章",
+        });
+        await files.AppendLineAsync(SessionPath, EntrySerializer.Serialize(Header()), CancellationToken.None);
+        await files.AppendLineAsync(SessionPath, entryLine, CancellationToken.None);
+        await files.AppendLineAsync(SessionPath, entryLine.Substring(0, entryLine.Length / 2), CancellationToken.None);
+
+        var store = new JsonlSessionStore(files, SessionPath);
+        var read = await store.ReadAllAsync(CancellationToken.None);
+
+        Assert.Equal(2, read.Count);                       // header + 那条完整的 entry
+        Assert.Equal(1, store.LastSkippedLineCount);
+        // 摘要只有行号 + 原因，**不含行内容**（行内容可能是玩家对话，诊断包要给作者看，21 §4.2）。
+        Assert.Single(store.LastSkippedSummaries);
+        Assert.Equal("L3: JsonException", store.LastSkippedSummaries[0]);
+    }
+
+    [Fact]
+    public async Task Broken_line_in_the_middle_keeps_everything_else()
+    {
+        var files = new MemoryFileStore();
+        Func<int, string> good = id => EntrySerializer.Serialize(new LabelEntry
+        {
+            Id = "e00" + id, ParentId = null, TimestampUtcTicks = 1764000000000L + id, TargetId = "e001", Label = "第" + id + "章",
+        });
+
+        await files.AppendLineAsync(SessionPath, EntrySerializer.Serialize(Header()), CancellationToken.None);
+        await files.AppendLineAsync(SessionPath, good(1), CancellationToken.None);
+        await files.AppendLineAsync(SessionPath, good(2), CancellationToken.None);
+        await files.AppendLineAsync(SessionPath, "{\"type\":\"message\",\"id\":", CancellationToken.None);   // 手改 / 磁盘损坏
+        await files.AppendLineAsync(SessionPath, good(3), CancellationToken.None);
+
+        var store = new JsonlSessionStore(files, SessionPath);
+        var read = await store.ReadAllAsync(CancellationToken.None);
+
+        // 中间行坏的待遇是"跳过 + 计数"（20 §1.4：丢一条比整段打不开好），后面那条必须还在。
+        Assert.Equal(4, read.Count);                       // header + 3 条完整的
+        Assert.Equal(1, store.LastSkippedLineCount);
+        Assert.Equal("L4: JsonException", store.LastSkippedSummaries[0]);
+        Assert.Equal("e003", ((SessionEntry)read[3]).Id);
+    }
+
+    [Fact]
+    public async Task Invalid_header_throws_InvalidDataException()
+    {
+        // ① 第一行是 {"type":"message",...}（一条 entry，不是 header）：那一行本身合法，但**不是会话文件的 header**。
+        var files = new MemoryFileStore();
+        await files.AppendLineAsync(SessionPath, EntrySerializer.Serialize(new MessageEntry
+        {
+            Id = "e001", ParentId = null, TimestampUtcTicks = 1764000000000L,
+            Message = new UserMessage { Content = MessageContent.From("药老，在吗？"), Timestamp = 1764000000000L },
+        }), CancellationToken.None);
+        var store = new JsonlSessionStore(files, SessionPath);
+        await Assert.ThrowsAsync<InvalidDataException>(() => store.ReadAllAsync(CancellationToken.None));
+
+        // ② type 对、Version 不是 1（将来的格式）：本版不认，同样拒绝——20 §1.2 "从 1 开始带版本号"就是为了这一天。
+        const string otherPath = "World_w1/sessions/other.jsonl";
+        var future = new MemoryFileStore();
+        await future.AppendLineAsync(otherPath, EntrySerializer.Serialize(new SessionHeader
+        {
+            Version = 2, Id = "s2", WorldId = "w1", Key = "yaolao/chat",
+        }), CancellationToken.None);
+        var futureStore = new JsonlSessionStore(future, otherPath);
+        await Assert.ThrowsAsync<InvalidDataException>(() => futureStore.ReadAllAsync(CancellationToken.None));
+
+        // ③ 文件在、但一行内容都没有：没有 header 就不是会话文件。与"文件不存在"（返回空列表）是两件事——
+        // 后者是"没有"，前者是"有但坏了"（20 §12.3 的那条分界线）。
+        const string emptyPath = "World_w1/sessions/empty.jsonl";
+        var empty = new MemoryFileStore();
+        await empty.WriteAllTextAsync(emptyPath, string.Empty, CancellationToken.None);
+        var emptyStore = new JsonlSessionStore(empty, emptyPath);
+        await Assert.ThrowsAsync<InvalidDataException>(() => emptyStore.ReadAllAsync(CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Key_is_sanitized_and_cannot_escape_the_sessions_dir()
+    {
+        static bool Allowed(char c)
+            => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+
+        var sanitized = JsonlSessionStore.Sanitize("../../etc/passwd");
+
+        Assert.All(sanitized, c => Assert.True(Allowed(c), "Sanitize 放过了 [" + c + "]（只许 [A-Za-z0-9_-]）"));
+        Assert.DoesNotContain("..", sanitized);
+        Assert.DoesNotContain('/', sanitized);
+        Assert.DoesNotContain('\\', sanitized);
+
+        // 两个具体形态：斜杠变下划线（已知风险：a/b 与 a_b 撞同一个文件，20 §1.2 说读回以 header 的 Key 为准），
+        // 非 ASCII 一律替掉——"药老" 不能进文件名。
+        Assert.Equal("_yaolao_chat", JsonlSessionStore.Sanitize("/yaolao/chat"));
+        Assert.Equal("__", JsonlSessionStore.Sanitize("药老"));
+
+        // 真正的证明：把产物拼成相对路径喂回 IFileStore，它的 ".." 防线没被触发（触发就是 ArgumentException）。
+        var files = new MemoryFileStore();
+        var path = "World_w1/sessions/" + sanitized + ".jsonl";
+        var store = new JsonlSessionStore(files, path);
+        await store.AppendAsync(Header(), CancellationToken.None);
+        Assert.True(await files.ExistsAsync(path, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Timestamps_round_trip_as_unix_milliseconds()
+    {
+        const long ms = 1764000000123L;   // 2025-11-24 前后的某一毫秒
+        var files = new MemoryFileStore();
+        var store = new JsonlSessionStore(files, SessionPath);
+
+        await store.AppendAsync(Header(ms), CancellationToken.None);
+        await store.AppendAsync(new LabelEntry
+        {
+            Id = "e001", ParentId = null, TimestampUtcTicks = ms, TargetId = "e001", Label = "第一章",
+        }, CancellationToken.None);
+
+        var read = await store.ReadAllAsync(CancellationToken.None);
+        Assert.Equal(ms, ((SessionHeader)read[0]).CreatedAtUtcTicks);
+        Assert.Equal(ms, ((SessionEntry)read[1]).TimestampUtcTicks);
+
+        // 毫秒 ≠ ticks：DateTime.Now.Ticks 是 6.3e17 量级，这里 1.7e12——差 5 个数量级。
+        // 这条断言的意义：把 ToUnixTimeMilliseconds() 换成 UtcNow.Ticks，值会变、这条红。
+        Assert.NotEqual(ms, DateTime.Now.Ticks);
+        Assert.Equal(2025, DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime.Year);   // 不是 new DateTime(ms) 的 0001 年
+
+        // 线上那个键就叫 timestamp（20 §1.3），不是 timestampUtcTicks——名字换过，camelCase 策略覆盖不到。
+        using (var doc = JsonDocument.Parse(files.Snapshot()[SessionPath].Split('\n')[1]))
+        {
+            var root = doc.RootElement;
+            Assert.Equal(ms, root.GetProperty("timestamp").GetInt64());
+            Assert.False(root.TryGetProperty("timestampUtcTicks", out _));
+        }
+    }
+
+    [Fact]
+    public async Task Critical_entries_trigger_flush_ordinary_ones_do_not()
+    {
+        // 记录型 IFileStore（本文件的私有嵌套类）：只记方法名，行为全部转发给 MemoryFileStore。
+        var files = new RecordingFileStore();
+        var store = new JsonlSessionStore(files, SessionPath);
+
+        // tool_pending / tool_dispatched 决定"派发没派发"（23 §四的恢复判据），丢了就是把"不确定"误判成"确定"。
+        await store.AppendAsync(new CustomEntry { Id = "e001", CustomType = "tool_pending" }, CancellationToken.None);
+        Assert.Contains("flush", files.Calls);
+
+        files.Calls.Clear();
+        await store.AppendAsync(new CustomEntry { Id = "e002", CustomType = "tool_dispatched" }, CancellationToken.None);
+        Assert.Contains("flush", files.Calls);
+
+        // 普通消息只追加、走 OS 缓冲：丢了只是少看最后一两条，UiDelta 会补。
+        files.Calls.Clear();
+        await store.AppendAsync(new MessageEntry
+        {
+            Id = "e003",
+            Message = new UserMessage { Content = MessageContent.From("药老，在吗？"), Timestamp = 1764000000001L },
+        }, CancellationToken.None);
+        Assert.Contains("append", files.Calls);
+        Assert.DoesNotContain("flush", files.Calls);
+
+        // 别的 custom 类型也不 flush——否则"关键条目"就退化成了"所有 CustomEntry"。
+        files.Calls.Clear();
+        await store.AppendAsync(new CustomEntry { Id = "e004", CustomType = "yaolao.flags" }, CancellationToken.None);
+        Assert.DoesNotContain("flush", files.Calls);
+    }
+
+    /// <summary>记录调用序的 <see cref="IFileStore"/>：只记名字，行为转发给 <see cref="MemoryFileStore"/>。</summary>
+    /// <remarks>本文件的私有嵌套类——别处的测试要用再提出来，现在只有一个消费者。</remarks>
+    private sealed class RecordingFileStore : IFileStore
+    {
+        private readonly MemoryFileStore _inner = new MemoryFileStore();
+
+        public List<string> Calls { get; } = new List<string>();
+
+        public Task<bool> ExistsAsync(string relativePath, CancellationToken ct)
+            => _inner.ExistsAsync(relativePath, ct);
+
+        public Task<string?> ReadAllTextAsync(string relativePath, CancellationToken ct)
+            => _inner.ReadAllTextAsync(relativePath, ct);
+
+        public Task AppendLineAsync(string relativePath, string line, CancellationToken ct)
+        {
+            Calls.Add("append");
+            return _inner.AppendLineAsync(relativePath, line, ct);
+        }
+
+        public Task WriteAllTextAsync(string relativePath, string content, CancellationToken ct)
+        {
+            Calls.Add("write");
+            return _inner.WriteAllTextAsync(relativePath, content, ct);
+        }
+
+        public Task<IReadOnlyList<string>> ListFilesAsync(string relativeDir, string searchPattern, CancellationToken ct)
+            => _inner.ListFilesAsync(relativeDir, searchPattern, ct);
+
+        public Task DeleteAsync(string relativePath, CancellationToken ct)
+            => _inner.DeleteAsync(relativePath, ct);
+
+        public IAsyncEnumerable<string> ReadLinesAsync(string relativePath, CancellationToken ct)
+            => _inner.ReadLinesAsync(relativePath, ct);
+
+        public Task FlushAsync(string relativePath, CancellationToken ct)
+        {
+            Calls.Add("flush");
+            return _inner.FlushAsync(relativePath, ct);
         }
     }
 }

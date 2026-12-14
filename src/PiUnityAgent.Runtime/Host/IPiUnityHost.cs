@@ -8,7 +8,8 @@ namespace PiUnityAgent.Runtime.Host;
 // Host 层 = 运行时环境适配器，不是启动器（15 §二）：把 Runtime 需要的四种环境能力换成当前宿主能给的样子。
 // pi 跑在 Node 里，这四样是免费的；Unity 里四样都要自己造（persistentDataPath / raw socket / 主线程编组 / 世界快照）。
 // 成员数：IPiUnityHost 4 个属性；四个子接口 P5.0 时是 **0**（有意为空，spec §4.7 Q2）→ P5.1 按 TestHost 的判据补成
-// **7 / 1 / 3 / 1**（HostContractTests 钉住；P5.9 的 UnityHost 若还缺再回本层加，两个实现一起改）。
+// **7 / 1 / 3 / 1** → P5.2 给 IFileStore 加第 8 个（FlushAsync，关键条目 fsync 要一条能穿透到磁盘的通道）
+// = **8 / 1 / 3 / 1**（HostContractTests 钉住；P5.9 的 UnityHost 若还缺再回本层加，两个实现一起改）。
 
 /// <summary>运行时环境适配器：四样环境能力（15 §二，<b>4 个属性</b>）。</summary>
 /// <remarks>
@@ -40,6 +41,9 @@ public interface IPiUnityHost
 /// <c>24-b</c> 不覆盖是对的。<b>成员由实现者定</b>：<c>TestHost</c> 在 P5.1 按单测需要补，<c>UnityHost</c> 在 P5.9 按 Unity 的约束补。</para>
 /// <para><b>本阶段（P5.1）的判据</b>：只收 <c>TestHost</c> 跑 <c>SessionHost</c> 单测时<b>实际要调用</b>的成员；
 /// 不从 pi 的 <c>fs</c> 抄全集——多一个成员，<c>TestHost</c> 与 <c>UnityHost</c> 就白写一遍。</para>
+/// <para><b>P5.2 加的第 8 个是这条判据的唯一例外</b>（<see cref="FlushAsync"/>）：它不是 <c>TestHost</c> 要的，是
+/// "关键条目 fsync"要的（<c>23</c> §四 的恢复判据）——<see cref="AppendLineAsync"/> 只能表达"写进了进程缓冲"，
+/// 表达不了"已到物理介质"，而 <c>tool_pending</c> / <c>tool_dispatched</c> 丢了就是把"不确定"误判成"确定"。</para>
 /// <para><b>路径一律相对存档根</b>：绝对路径与 <c>..</c> 的拒绝由实现负责（<c>StorageKey</c> 那层只管存储路径的生成，见 <see cref="ISessionHost"/>）。</para>
 /// </remarks>
 public interface IFileStore
@@ -52,6 +56,10 @@ public interface IFileStore
 
     /// <summary>追加一行（JSONL 的写作形状：一次 append 一行，崩了最多坏最后一行）。</summary>
     Task AppendLineAsync(string relativePath, string line, CancellationToken ct);
+
+    /// <summary>把该文件已写的内容刷到物理介质（<c>28</c> §4.0.1 的「档 3」）。</summary>
+    /// <remarks>内存实现可以是 no-op；<b>真的 <c>Flush(true)</c> 归实现方</b>（Unity 侧在 P5.9）。</remarks>
+    Task FlushAsync(string relativePath, CancellationToken ct);
 
     /// <summary>覆盖写：整份替换（配置、快照这类"要么旧要么新"的文件）。</summary>
     Task WriteAllTextAsync(string relativePath, string content, CancellationToken ct);

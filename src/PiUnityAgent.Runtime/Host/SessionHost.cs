@@ -88,7 +88,7 @@ public sealed class SessionHost : ISessionHost
     /// <para><b>五步（spec §4.1）</b>：① 标记 closing → ② Abort → ③ flush → ④ 逐个 <c>DisposeAsync</c> → ⑤ 移出 <c>_live</c>；
     /// <b>然后</b>才改 <see cref="WorldId"/>。旧档的文件<b>不删</b>（读另一个存档不改写上一个）。</para>
     /// <para><b>①②③ 只记 trace、不调任何成员</b>（spec §4.1 / §7.6）：<see cref="IAgentSession.AbortAsync"/> 这一阶段
-    /// <c>throw</c>（P5.4），<c>ISessionStore</c> 的 flush 连成员都还没有（P5.2）。调了它们，T4/T5 必红。
+    /// <c>throw</c>（P5.4），<c>ISessionStore</c> 的 flush 成员 P5.2 才刚有、接线还没到（P5.2 后半）。调了它们，T4/T5 必红。
     /// 五步里<b>只有 ④ 真的做事</b>；"旧会话真的被 abort 过"要到 P5.4 才有意义，本阶段断的是顺序与最终状态。</para>
     /// <para><b><paramref name="ct"/> 只用在门外的等待上</b>：五步不可拆（拆到一半就串档），所以一旦开始就不再取消；
     /// 取消意图必须在动 <c>_live</c> 之前生效。</para>
@@ -258,7 +258,7 @@ public sealed class SessionHost : ISessionHost
     /// <summary>换档五步的 ①–⑤（spec §4.1）：<b>调用方必须已持门</b>，本方法不改 <see cref="WorldId"/>。</summary>
     /// <remarks>
     /// <para><b>①②③ 只记 trace</b>（<see cref="TraceCloseSteps"/>），不调用 <see cref="IAgentSession.AbortAsync"/>、
-    /// 也不 flush：前者这一阶段 <c>throw</c>（P5.4），后者没有成员（P5.2）。</para>
+    /// 也不 flush：前者这一阶段 <c>throw</c>（P5.4），后者 P5.2 才刚有成员、接线还没到。</para>
     /// <para><b>测试覆盖</b>：眼下只有 <see cref="DeleteAsync"/> 那一条读这三个名字（单删与换档共用同一套）；
     /// 换档侧（本方法）的 trace 仍无断言——P5.4 接上真的 Abort 时补，那时它才第一次携带"abort 跑过"的信息。</para>
     /// <para><b>⑤ 放在 <c>finally</c></b>：④ 里任何一个会话 <c>DisposeAsync</c> 抛，<c>_live</c> 也必须清空——
@@ -296,7 +296,7 @@ public sealed class SessionHost : ISessionHost
     {
         _trace?.Step("close:mark");   // ① 标记 closing（P5.4：closing 只拒收新触发）——本阶段只记名
         _trace?.Step("close:abort");  // ② Abort（P5.4）——占位：AgentSession.AbortAsync 现在 throw，调了必红
-        _trace?.Step("close:flush");  // ③ flush（P5.2）——占位：ISessionStore 还没有 flush 成员
+        _trace?.Step("close:flush");  // ③ flush（P5.2 已有成员）——占位：接线还没到（P5.2 后半，SessionFacts.FlushAsync）
     }
 
     /// <summary>销毁后拒收（T7）。<b>调用方必须已持门</b>：否则与 <see cref="DisposeAsync"/> 的标记有窗口。</summary>
