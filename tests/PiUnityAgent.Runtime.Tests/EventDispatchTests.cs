@@ -1,3 +1,5 @@
+using PiUnityAgent.Runtime.Events;
+using PiUnityAgent.Runtime.Host.Assembly;
 using PiUnityAgent.Runtime.Types;
 
 namespace PiUnityAgent.Runtime.Tests;
@@ -20,5 +22,74 @@ public sealed class EventDispatchTests
         var values = Enum.GetValues(typeof(HealthIssue)).Cast<HealthIssue>().ToArray();
         Assert.Equal(7, values.Length);
         Assert.Equal(HealthIssue.EventBacklog, values[6]);      // 追加在末尾，不动已有顺序
+    }
+}
+
+/// <summary><see cref="EventQueue"/> 的断言：<c>Seq</c> 保序 / 满则丢最旧 / 丢事件留空洞（<c>21</c> §7.2–7.3）。</summary>
+/// <remarks>
+/// <para><b>为什么与 <see cref="EventDispatchTests"/> 同一个文件、却是两个类</b>：简报把测试放在
+/// <c>EventDispatchTests.cs</c>（本阶段唯一新测试文件），而 Step 2/4 的过滤器写的是
+/// <c>FullyQualifiedName~EventQueueTests</c>——文件与类名各说各的。C# 的「文件」只是容器，
+/// 一个文件两个类同时满足两条约束（Task 3 的 14 条断言也进这个文件）。</para>
+/// <para><b>四条断言的分工</b>：起点 / 溢出空洞 / 守恒 / <c>Take</c> 上限——前三条一起把
+/// 「<c>Seq</c> 空洞 = 丢事件」钉死，第四条钉 <c>Take(max)</c> 的截断与 <c>Count</c> 的剩余量。</para>
+/// </remarks>
+public sealed class EventQueueTests
+{
+    // 21 §7.2：同一 session 内 Seq 从 1 起、逐条 +1——订阅者据此判断「有没有漏」。SessionKey 随每条事件带上。
+    [Fact]
+    public void Seq_starts_at_1_and_increases_by_1()
+    {
+        var q = new EventQueue("k", capacity: 10);
+        for (var i = 0; i < 5; i++) q.Enqueue(AgentSessionEventKind.TurnStarted, null);
+
+        var batch = q.Take(10);
+        Assert.Equal(new long[] { 1, 2, 3, 4, 5 }, batch.Select(e => e.Seq));
+        Assert.All(batch, e => Assert.Equal("k", e.SessionKey));
+    }
+
+    // 21 §7.3：满则丢最旧——12 条进容量 4，前 8 条被丢；Seq 仍从 1 数到 12，于是 5..8 是空洞。
+    // 空洞若不存在（比如被丢的那条没占号），「丢事件」就只能靠计数发现，订阅者无从对齐。
+    [Fact]
+    public void Overflow_drops_the_oldest_and_leaves_a_gap_in_Seq()
+    {
+        var q = new EventQueue("k", capacity: 4);
+        for (var i = 0; i < 12; i++) q.Enqueue(AgentSessionEventKind.TurnStarted, null);
+
+        var batch = q.Take(100);
+        Assert.Equal(4, batch.Count);
+        Assert.Equal(new long[] { 9, 10, 11, 12 }, batch.Select(e => e.Seq));   // 5..8 被丢了 → 空洞
+        Assert.Equal(8, q.DroppedCount);
+    }
+
+    // 21 §7.3：入队 = 抽出 + 余量 + 丢弃——三个计数器必须闭合，否则「有时候不刷新」查不出账。
+    [Fact]
+    public void Dropped_count_is_conserved()
+    {
+        const int sent = 2000, capacity = 1024;
+        var q = new EventQueue("k", capacity);
+        for (var i = 0; i < sent; i++) q.Enqueue(AgentSessionEventKind.TurnStarted, null);
+
+        var taken = q.Take(100_000);
+        Assert.Equal(1024, taken.Count);                        // Take(100_000) 把 1024 条全抽走
+        Assert.Equal(0, q.Count);                               // 余 0
+        Assert.Equal(976, q.DroppedCount);                      // 2000 − 1024 = 976
+        Assert.Equal(capacity, q.Count + taken.Count);          // 队列余量 + 抽出 = 容量
+        Assert.Equal(sent, taken.Count + q.Count + (int)q.DroppedCount);   // 守恒
+    }
+
+    // 21 §7.5：每帧只抽 max 条——多的留在队列里等下一帧；缺省容量 1024 要能被读到。
+    [Fact]
+    public void Take_respects_max_and_capacity_is_exposed()
+    {
+        var q = new EventQueue("k", capacity: 1024);
+        for (var i = 0; i < 200; i++) q.Enqueue(AgentSessionEventKind.TurnStarted, null);
+
+        Assert.Equal(1024, q.Capacity);
+        Assert.Equal(64, q.Take(64).Count);
+        Assert.Equal(136, q.Count);
+        Assert.Empty(q.Take(0));        // max <= 0 返回空数组，且不动队列
+        Assert.Empty(q.Take(-3));
+        Assert.Equal(136, q.Count);
     }
 }
