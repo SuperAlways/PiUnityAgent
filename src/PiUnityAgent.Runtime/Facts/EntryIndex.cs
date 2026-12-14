@@ -30,11 +30,13 @@ namespace PiUnityAgent.Runtime.Facts;
 /// <para><b>不校验父链以外的任何东西</b>：id 重复、时间倒流、kind 未知的子类都不在本阶段的约定里
 /// （文件是 append-only 的，id 由 <see cref="NewId"/> 随机发）。唯一被认真处理的是"父 id 不存在"——
 /// 那是手改文件最常见的结果（<c>20</c> §1.4）。</para>
-/// <para><b>线程</b>：单写者（D-079）——只有 loop 线程写（<see cref="Append"/> / <see cref="Stamp"/>）。
-/// P5.4 起读侧来自主线程（<c>GetRecentEntries</c> / <c>GetHistoryAsync</c> / <c>ExportJsonlAsync</c> 三条），
+/// <para><b>线程</b>：P5.4 起写侧<b>不在同一个线程</b>——消息由 loop 在池线程写，改名来自主线程；
+/// 读侧同样来自主线程（<c>GetRecentEntries</c> / <c>GetHistoryAsync</c> / <c>ExportJsonlAsync</c> 三条）。
 /// 所以自持一把锁：每个实例成员整个方法体在锁里进出，<see cref="Path"/> / <see cref="Tail"/> /
-/// <see cref="ForkPoints"/> 在锁内建好<b>新列表</b>才返回，调用方出了方法可以安全遍历。
-/// <b>单写者仍然成立</b>（只有 loop 写）——锁解决的只是"写侧与读侧不同线程"，不是要支持多写。</para>
+/// <see cref="ForkPoints"/> 在锁内建好<b>新列表</b>才返回，调用方出了方法可以安全遍历。</para>
+/// <para><b>一个成员一把锁 ≠ 一次事务</b>：<see cref="Stamp{T}"/> 与 <see cref="Append"/> 是<b>两次</b>加锁，
+/// 两者之间没有原子性，别的写者可以整段插进来。<b>需要原子性的调用方用 <see cref="AppendFresh{T}"/></b>
+/// （"取 leaf → 发号 → 进索引 → 推进 leaf"一次做完）；loop 的路径不能合并，它必须先 Stamp → 落盘 → Append。</para>
 /// <para><b>为什么 Path 不缓存</b>：缓存要在 <see cref="Append"/> 与将来的 navigate（P5.4 改 leaf）里同步失效，
 /// 两处漏一处就是"历史看起来没变"。父链一次走的成本是 O(深度)，而它的消费者（导出 / 分叉点）本来就是低频操作；
 /// 每帧读的是 <see cref="Tail"/>，那一个不碰父链。</para>
@@ -245,12 +247,16 @@ internal sealed class EntryIndex
     {
         if (entry is null) throw new ArgumentNullException(nameof(entry));
 
-        lock (_gate)
-        {
-            _byId[entry.Id] = entry;
-            _order.Add(entry.Id);
-            _leafId = entry.Id;
-        }
+        lock (_gate) AppendLocked(entry);
+    }
+
+    /// <summary><see cref="Append"/> 的本体，<b>调用方必须已持有 <see cref="_gate"/></b>。</summary>
+    /// <remarks>单拆一个私有方法是为了让 <see cref="AppendFresh{T}"/> 在同一把锁里复用，不必重入锁。</remarks>
+    private void AppendLocked(SessionEntry entry)
+    {
+        _byId[entry.Id] = entry;
+        _order.Add(entry.Id);
+        _leafId = entry.Id;
     }
 
     /// <summary>填 <c>Id</c> / <c>ParentId</c> / <c>TimestampUtcTicks</c>——<b>唯一的构造入口</b>（spec §4.7）。</summary>
@@ -261,6 +267,10 @@ internal sealed class EntryIndex
     /// <c>SessionFacts</c> 的顺序是"先 <c>Stamp</c> → 进索引 → 写盘"。填晚一步就会写出没有 id 的行。</para>
     /// <para><b>不登记 id</b>：本方法只发号，<see cref="Append"/> 才写进 <see cref="_byId"/>。连续两次 <c>Stamp</c>
     /// 之间不互相避让——8 位 hex 的空间里这不算风险，且"发号"保持纯函数才好测。</para>
+    /// <para><b><see cref="Stamp{T}"/> 与 <see cref="Append"/> 之间没有原子性</b>——那是两次独立加锁，
+    /// 中间可以插进别的 append，于是"父指向当时的 leaf"与"leaf 推进到自己"可能被拆到别的条目两侧。
+    /// <b>需要原子性的调用方用 <see cref="AppendFresh{T}"/></b>（改名那条路就是），
+    /// loop 的路径不能合并：它必须先 Stamp → 落盘 → Append（spec §4.2 规则 ③）。</para>
     /// <para><b><c>with</c> 的返回类型</b>：<c>record</c> 的 <c>with</c> 是虚拟的，对 <c>SessionEntry</c> 表达式做 <c>with</c>
     /// 得到的是<b>运行时具体类型</b>的新实例，所以 <c>(T)</c> 强转安全（spec §4.7）。</para>
     /// </remarks>
@@ -269,19 +279,49 @@ internal sealed class EntryIndex
     {
         if (entry is null) throw new ArgumentNullException(nameof(entry));
 
-        // 整段在锁里：parentId 取的是"此刻的 leaf"，同时 NewId 要读 _byId 的键集合——
-        // 键集合是 _byId 的活视图，出了锁再遍历就是在裸奔。
+        lock (_gate) return StampLocked(entry);
+    }
+
+    /// <summary><see cref="Stamp{T}"/> 的本体，<b>调用方必须已持有 <see cref="_gate"/></b>。</summary>
+    /// <remarks>单拆一个私有方法是为了让 <see cref="AppendFresh{T}"/> 在同一把锁里复用，不必重入锁。</remarks>
+    private T StampLocked<T>(T entry) where T : SessionEntry
+    {
+        // 前提：调用方已持有 _gate（"此刻的 leaf"与 _byId 的键集合都得在一次锁里读完——
+        // 键集合是 _byId 的活视图，出了锁再遍历就是在裸奔）。
+        SessionEntry source = entry;
+        var stamped = source with
+        {
+            Id = NewId(_byId.Keys),
+            ParentId = _leafId,                                             // 第一条为 null（那时还没有 leaf）
+            TimestampUtcTicks = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+        };
+
+        return (T)stamped;
+    }
+
+    /// <summary>盖章 + 进索引，<b>同一把锁里做完</b>：<see cref="Stamp{T}"/> + <see cref="Append"/> 的原子版。</summary>
+    /// <typeparam name="T">调用方手里那个具体 record 类型（返回它，省一次强转）。</typeparam>
+    /// <param name="entry">还没填 <c>Id</c> / <c>ParentId</c> / <c>TimestampUtcTicks</c> 的条目。</param>
+    /// <returns>盖过章、且已经在索引里的那一条。</returns>
+    /// <remarks>
+    /// <para><b>为什么必须有它</b>：<see cref="Stamp{T}"/> 与 <see cref="Append"/> 是两次独立加锁。
+    /// P5.4 起改名在主线程、消息追加在 loop 的池线程，两次加锁之间可以整段插进一条消息：
+    /// 改名把 <c>parentId</c> 定成 A，消息也定成 A 并先落进索引，改名再把 leaf 推到自己身上——
+    /// 于是从 leaf 往回走的父链上<b>没有那条消息</b>，而它已经落盘，重载后还是同一条链（D-282 的并发版）。
+    /// 本方法把"取 leaf → 发号 → 写三个字段"与"推进 leaf"压进一次 <c>lock</c>，中间不留缝。</para>
+    /// <para><b>代价是不落盘</b>：本方法只管索引这一半。需要先把 id / parentId 写进文件的调用方
+    /// （loop 的 <see cref="Append"/> 路径）仍用 <see cref="Stamp{T}"/> → 落盘 → <see cref="Append"/>。</para>
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="entry"/> 为 <c>null</c>。</exception>
+    internal T AppendFresh<T>(T entry) where T : SessionEntry
+    {
+        if (entry is null) throw new ArgumentNullException(nameof(entry));
+
         lock (_gate)
         {
-            SessionEntry source = entry;
-            var stamped = source with
-            {
-                Id = NewId(_byId.Keys),
-                ParentId = _leafId,                                             // 第一条为 null（那时还没有 leaf）
-                TimestampUtcTicks = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-            };
-
-            return (T)stamped;
+            var stamped = StampLocked(entry);
+            AppendLocked(stamped);
+            return stamped;
         }
     }
 

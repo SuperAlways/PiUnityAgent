@@ -38,11 +38,11 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 /// （spec §4.2 第 ① 步 / D-043 seam）。没有 store 时没有 IO 可失败也没有文件可写，所有条目只活在索引里。</para>
 /// <para><b>构造是同步的</b>（plan Ruling 1）：读盘是工厂的事，它本来就是 async 的那一方。这样装配与
 /// 五个已有测试调用点都不必为"读一次文件"全部 async 化。</para>
-/// <para><b>线程</b>：单写者（D-079）。<see cref="_pendingWrites"/> 与 <see cref="_diagnostics"/> 会被
-/// 后台写的续体碰，所以由 <see cref="_gate"/> 保护；<see cref="_pendingSetup"/> 与索引只有 loop 线程碰
-/// （<see cref="AppendAsync"/> / <see cref="SetSessionName"/> / <see cref="FlushAsync"/> 的调用方——关闭五步的
-/// 第 ③ 步本来就在 loop 停下之后），<b>不加锁</b>——加锁换来的只是"看起来线程安全"，
-/// 而它会在每次 append 上多一次同步原语。</para>
+/// <para><b>线程</b>：<see cref="_pendingWrites"/> 与 <see cref="_diagnostics"/> 会被后台写的续体碰，
+/// 所以由 <see cref="_gate"/> 保护。<b>索引从 P5.4 起自持一把锁</b>（写侧不再是一个线程：消息在 loop 的池线程、
+/// 改名在主线程），本类对它只有一条额外规矩——<b>改名必须走 <see cref="EntryIndex.AppendFresh{T}"/></b>，
+/// 把"盖章 + 进索引"压进一次加锁；拆成 <c>Stamp</c> + <c>Append</c> 会让交错的追加把一条消息挤出父链。
+/// <see cref="_pendingSetup"/> 自己不加锁（本阶段沿用"写侧串行"的假设）。</para>
 /// </remarks>
 internal sealed class SessionFacts : IDisposable
 {
@@ -290,8 +290,10 @@ internal sealed class SessionFacts : IDisposable
     /// </remarks>
     internal void SetSessionName(string name)
     {
-        var entry = _index.Stamp(new SessionInfoEntry { Name = name });
-        _index.Append(entry);   // 立刻可见
+        // 盖章与进索引必须一次做完（AppendFresh）：分两次加锁的话，两次之间 loop 可能追加一条消息——
+        // 那条消息的 parentId 与这次改名相同、却排在改名之后，于是从 leaf 往回走的父链上再也没有它。
+        // 它已经落盘，重载后 BuildIndex 给的是同一条链，永久掉出投影（D-282 的并发版，review I1）。
+        var entry = _index.AppendFresh(new SessionInfoEntry { Name = name });   // 立刻可见
 
         var store = _store;
         if (store is null || !_headerWritten)

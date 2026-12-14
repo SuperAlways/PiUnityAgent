@@ -366,4 +366,88 @@ public class FactIndexTests
         await Task.WhenAll(readers.Append(writer));
         Assert.Equal(0, failures);
     }
+
+    // 单线程契约：盖的章必须取自"此刻的 leaf"，盖完立刻推进 leaf——两件事在同一把锁里。
+    // 这两条单独钉住，是因为并发测试只能说明"没丢消息"，说不出到底是哪一半错了。
+    [Fact]
+    public void AppendFresh_takes_the_parent_from_the_current_leaf_and_advances_it()
+    {
+        var index = new EntryIndex(Array.Empty<SessionEntry>());
+
+        var first = index.AppendFresh(new MessageEntry
+        {
+            Message = new UserMessage { Content = MessageContent.From("第一句"), Timestamp = 1 },
+        });
+
+        Assert.IsType<MessageEntry>(first);          // with 保持运行时的具体类型（与 Stamp 同一条）
+        Assert.Matches("^[0-9a-f]{8}$", first.Id);   // 发号走的是同一套 NewId
+        Assert.Null(first.ParentId);                 // 空索引：第一条没有父
+        Assert.Equal(first.Id, index.LeafId);        // 已经进索引：leaf 就是它
+
+        var second = index.AppendFresh(new MessageEntry
+        {
+            Message = new UserMessage { Content = MessageContent.From("第二句"), Timestamp = 2 },
+        });
+
+        Assert.Equal(first.Id, second.ParentId);     // 有 leaf：父取自"此刻的 leaf"
+        Assert.Equal(second.Id, index.LeafId);
+        Assert.Equal(new[] { first.Id, second.Id }, Ids(index.Path));
+
+        // 改名走同一条路：parent = 上一条，leaf 推进到 session_info，而 Path 照 D-282 跳过它（③）。
+        var rename = index.AppendFresh(new SessionInfoEntry { Name = "改名" });
+
+        Assert.Equal(second.Id, rename.ParentId);
+        Assert.Equal(rename.Id, index.LeafId);
+        Assert.Equal("改名", index.LatestSessionName);   // 立刻可见（先索引后落盘的"索引"这一半）
+        Assert.Equal(new[] { first.Id, second.Id }, Ids(index.Path));
+    }
+
+    // 并发：主线程改名（AppendFresh）× loop 追加消息（Stamp + Append）。
+    // 若改名是"两次加锁"（先 Stamp 拿 parent、再 Append 推 leaf），中间可以整段插进一条消息：
+    // 消息的 parent 与改名相同 → 改名后追加 → leaf = 改名 → 从 leaf 往回走的父链上**没有这条消息**。
+    // 而它已经落盘（文件顺序在改名之前），重载后 BuildIndex 仍然给同一条链 → 永久掉出投影（D-282 同类）。
+    // 所以断言：收尾时每一条 MessageEntry 的 Id 都还在 Path 上。改名自己掉出去是允许的（名字走 LatestSessionName）。
+    //
+    // 已知局限（同 P5.3 / 本文件另一条并发测试）：单核（DOTNET_PROCESSOR_COUNT=1）下两个线程几乎不并行，
+    // 窗口很难撞上，这条可能存活。它不是变异测试的靶子，是回归网——实测把 AppendFresh 写成
+    // "Stamp + Append 两次加锁"时，这条立刻红（丢了 275 / 2000 条）。
+    [Fact]
+    public async Task Concurrent_rename_during_message_appends_never_drops_a_message_from_the_path()
+    {
+        const int Rounds = 2000;   // 2000 次实测：两次加锁的实现下稳定红（~20 ms），一次加锁下稳定绿（连跑 5 次）
+
+        var index = new EntryIndex(Array.Empty<SessionEntry>());
+        var messageIds = new List<string>(Rounds);
+
+        var renamer = Task.Run(() =>
+        {
+            for (var i = 0; i < Rounds; i++)
+                index.AppendFresh(new SessionInfoEntry { Name = "n" + i });
+        });
+
+        var appender = Task.Run(() =>
+        {
+            for (var i = 0; i < Rounds; i++)
+            {
+                var stamped = index.Stamp(new MessageEntry
+                {
+                    Message = new UserMessage { Content = MessageContent.From("m" + i), Timestamp = i },
+                });
+
+                index.Append(stamped);
+                messageIds.Add(stamped.Id);   // 只有本线程碰这个列表
+            }
+        });
+
+        await Task.WhenAll(renamer, appender);
+
+        var onPath = new HashSet<string>(Ids(index.Path), StringComparer.Ordinal);
+        var missing = new List<string>();
+        foreach (var id in messageIds) if (!onPath.Contains(id)) missing.Add(id);
+
+        Assert.True(
+            missing.Count == 0,
+            "丢了 " + missing.Count + " / " + messageIds.Count + " 条消息（不在 Path 上）：" +
+            string.Join(",", missing.Take(5)) + "；Path 长度 " + onPath.Count);
+    }
 }
