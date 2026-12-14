@@ -275,6 +275,25 @@ public sealed class SessionStateTests
         Assert.Equal("next", state.Status.LastError);
     }
 
+    // Fix round 1/5：TurnIndex 是「本轮 run 内」的计数（AgentStatus 的文档），所以 run 开始必须归零——
+    // 只有 BeginTurn 的 +1 会让第二次 RunAsync 接着上一轮数下去。
+    [Fact]
+    public void ResetTurns_zeroes_the_counter_and_early_exits_when_already_zero()
+    {
+        var (state, _) = NewState();
+
+        state.BeginTurn();
+        state.BeginTurn();
+        Assert.Equal(2, state.Status.TurnIndex);
+
+        state.ResetTurns();
+        Assert.Equal(0, state.Status.TurnIndex);
+
+        var afterReset = state.Status;
+        state.ResetTurns();                        // 已经是 0：不换引用
+        Assert.Same(afterReset, state.Status);
+    }
+
     // 计划没列这条：SetPartial 是 GetCurrentPartialAsync（Task 9）唯一的来源，不钉它等于没测流式那一路。
     [Fact]
     public void SetPartial_swaps_the_reference_and_null_clears_it()

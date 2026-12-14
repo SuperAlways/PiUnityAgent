@@ -176,6 +176,21 @@ internal sealed class SessionState
         Volatile.Write(ref _status, current with { TurnIndex = current.TurnIndex + 1 });
     }
 
+    /// <summary>一次 run 开始：<c>TurnIndex</c> 归零——它是「本轮 run 内」的计数，不是会话累计（spec §4.4 #4）。</summary>
+    /// <remarks>
+    /// <para><b>调用时机</b>：<c>AgentLoop.RunAsync</c> 的 ⑤——<b>投影之后、发 <c>RunStarted</c> 之前</b>（Task 5 接线）。
+    /// 投影之后：投影本身不是一轮模型请求，不该占掉 1；<c>RunStarted</c> 之前：订阅者在回调里读到的
+    /// <c>Status.TurnIndex</c> 必须是新 run 的 0，而不是上一个 run 的尾巴。</para>
+    /// <para><b>已经是 0 时早退</b>：<see cref="Status"/> 只在新值真的不同时换引用（<c>19</c> §四）。</para>
+    /// </remarks>
+    internal void ResetTurns()
+    {
+        var current = Volatile.Read(ref _status);
+        if (current.TurnIndex == 0) return;
+
+        Volatile.Write(ref _status, current with { TurnIndex = 0 });
+    }
+
     /// <summary>累加一次模型响应的用量（spec §4.4 #17 的邻居：只累加，不读回、不清零）。</summary>
     /// <remarks>
     /// <para><b><c>int?</c> 的两个字段按"没报 = 0"累加</b>（<c>CacheWrite1h</c> / <c>Reasoning</c>）：种子是 null，
