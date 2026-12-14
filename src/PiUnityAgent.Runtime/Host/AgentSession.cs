@@ -37,7 +37,8 @@ namespace PiUnityAgent.Runtime.Host;
 /// <see cref="ISessionHost"/> 拿实例。装配的八个入参这一阶段还是"猜的形状"，一公开就成了要记账的契约；
 /// 而 <c>internal</c> 构造函数配 <c>public</c> 类不触发 CS0051，正好是"外部看得见类型、看不见入口"。</para>
 /// <para><b>本类只声明这 55 个成员</b>：多一个 public 成员就多一条冻结的对外承诺（<c>19</c> A.9b 的账只能在
-/// P5.2–P5.8 里逐个还，不许在收口对象上开旁路）。三个 <c>internal</c> 属性不进 public 面，也不算在这 55 个里。</para>
+/// P5.2–P5.8 里逐个还，不许在收口对象上开旁路）。四个 <c>internal</c> 属性（<see cref="Key"/> / <see cref="Options"/> /
+/// <see cref="Facts"/> / <see cref="Dispatcher"/>）不进 public 面，也不算在这 55 个里。</para>
 /// </remarks>
 public sealed class AgentSession : IAgentSession
 {
@@ -93,6 +94,12 @@ public sealed class AgentSession : IAgentSession
     /// 事实的<b>投影</b>，flush 与删文件不属于任何公开面，所以只能走这个内部口。</para>
     /// </remarks>
     internal SessionFacts Facts => _facts;
+
+    /// <summary>事件分发器（<b>仅供测试与 P5.4–P5.7 的接线</b>；不进 55 个成员——它是 <c>internal</c>）。</summary>
+    /// <remarks><b>为什么不给 mod</b>：<c>Drain</c> 的驱动权归 <c>Hosts.Unity.Update</c>（P5.9），<c>Publish</c> 只给框架自己。
+    /// 但「<see cref="Subscribe"/> 真的把 <c>kinds</c> 交给了分发器」这件事只有拿到<b>同一个实例</b>才观测得到
+    /// （测试要自己 <c>Drain</c>），所以开这个内部口——与 <see cref="Facts"/> 同一口径。</remarks>
+    internal EventDispatcher Dispatcher => _dispatcher;
 
     // —— 快照 · 每帧一个引用（19 A.3）——
 

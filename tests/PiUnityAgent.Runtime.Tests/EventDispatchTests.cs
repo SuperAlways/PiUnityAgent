@@ -1,4 +1,5 @@
 using PiUnityAgent.Runtime.Events;
+using PiUnityAgent.Runtime.Host;
 using PiUnityAgent.Runtime.Host.Assembly;
 using PiUnityAgent.Runtime.Types;
 
@@ -306,6 +307,42 @@ public sealed class EventDispatchTests
 
         System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
     }
+
+    // ——— 接线层：一条端到端（Task 4 review I-1）———
+    // 上面那批全部直接调 EventDispatcher，覆盖的是**被调方**的语义；它们拦不住 Task 4 那一行
+    // `_dispatcher.Subscribe(listener, kinds)` 里 kinds 被写成 null——实测：改成 null 之后 1536 条全绿。
+    // 所以这条从**真实装配路径**造会话（不是手搓三个件），把整条链走一遍：
+    // 工厂 → AgentSession → Subscribe → Publish → Drain → 收到。
+    [Fact]
+    public async Task End_to_end_publish_reaches_a_subscriber_through_the_assembled_session()
+    {
+        // 走真实的装配路径（不是手搓 dispatcher）——这条钉的是「接线接对了」
+        var session = (AgentSession)await AgentSessionFactory.BuildAsync(
+            "yaolao/chat", AgentSessionOptions.Minimal("yaolao/chat"), "w1", new TestHost(), trace: null, default);
+
+        try
+        {
+            var got = new List<AgentSessionEvent>();
+            using var sub = session.Subscribe(got.Add, new[] { AgentSessionEventKind.ToolEnded });
+
+            session.Publish(AgentSessionEventKind.TurnStarted, null);        // 被 kinds 过滤掉
+            session.Publish(AgentSessionEventKind.ToolEnded, new ToolEndedPayload
+            {
+                CallId = "c1", ToolName = "t", IsError = false, DurationMs = 1, ResultSummary = "ok",
+            });
+
+            var delivered = session.Dispatcher.Drain();
+
+            Assert.Equal(1, delivered);                     // 2 条里只有 ToolEnded 有人匹配
+            Assert.Single(got);
+            Assert.Equal(AgentSessionEventKind.ToolEnded, got[0].Kind);
+            Assert.Equal("yaolao/chat", got[0].SessionKey); // 业务键一路透传到事件外壳
+        }
+        finally
+        {
+            await session.DisposeAsync();
+        }
+    }
 }
 
 /// <summary><see cref="EventQueue"/> 的断言：<c>Seq</c> 保序 / 满则丢最旧 / 丢事件留空洞（<c>21</c> §7.2–7.3）。</summary>
@@ -409,3 +446,4 @@ public sealed class EventQueueTests
                 $"乱序：位置 {i - 1} 是 {batch[i - 1].Seq}，位置 {i} 是 {batch[i].Seq}");
     }
 }
+
