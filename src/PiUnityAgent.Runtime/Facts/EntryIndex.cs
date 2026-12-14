@@ -164,8 +164,9 @@ internal sealed class EntryIndex
 
     /// <summary><see cref="Path"/> 上的分叉点，root→leaf 顺序（spec §4.5 的表）。</summary>
     /// <remarks>
-    /// <para><b>取谁</b>：<see cref="MessageEntry"/> 且 <see cref="MessageEntry.Message"/> 是 <see cref="UserMessage"/>——
-    /// 用类型模式判，不比 <c>Role</c> 字符串（四个 <c>Message</c> 子是 record，判别用 <c>is</c> 才不会被字符串大小写骗）。</para>
+    /// <para><b>取谁</b>：<see cref="MessageEntry"/> 且 <see cref="MessageEntry.Message"/> 是 <see cref="UserMessage"/>。
+    /// 判别用类型模式、不比 <c>Role</c> 字符串：<c>Role</c> 是各派生类型自己返回的常量，字符串比较拿到的是"又一处真相"
+    /// 且编译器不会因为新增一种 <c>Message</c> 就提醒你。</para>
     /// <para><b>DiscardedCount</b>：该条之后 Path 上的"对话条目"数（<c>MessageEntry</c> 且 user / assistant）。
     /// 只数对话是给确认弹窗写文案用的（"将丢弃 12 条对话"）：把改名、用量统计也算进去，玩家看到的数对不上他理解的"条"。
     /// 实现上先数 Path 上的对话总数，再一遍走过累加，避免 O(n²)。</para>
@@ -325,7 +326,7 @@ internal sealed class EntryIndex
         => entry is MessageEntry message
            && (message.Message is UserMessage || message.Message is AssistantMessage);
 
-    // 截到 120 个 UTF-16 码元；正好切在高代理上时退一格，别把一个 emoji 劈成两个孤代理（UI 会显示成 �）。
+    // 截到 120 个 UTF-16 码元；正好切在高代理上时退一格，别把一个 emoji 劈成两个孤代理（画面上是乱码方块）。
     private static string Truncate(string text, int max)
     {
         if (text.Length <= max) return text;
