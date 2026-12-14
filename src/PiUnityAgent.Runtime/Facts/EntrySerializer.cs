@@ -48,10 +48,10 @@ internal static class EntrySerializer
     /// <list type="bullet">
     /// <item><see cref="JsonException"/>：半行 / 坏 JSON / 缺必填属性——崩溃留下的未提交写（spec §4.2，T4）；
     /// 空行（文件末尾的 <c>\n</c>）也走这条，<c>""</c> 不是合法 JSON。</item>
-    /// <item><see cref="NotSupportedException"/>：多态元数据层面的失败（运行时类型不在 <see cref="FileEntry"/> 的
-    /// <c>[JsonDerivedType]</c> 名单里等）。<b>实测</b>：STJ 8.0.5 对未知判别串 <c>{"type":"foo"}</c> 抛的是
-    /// <see cref="JsonException"/>——这条分支现在没有已知的触发路径，留着是因为换成别的 STJ 版本 / 手改出来的
-    /// 怪判别符时它可能改抛这个，而"一个手改的判别符让整次读崩掉"是不接受的结果。</item>
+    /// <item><see cref="NotSupportedException"/>：STJ 无法确定多态类型时抛——<c>{}</c>（缺 <c>type</c>）与
+    /// 内层消息缺 <c>role</c> 各是一条（后者正对应 <c>20</c> §2.2「作者可能手改文件」）。
+    /// 与 <see cref="JsonException"/> 的区别是实现细节、且<b>随运行时版本变</b>（本仓测试宿主跑 .NET 10 的
+    /// STJ 10，Unity 侧是 netstandard2.1 + STJ 8.0.5 NuGet），所以两个 catch 都留，不依赖"哪个版本抛哪个"。</item>
     /// </list>
     /// </remarks>
     internal static FileEntry? TryDeserialize(string line)

@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using PiUnityAgent.Ai.Types;
 using PiUnityAgent.Runtime.Entries;
@@ -119,14 +120,24 @@ public class FactSerializationTests
     {
         var line = EntrySerializer.Serialize(new MessageEntry
         {
+            TimestampUtcTicks = 99,   // 与嵌套 message 的 timestamp(1764) 不同值：证明根上那条来自本属性
             Message = new UserMessage { Timestamp = 1764L, Content = MessageContent.From("药老") },
         });
 
         Assert.Contains("\"parentId\":", line);          // camelCase，不是 "ParentId"
         Assert.DoesNotContain("\"ParentId\"", line);
-        Assert.Contains("\"timestamp\":", line);         // 不是 "timestampUtcTicks"
-        Assert.DoesNotContain("timestampUtcTicks", line);
         Assert.DoesNotContain("\"Role\"", line);         // 判别符已经有 role
         Assert.Contains("药老", line);                   // 中文不转义
+
+        // 顶层线名只认根对象的键：Assert.Contains("\"timestamp\":", line) 会被嵌套 message 里的
+        // Message.Timestamp 满足——删掉 [JsonPropertyName("timestamp")] 后它仍然绿（review 变异 2 实测），
+        // 所以解析成 JsonDocument 只查根上的键名与值。
+        using (var doc = JsonDocument.Parse(line))
+        {
+            var root = doc.RootElement;
+            Assert.True(root.TryGetProperty("timestamp", out var timestamp));
+            Assert.Equal(99L, timestamp.GetInt64());
+            Assert.False(root.TryGetProperty("timestampUtcTicks", out _));
+        }
     }
 }

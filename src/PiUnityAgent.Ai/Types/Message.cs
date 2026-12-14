@@ -25,9 +25,14 @@ namespace PiUnityAgent.Ai.Types;
 public abstract record Message
 {
     /// <summary>Wire role name: system, user, assistant, or toolResult.</summary>
-    /// <remarks>判别符由 <c>[JsonPolymorphic]</c> 写成 <c>role</c>，这里<b>不该</b>再序列化一份。
-    /// <b>注意 STJ 只看运行时最派生的声明</b>：本特性对抽象成员有效，但四个 override 必须各自重标一次
-    /// <c>[JsonIgnore]</c>，否则会多写一个 <c>"Role":"user"</c>（2026-12-14 实测）。</remarks>
+    /// <remarks>
+    /// <para>判别符名为 <c>role</c>，而本属性在 camelCase 策略下也映射成 <c>role</c>——两者抢同一个元数据名，
+    /// STJ 会抛 <c>InvalidOperationException: … contains property 'role' that conflicts with an existing
+    /// metadata property name</c>（<b>不是</b>"多写一个字段"）。</para>
+    /// <para><c>[JsonIgnore]</c> 必须标在<b>每个 override</b> 上：STJ 看的是运行时最派生的那个成员，
+    /// 基类的特性不会继承下来。</para>
+    /// <para>这一条是 P5.2 开 camelCase 时才暴露的（P5.0/P5.1 从没序列化过 <see cref="Message"/>）。</para>
+    /// </remarks>
     [JsonIgnore]
     public abstract string Role { get; }
 
