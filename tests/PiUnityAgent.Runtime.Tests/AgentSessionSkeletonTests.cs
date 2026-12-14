@@ -1,5 +1,8 @@
 using System.Reflection;
+using PiUnityAgent.Ai.Types;
 using PiUnityAgent.Runtime.Contracts;
+using PiUnityAgent.Runtime.Entries;
+using PiUnityAgent.Runtime.Facts;
 using PiUnityAgent.Runtime.Host;
 using PiUnityAgent.Runtime.Host.Assembly;
 
@@ -94,6 +97,64 @@ public sealed class AgentSessionSkeletonTests
             var flag = part.GetType().GetField("_disposed", BindingFlags.Instance | BindingFlags.NonPublic);
             Assert.True((bool)flag!.GetValue(part)!, part.GetType().Name + " 没被 DisposeAsync 释放");
         }
+    }
+
+    /// <summary><c>23</c> 附二：<b>flush 抛了也必须把五个部件拆完</b>，异常等六步走完再上抛。</summary>
+    /// <remarks>
+    /// <para>反过来的写法（flush 一抛就跳过五件）在生产上意味着"对象已 disposed、资源一个没放、重试被幂等守卫挡住"——
+    /// 一次 IO 失败换整条会话的永久泄漏。<see cref="DisposeAsync_is_idempotent_and_disposes_parts"/> 用的是
+    /// <c>store == null</c> 的 facts（<c>FlushAsync</c> 第一句就 return），永远走不到这条路，所以单独一条。</para>
+    /// <para>第二条断言同样重要：异常上抛之后<b>再调一次不抛、也不再拆</b>——守卫在 flush 之前，
+    /// 失败不会把幂等改成"可重试"。</para>
+    /// </remarks>
+    [Fact]
+    public async Task Dispose_still_disposes_every_part_when_the_flush_throws()
+    {
+        var files = new MemoryFileStore();
+        var facts = SessionFacts.Create(
+            new ThrowingFlushStore(new JsonlSessionStore(files, "World_w1/sessions/k.jsonl")), "w1", "k", files);
+        var ctx = new ContextAssembler(facts, null);
+        var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>());
+        var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), null, new TestHost());
+        var ext = new ExtensionHost(facts, ctx, tools);
+        var session = new AgentSession("k", facts, ctx, tools, loop, ext, new AgentSessionOptions("k", "", Array.Empty<ITool>()));
+
+        // 先把 header 写出去：没落过盘的会话 FlushAsync 直接返回（"flush 不建文件"），那就测不到这条路。
+        await facts.AppendAsync(
+            new MessageEntry { Id = "u1", Message = new UserMessage { Content = MessageContent.From("药老，在吗？"), Timestamp = 1 } },
+            CancellationToken.None);
+
+        var ex = await Assert.ThrowsAsync<IOException>(() => session.DisposeAsync().AsTask());
+        Assert.Equal("测试注入的 flush 失败", ex.Message);   // 原样上抛，不换类型
+
+        // 五件全部拆了（一个都没因为上面的异常被跳过）
+        foreach (var part in new object[] { ext, loop, tools, ctx, facts })
+        {
+            var flag = part.GetType().GetField("_disposed", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.True((bool)flag!.GetValue(part)!, part.GetType().Name + " 没被 DisposeAsync 释放");
+        }
+
+        await session.DisposeAsync();   // 幂等：守卫在 flush 之前，第二次直接返回（不抛也不重拆）
+    }
+
+    /// <summary>包一层真实 store：<c>FlushAsync</c> 恒抛（测 <c>DisposeAsync</c> 的失败路径）。</summary>
+    private sealed class ThrowingFlushStore : ISessionStore
+    {
+        private readonly ISessionStore _inner;
+
+        public ThrowingFlushStore(ISessionStore inner) => _inner = inner;
+
+        public string? Location => _inner.Location;
+
+        public bool Exists => _inner.Exists;
+
+        public Task AppendAsync(FileEntry entry, CancellationToken ct) => _inner.AppendAsync(entry, ct);
+
+        public Task<IReadOnlyList<FileEntry>> ReadAllAsync(CancellationToken ct) => _inner.ReadAllAsync(ct);
+
+        public Task FlushAsync(CancellationToken ct) => throw new IOException("测试注入的 flush 失败");
+
+        public Task DeleteAsync(CancellationToken ct) => _inner.DeleteAsync(ct);
     }
 
     // 55 个成员的"对外面"：方法（不含属性访问器这类特殊名）+ 属性本身。

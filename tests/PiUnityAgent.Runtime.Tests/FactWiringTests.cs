@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using PiUnityAgent.Ai.Types;
@@ -668,10 +669,193 @@ public class FactWiringTests
         Assert.Null(page.NextCursor);
     }
 
+    /// <summary>I2：<c>GetForkPointsAsync</c> 经 <c>AgentSession</c> 出去，且只数<b>当前分支</b>上的 user 消息。</summary>
+    /// <remarks>
+    /// <para>样本与 <c>History_only_returns_the_current_branch</c> 同形：文件 5 条（<c>u1 a1 u2 a2 u3</c>），
+    /// <c>u2/a2</c> 是 <c>u1</c> 之后分叉又被放弃的一条线，leaf 是 <c>u3</c>（挂 <c>a1</c>）。
+    /// 分支 = <c>u1 → a1 → u3</c>，里面有 2 条 user 消息 → 2 个分叉点；被放弃的 <c>u2</c> 一条都不许出现
+    /// （玩家点它的"回退"会跳进一个已经不在分支上的位置）。</para>
+    /// <para>走 <c>LoadFrom</c> 而不是 <c>AppendAsync</c>：分叉是 P5.4 的 navigate 造的，<c>AppendAsync</c> 只会一路往后接。
+    /// 这条钉的是<b>接线</b>（成员真的转发出去了），算法的口径在 <c>FactIndexTests</c>。</para>
+    /// </remarks>
+    [Fact]
+    public async Task Fork_points_come_from_the_current_branch_only()
+    {
+        var files = new MemoryFileStore();
+        await files.AppendLineAsync(SessionPath, EntrySerializer.Serialize(Header()), CancellationToken.None);
+        await files.AppendLineAsync(SessionPath, EntrySerializer.Serialize(User("u1", null, "药老，在吗？", 1)), CancellationToken.None);
+        await files.AppendLineAsync(SessionPath, EntrySerializer.Serialize(Assistant("a1", "u1", 2)), CancellationToken.None);
+        await files.AppendLineAsync(SessionPath, EntrySerializer.Serialize(User("u2", "u1", "被放弃的提问", 3)), CancellationToken.None);
+        await files.AppendLineAsync(SessionPath, EntrySerializer.Serialize(Assistant("a2", "u2", 4)), CancellationToken.None);
+        await files.AppendLineAsync(SessionPath, EntrySerializer.Serialize(User("u3", "a1", "那丹药呢？", 5)), CancellationToken.None);
+
+        await using var h = new SessionHost(new TestHost(files), new PiSettings(), "w1");
+        var session = Assert.IsType<AgentSession>(await h.GetOrCreateSessionAsync("yaolao/chat", null, default));
+
+        var points = await session.GetForkPointsAsync(CancellationToken.None);
+
+        Assert.Equal(2, points.Count);                       // 分支上 2 条 user，不是文件里的 3 条
+        Assert.Equal(new[] { "u1", "u3" }, points.Select(p => p.EntryId).ToArray());   // root→leaf 顺序
+        Assert.Equal(new[] { 0, 1 }, points.Select(p => p.TurnIndex).ToArray());
+        Assert.Equal("药老，在吗？", points[0].Text);
+        Assert.DoesNotContain("u2", points.Select(p => p.EntryId));   // 被放弃的那条不在当前分支上
+    }
+
+    /// <summary>I2：<c>ExportJsonlAsync</c> 经 <c>AgentSession</c> 出去，写的是<b>当前分支</b>、返回相对路径。</summary>
+    /// <remarks>
+    /// <para>导出是"header + <see cref="EntryIndex.Path"/>"，与历史 / 分叉点同一个家族的口径；行数断言直接用
+    /// <c>1 + Path.Count</c>，而不是写死 4——分支变长时这条测试仍然说的是同一件事。</para>
+    /// <para>相对路径的三条判据（<c>IFileStore</c> 的口径）：没有盘符冒号、不以 <c>/</c> 开头、分隔符只用 <c>/</c>。
+    /// 源会话文件必须还在且一字未变（Ruling 11：导出写的是另一份文件）。</para>
+    /// </remarks>
+    [Fact]
+    public async Task Export_through_AgentSession_writes_the_current_branch()
+    {
+        var files = new MemoryFileStore();
+        await using var h = new SessionHost(new TestHost(files), new PiSettings(), "w1");
+        var session = Assert.IsType<AgentSession>(await h.GetOrCreateSessionAsync("yaolao/chat", null, default));
+
+        // AppendAsync 会 Stamp（重发 id 与 parentId），所以 id 从返回值拿，不能用手写的那几个
+        var u1 = await session.Facts.AppendAsync(User("u1", null, "药老，在吗？", 1), CancellationToken.None);
+        var a1 = await session.Facts.AppendAsync(Assistant("a1", "u1", 2), CancellationToken.None);
+        var u2 = await session.Facts.AppendAsync(User("u2", "a1", "那丹药呢？", 3), CancellationToken.None);
+        var source = files.Snapshot()[SessionPath];
+
+        var path = await session.ExportJsonlAsync(null, CancellationToken.None);   // null = 由 Location 推默认名
+
+        Assert.DoesNotContain(":", path);
+        Assert.False(path.StartsWith("/", StringComparison.Ordinal));
+        Assert.DoesNotContain("\\", path);
+        Assert.StartsWith("World_w1/sessions/yaolao_chat-export-", path);
+        Assert.EndsWith(".jsonl", path);
+
+        // 导出整份写出（WriteAllTextAsync，末行带 \n），所以先把尾随换行去掉再数行
+        var lines = files.Snapshot()[path].TrimEnd('\n').Split('\n');
+        Assert.Equal(1 + session.Facts.Index.Path.Count, lines.Length);   // header + 当前分支（3 条 message）
+        Assert.Equal(4, lines.Length);
+        Assert.Contains("\"type\":\"session\"", lines[0]);
+
+        // 分支顺序（root→leaf），不是"随便三条"：导出必须按 Path 写，且 u1/a1/u2 一条不少
+        Assert.Contains("\"id\":\"" + u1.Id + "\"", lines[1]);
+        Assert.Contains("\"id\":\"" + a1.Id + "\"", lines[2]);
+        Assert.Contains("\"id\":\"" + u2.Id + "\"", lines[3]);           // leaf 在最后一行
+        Assert.Contains("那丹药呢？", lines[3]);
+
+        Assert.Equal(source, files.Snapshot()[SessionPath]);             // 源文件一字未变
+    }
+
+    /// <summary>I3：删文件失败 → <b>不摘条</b>（可重试）；第二次把文件真删掉才返回 true。</summary>
+    /// <remarks>
+    /// <para>第一次：<c>IFileStore.DeleteAsync</c> 抛 → 异常上抛、<c>_live.TryRemove</c> 不执行 → 条目仍在，文件也还在。</para>
+    /// <para>第二次：会话已经关过了（<c>DisposeAsync</c> 幂等，直接返回），所以 <c>Facts.Store</c> 已是 null——
+    /// store 必须从 <c>Options.Store</c> 回退取，否则这一遍会"返回 true 而文件还在"（最贵的假成功，
+    /// 只是从第一次挪到了第二次）。这条断言就是那个回退的存在性证据。</para>
+    /// </remarks>
+    [Fact]
+    public async Task Delete_retries_the_file_deletion_after_a_transient_failure()
+    {
+        var files = new FlakyDeleteFileStore(new MemoryFileStore());
+        await using var h = new SessionHost(new TestHost(files), new PiSettings(), "w1");
+        var session = Assert.IsType<AgentSession>(await h.GetOrCreateSessionAsync("yaolao/chat", null, default));
+
+        await session.Facts.AppendAsync(User("u1", null, "药老，在吗？", 1), CancellationToken.None);
+        var path = session.Facts.SessionFile!;
+        Assert.True(await files.ExistsAsync(path, CancellationToken.None));
+
+        files.FailDeletes = 1;
+        var ex = await Assert.ThrowsAsync<IOException>(() => h.DeleteAsync("yaolao/chat", default));
+        Assert.Equal("测试注入的删文件失败", ex.Message);          // 原样上抛，不吞也不换类型
+
+        Assert.Equal(1, h.LiveCount);                             // 条目还在：失败停在"可重试"
+        Assert.True(await files.ExistsAsync(path, CancellationToken.None));   // 文件也还在（没有假装删掉了）
+
+        Assert.True(await h.DeleteAsync("yaolao/chat", default)); // 第二次（不再抛）真的删掉
+        Assert.Equal(0, h.LiveCount);
+        Assert.False(await files.ExistsAsync(path, CancellationToken.None));
+    }
+
+    /// <summary>I3 的另一半 / I1 的容器侧：一个会话的 flush 抛了，<b>其余会话照样关</b>（<c>23</c> 附二）。</summary>
+    /// <remarks>
+    /// <para>两个会话的 store <b>都</b>抛，是为了让断言与 <c>ConcurrentDictionary</c> 的枚举顺序无关：旧写法里
+    /// 第一个抛就把循环打断，另一个必然留着没拆（哪个是"第一个"都成立）；新写法两个都拆。</para>
+    /// <para>换档本身仍然失败（异常原样上抛、<see cref="SessionHost.WorldId"/> 不变）——"关得干净"与"换档成功"
+    /// 是两件事，前者优先（否则容器里留着一批关不掉的对象）。</para>
+    /// </remarks>
+    [Fact]
+    public async Task Set_world_still_closes_every_session_when_one_flush_throws()
+    {
+        var files = new MemoryFileStore();
+        await using var h = new SessionHost(new TestHost(files), new PiSettings(), "w1");
+
+        var sessions = new List<AgentSession>();
+        foreach (var key in new[] { "a/chat", "b/chat" })
+        {
+            var store = new GatedFlushStore(
+                new JsonlSessionStore(files, "World_w1/sessions/" + key.Replace('/', '_') + ".jsonl"))
+            {
+                ThrowOnFlush = true,
+            };
+            var opts = new AgentSessionOptions(key, string.Empty, Array.Empty<ITool>()) { Store = store };
+            sessions.Add(Assert.IsType<AgentSession>(await h.GetOrCreateSessionAsync(key, opts, default)));
+        }
+
+        // 两个都要写过 header：一遍都没落过盘的会话 FlushAsync 第一句就 return，测不到这条路
+        foreach (var session in sessions)
+            await session.Facts.AppendAsync(User("u1", null, "药老，在吗？", 1), CancellationToken.None);
+
+        var ex = await Assert.ThrowsAsync<IOException>(() => h.SetWorldAsync("w2", default));
+        Assert.Equal("测试注入的 flush 失败", ex.Message);   // 原样上抛
+
+        Assert.Equal("w1", h.WorldId);                       // 换档失败 → 档不换
+        Assert.Equal(0, h.LiveCount);                        // 但容器已清空（⑤ 在 finally）
+
+        foreach (var session in sessions)
+        {
+            var flag = typeof(AgentSession).GetField("_disposed", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.True((bool)flag!.GetValue(session)!, "有一个会话的 ④ 被前一个会话的 flush 异常跳过了");
+        }
+    }
+
     // 一整份文件的每一行（JSONL 用 \n 拼回，见 MemoryFileStore.Snapshot）。
     private static string[] Lines(MemoryFileStore files, string path) => files.Snapshot()[path].Split('\n');
 
-    /// <summary>包一层真实 store，记录"第几次 flush / 第一次 flush 时是哪个档"，并能让 flush 卡住。</summary>
+    /// <summary>包一层真实 <see cref="IFileStore"/>：前 N 次 <c>DeleteAsync</c> 抛（测"删失败 → 条目留着 → 重试"）。</summary>
+    private sealed class FlakyDeleteFileStore : IFileStore
+    {
+        private readonly IFileStore _inner;
+
+        public FlakyDeleteFileStore(IFileStore inner) => _inner = inner;
+
+        /// <summary>还要失败几次（每失败一次减一）。</summary>
+        public int FailDeletes { get; set; }
+
+        public Task<bool> ExistsAsync(string relativePath, CancellationToken ct) => _inner.ExistsAsync(relativePath, ct);
+
+        public Task<string?> ReadAllTextAsync(string relativePath, CancellationToken ct) => _inner.ReadAllTextAsync(relativePath, ct);
+
+        public Task AppendLineAsync(string relativePath, string line, CancellationToken ct) => _inner.AppendLineAsync(relativePath, line, ct);
+
+        public Task FlushAsync(string relativePath, CancellationToken ct) => _inner.FlushAsync(relativePath, ct);
+
+        public Task WriteAllTextAsync(string relativePath, string content, CancellationToken ct) => _inner.WriteAllTextAsync(relativePath, content, ct);
+
+        public Task<IReadOnlyList<string>> ListFilesAsync(string relativeDir, string searchPattern, CancellationToken ct)
+            => _inner.ListFilesAsync(relativeDir, searchPattern, ct);
+
+        public async Task DeleteAsync(string relativePath, CancellationToken ct)
+        {
+            if (FailDeletes > 0)
+            {
+                FailDeletes--;
+                throw new IOException("测试注入的删文件失败");
+            }
+
+            await _inner.DeleteAsync(relativePath, ct).ConfigureAwait(false);
+        }
+
+        public IAsyncEnumerable<string> ReadLinesAsync(string relativePath, CancellationToken ct)
+            => _inner.ReadLinesAsync(relativePath, ct);
+    }
     private sealed class GatedFlushStore : ISessionStore
     {
         private readonly ISessionStore _inner;
@@ -687,6 +871,9 @@ public class FactWiringTests
 
         /// <summary>读当前档的回调（在 flush 那一刻调用，取的是"当时"的档）。</summary>
         public Func<string>? WorldId { get; set; }
+
+        /// <summary>每一次 flush 都抛（测"一个会话抛了不跳过其余"）。</summary>
+        public bool ThrowOnFlush { get; set; }
 
         /// <summary>卡住之后的每一次 flush：先等闸门，再真正刷。</summary>
         public void Close() => _gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -706,6 +893,8 @@ public class FactWiringTests
         {
             FlushCalls++;
             FirstFlushWorldId ??= WorldId?.Invoke();
+
+            if (ThrowOnFlush) throw new IOException("测试注入的 flush 失败");
 
             if (_gate is { } gate) await gate.Task.ConfigureAwait(false);
 

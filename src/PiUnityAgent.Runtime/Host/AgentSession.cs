@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.ExceptionServices;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
@@ -346,7 +347,7 @@ public sealed class AgentSession : IAgentSession
 
     // —— 销毁（23 附二）——
 
-    /// <summary>先 flush，再按装配倒序释放五个部件。</summary>
+    /// <summary>先 flush，再按装配倒序释放五个部件；<b>任何一步抛都不中断后续步骤</b>，走完再汇总上抛。</summary>
     /// <remarks>
     /// <para><b>flush 在最前</b>（spec §5 表第 5 行）：<see cref="SessionFacts.Dispose"/> 是同步的、<b>不 await 任何东西</b>
     /// （它只放引用），所以"等完在飞的写"只能由这里先做。顺序反了就是丢最后几条——一份会话最后写的那条
@@ -355,11 +356,14 @@ public sealed class AgentSession : IAgentSession
     /// <para><b>倒序，不是正序</b>：装配是 facts → context → tools → loop → extensions（依赖在下），
     /// 拆的时候先摘挂在别人身上的（extensions 挂着 facts/context/tools），最后才拆被挂的 facts。
     /// 正序拆会让扩展在 <c>Dispose</c> 里摸到已经 <c>null</c> 的聚合——P5.7 起这就是 bug。</para>
+    /// <para><b>每步独立（<c>23</c> 附二）</b>：<i>任何一步抛异常都不能中断后续步骤</i>（pi 的原话：
+    /// <i>Dispose must succeed even if an abort hook throws</i>）。所以 flush 与五件的 <c>Dispose</c> 各自包一层
+    /// try/catch，第一个异常记下来、继续走；<b>六步走完再把第一个异常原样上抛</b>（不换类型、不吞）。
+    /// 反过来写（flush 一抛就跳过五件）的后果是"对象已 disposed、资源一个没放、而且重试被幂等守卫挡住"——
+    /// 一次 IO 失败换来整条会话的永久泄漏。</para>
     /// <para><b>重复调用直接返回</b>：<c>_disposed</c> 先置位再 flush / 拆，所以第二次进来既不再 flush 也不重拆。
-    /// 五个部件的 <c>Dispose</c> 本身也幂等（P5.1 空壳的约定），但本类不靠它们兜底。</para>
-    /// <para><b>flush 抛了不继续拆</b>：异常原样上抛（调用方要知道"没刷下去"），部件留给下一次调用——但
-    /// <c>_disposed</c> 已置位，所以下一次只会直接返回。这是有意的：失败语义是"这条会话没关干净"，
-    /// 而不是"再 flush 一次碰运气"（写失败通常不是瞬时的）。</para>
+    /// 五个部件的 <c>Dispose</c> 本身也幂等（P5.1 空壳的约定），但本类不靠它们兜底。<b>守卫必须在 flush 之前</b>：
+    /// 放到后面的话"flush 抛了"就等于"下次还能再来一遍"，幂等就变成了重试语义——而重试不是这个方法的事。</para>
     /// <para><b>两个接口要求合并成一个实现</b>：<see cref="IAgentSessionAdmin.DisposeAsync"/> 与
     /// <see cref="IAsyncDisposable.DisposeAsync"/> 签名相同（<c>ValueTask DisposeAsync()</c>），C# 只要求一个实现。</para>
     /// </remarks>
@@ -368,13 +372,42 @@ public sealed class AgentSession : IAgentSession
         if (_disposed) return;
         _disposed = true;
 
-        await _facts.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+        // 第一个失败的步骤原样留着（23 附二：五步走完再汇总异常）。只记第一个，后面的不覆盖。
+        Exception? failure = null;
 
-        // 1 extensions（挂着 facts / context / tools）→ 2 loop（挂着它们 + host）→ 3 tools → 4 context → 5 facts。
-        _extensions.Dispose();
-        _loop.Dispose();
-        _tools.Dispose();
-        _context.Dispose();
-        _facts.Dispose();
+        // 第 ① 步：flush。唯一会 await、唯一真的碰 IO 的一步，也是唯一在真实盘上会抛的一步。
+        try
+        {
+            await _facts.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            failure = ex;
+        }
+
+        // 第 ②–⑥ 步：1 extensions（挂着 facts / context / tools）→ 2 loop（挂着它们 + host）→ 3 tools → 4 context → 5 facts。
+        // 每一件都单独兜：P5.1 的 Dispose 是幂等空壳（不抛），但 23 附二不靠"它们不抛"这个前提。
+        DisposeQuietly(_extensions, ref failure);
+        DisposeQuietly(_loop, ref failure);
+        DisposeQuietly(_tools, ref failure);
+        DisposeQuietly(_context, ref failure);
+        DisposeQuietly(_facts, ref failure);
+
+        // 六步都走过了才抛：异常保留原始堆栈（ExceptionDispatchInfo 而不是 throw failure）。
+        if (failure is not null) ExceptionDispatchInfo.Capture(failure).Throw();
+    }
+
+    /// <summary>拆一个部件；抛了就把<b>第一个</b>异常记进 <paramref name="failure"/>，不打断后面的部件。</summary>
+    /// <remarks>先到先得（<c>failure ??= ex</c>）：第一个异常最接近根因，后面那些多半是它的连锁反应。</remarks>
+    private static void DisposeQuietly(IDisposable part, ref Exception? failure)
+    {
+        try
+        {
+            part.Dispose();
+        }
+        catch (Exception ex)
+        {
+            failure ??= ex;
+        }
     }
 }
