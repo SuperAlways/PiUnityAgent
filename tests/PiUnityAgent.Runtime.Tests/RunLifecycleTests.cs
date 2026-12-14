@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text.Json.Nodes;
@@ -18,8 +19,9 @@ namespace PiUnityAgent.Runtime.Tests;
 
 /// <summary><c>AgentLoop.RunAsync</c> 的主通路：投影 → <c>Core.AgentLoop.RunAsync</c> → <c>RunResult</c>（spec §4.2 / §4.6.1）。</summary>
 /// <remarks>
-/// <para><b>钉两段</b>：Task 5 的主通路（投影 / RunResult 算法）与 Task 6 的事件接线（§4.6 的 7 种 + Phase 迁移 +
-/// 流式 partial + <c>DroppedEventCount</c>）。abort / waitidle、队列消费与 <c>PendingAtEnd</c> 是后续 task 的事——
+/// <para><b>钉三段</b>：Task 5 的主通路（投影 / RunResult 算法）、Task 6 的事件接线（§4.6 的 7 种 + Phase 迁移 +
+/// 流式 partial + <c>DroppedEventCount</c>）与 Task 7 的控制面（<c>AbortAsync</c> / <c>WaitForIdleAsync</c> /
+/// <c>RunAsync(ct)</c> / <c>BeginClosing</c> / <c>QuiesceAsync</c>）。队列消费与 <c>PendingAtEnd</c> 是后续 task 的事——
 /// 所以 <c>PendingAtEnd</c> 只断言"恒空"。</para>
 /// <para><b>模型的来路是 <see cref="FauxModelPort"/></b>（包 <c>Ai.Providers.FauxProvider</c>）：P5.4 没有生产
 /// <c>IModelPort</c> 实现，测试里它是唯一的模型来源。</para>
@@ -542,7 +544,319 @@ public sealed class RunLifecycleTests
         Assert.Equal(userEntry.Id, Assert.Single(appended).EntryId);
     }
 
+    // —— Task 7：AbortAsync / WaitForIdleAsync / ct / BeginClosing / QuiesceAsync（spec §4.7 / §4.8 / §4.11）——
+
+    /// <summary>T15：慢流跑到一半被 abort → <c>RunResult.Status=Aborted</c>、<c>AbortResult.StoppedRun=true</c>、<c>WaitedMs&gt;=0</c>（§4.7 四步）。</summary>
+    [Fact]
+    public async Task Abort_stops_the_run_and_reports_it()
+    {
+        var (loop, port, _, _) = TestLoop.Create(models: SlowPort());
+        port.Faux.SetResponses(Reply(new string('x', 200)));   // 200 字 @100 字/秒：给 abort 留足 2 秒窗口
+
+        var runTask = loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        await WaitUntil(() => loop.State.Status.Phase != AgentPhase.Idle);
+
+        var abort = await loop.AbortAsync();
+
+        Assert.True(abort.StoppedRun);
+        Assert.False(abort.StoppedCompaction);
+        Assert.False(abort.StoppedRetry);
+        Assert.Equal(0, abort.WaitedWriteCount);
+        Assert.True(abort.WaitedMs >= 0, $"WaitedMs = {abort.WaitedMs}");
+        Assert.Null(abort.QuarantineId);
+
+        var result = await runTask;
+        Assert.Equal(RunStatus.Aborted, result.Status);
+        Assert.Equal(AgentPhase.Idle, loop.State.Status.Phase);
+
+        // 收口之后再 abort：没有活跃 run → 不报停、不抛（§4.7 ①）
+        var again = await loop.AbortAsync(AbortReason.Caller);
+        Assert.False(again.StoppedRun);
+    }
+
+    /// <summary>T16：abort 停在边界（下一次 provider 取消检查）——定稿的 assistant 是 <c>Aborted</c> 终态、照常落盘（§4.6 / §7.10）。</summary>
+    [Fact]
+    public async Task Abort_keeps_the_finalized_assistant_message()
+    {
+        var (loop, port, _, facts) = TestLoop.Create(models: SlowPort());
+        port.Faux.SetResponses(Reply(new string('y', 200)));
+
+        var runTask = loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        await WaitUntil(() => loop.State.Status.Phase != AgentPhase.Idle);
+
+        await loop.AbortAsync();
+        var result = await runTask;
+
+        Assert.Equal(RunStatus.Aborted, result.Status);
+
+        var entries = MessageEntries(facts);
+        Assert.Equal(2, entries.Length);
+        Assert.Equal("user", entries[0].Message.Role);
+        var assistant = Assert.IsType<AssistantMessage>(entries[1].Message);
+        Assert.Equal(StopReason.Aborted, assistant.StopReason);
+
+        // 内存里的 COW 快照同样有这条 Aborted 终态
+        Assert.Contains(loop.State.Messages.OfType<AssistantMessage>(), m => m.StopReason == StopReason.Aborted);
+        Assert.Equal(AgentPhase.Idle, loop.State.Status.Phase);
+    }
+
+    /// <summary>T15 另一半：没有活跃 run 时 <c>AbortAsync</c> 立即返回 <c>StoppedRun=false</c>、不抛（§4.7 ①）。</summary>
+    [Fact]
+    public async Task Abort_when_idle_reports_not_stopped()
+    {
+        var (loop, port, _, _) = TestLoop.Create();
+        port.Faux.SetResponses(Reply("ok"));
+
+        var abort = await loop.AbortAsync();
+
+        Assert.False(abort.StoppedRun);
+        Assert.False(abort.StoppedCompaction);
+        Assert.False(abort.StoppedRetry);
+        Assert.Equal(0, abort.WaitedWriteCount);
+        Assert.True(abort.WaitedMs >= 0);
+        Assert.Null(abort.QuarantineId);
+
+        // 跑完一轮之后再 abort 也是"没有活跃 run"
+        await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        Assert.False((await loop.AbortAsync(AbortReason.SessionClosing)).StoppedRun);
+    }
+
+    /// <summary>T：abort 恰好落在 run 收尾那一瞬（快照到活跃 run 后、<c>Cancel()</c> 前 CTS 已被 Dispose）——10 个并发全不抛。</summary>
+    /// <remarks>不是"跑完再顺序调 10 次"（那样每次都只走 ① 的早退，测不到竞态）：从 Faux 响应工厂里放行，
+    /// 让 10 个 <c>AbortAsync</c> 与 run 的收尾（Dispose CTS + 清 <c>_activeRun</c>）抢同一个瞬间；重复 20 轮加宽覆盖。</remarks>
+    [Fact]
+    public async Task Abort_at_the_instant_the_run_ends_does_not_throw()
+    {
+        var (loop, port, _, _) = TestLoop.Create();
+
+        for (var round = 0; round < 20; round++)
+        {
+            var atTheEnd = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            port.Faux.SetResponses(new FauxResponseStep[]
+            {
+                new FauxResponseStep.Factory((_, _, _, _) =>
+                {
+                    atTheEnd.TrySetResult(true);   // 响应即将返回 → run 进入收尾
+                    return Task.FromResult(Faux.AssistantMessage("about to end"));
+                }),
+            });
+
+            var runTask = loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+            await atTheEnd.Task;
+
+            var aborts = new Task<AbortResult>[10];
+            for (var i = 0; i < aborts.Length; i++) aborts[i] = loop.AbortAsync();
+
+            var results = await Task.WhenAll(aborts);   // 任何 ObjectDisposedException 逃出来都会在这里炸
+
+            Assert.All(results, r =>
+            {
+                Assert.False(r.StoppedCompaction);
+                Assert.False(r.StoppedRetry);
+                Assert.Null(r.QuarantineId);
+            });
+
+            var result = await runTask;
+            Assert.True(
+                result.Status == RunStatus.Completed || result.Status == RunStatus.Aborted,
+                $"round {round}: unexpected status {result.Status}");
+        }
+    }
+
+    /// <summary>T17：run 中 <c>WaitForIdleAsync</c> 等到 run 结束才返回；已空闲时立即返回（&lt; 1s）（§4.8）。</summary>
+    [Fact]
+    public async Task WaitForIdle_returns_after_the_run()
+    {
+        var (loop, port, _, _) = TestLoop.Create(models: SlowPort());
+        port.Faux.SetResponses(Reply(new string('a', 30)));   // 约 300ms
+
+        var runTask = loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        var duringRun = loop.WaitForIdleAsync(CancellationToken.None);
+
+        Assert.False(duringRun.IsCompleted);   // 还在跑：不许提前返回
+
+        var finished = await Task.WhenAny(duringRun, Task.Delay(TimeSpan.FromSeconds(5)));
+        Assert.Same(duringRun, finished);      // run 结束后被叫醒
+        await duringRun;
+
+        Assert.Equal(RunStatus.Completed, (await runTask).Status);
+        Assert.True(loop.State.Status.IsIdle);
+
+        // 已经空闲：立即返回（< 1s）
+        var sw = Stopwatch.StartNew();
+        await loop.WaitForIdleAsync(CancellationToken.None);
+        sw.Stop();
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(1), $"WaitForIdle 花了 {sw.ElapsedMilliseconds}ms");
+    }
+
+    /// <summary>T17：已取消的 ct 让 <c>WaitForIdleAsync</c> 抛 OCE（不是挂住），且 run 继续；等待中途取消同理（§4.11）。</summary>
+    [Fact]
+    public async Task WaitForIdle_throws_when_ct_is_already_cancelled()
+    {
+        var (loop, port, _, _) = TestLoop.Create(models: SlowPort());
+        port.Faux.SetResponses(Reply(new string('b', 80)));   // 约 800ms
+
+        var runTask = loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        using var already = new CancellationTokenSource();
+        already.Cancel();
+
+        var waitTask = loop.WaitForIdleAsync(already.Token);
+        var finished = await Task.WhenAny(waitTask, Task.Delay(TimeSpan.FromSeconds(2)));
+        Assert.Same(waitTask, finished);                      // 即时抛（不挂住）
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => waitTask);
+
+        // 等到一半取消，同样只取消等待
+        using var midway = new CancellationTokenSource();
+        var midwayWait = loop.WaitForIdleAsync(midway.Token);
+        Assert.False(midwayWait.IsCompleted);
+        midway.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => midwayWait);
+
+        Assert.False(runTask.IsCompleted);                    // 两次取消都没动到 run
+        Assert.Equal(RunStatus.Completed, (await runTask).Status);
+    }
+
+    /// <summary>T18：<c>RunAsync(ct)</c> 的 ct 只取消等待——task 抛 OCE，run 继续跑完、entry 齐全（§4.11 / 23 附八）。</summary>
+    [Fact]
+    public async Task Run_ct_cancels_only_the_wait()
+    {
+        var (loop, port, _, facts) = TestLoop.Create(models: SlowPort());
+        port.Faux.SetResponses(Reply(new string('c', 60)));   // 约 600ms
+
+        using var cts = new CancellationTokenSource();
+        var runTask = loop.RunAsync(new UserTrigger("hi"), cts.Token);
+
+        await WaitUntil(() => loop.State.Status.Phase == AgentPhase.Streaming);
+        cts.Cancel();
+
+        var finished = await Task.WhenAny(runTask, Task.Delay(TimeSpan.FromSeconds(2)));
+        Assert.Same(runTask, finished);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => runTask);
+
+        // 等待被取消了，run 仍在后台收尾：等它空闲后 entry 两条都在
+        var idle = loop.WaitForIdleAsync(CancellationToken.None);
+        Assert.Same(idle, await Task.WhenAny(idle, Task.Delay(TimeSpan.FromSeconds(5))));
+        await idle;
+
+        var entries = MessageEntries(facts);
+        Assert.Equal(2, entries.Length);
+        Assert.Equal("user", entries[0].Message.Role);
+        Assert.Equal("assistant", entries[1].Message.Role);
+        Assert.Equal(AgentPhase.Idle, loop.State.Status.Phase);
+        Assert.Contains(loop.State.Messages.OfType<AssistantMessage>(), m => m.StopReason == StopReason.Stop);
+    }
+
+    /// <summary>T20：run 中再调 <c>RunAsync</c> → 排队（等单 runner 锁），两个都完成，第二个在第一个结束之后开始（§4.11 重入）。</summary>
+    [Fact]
+    public async Task Second_Run_queues_behind_the_first()
+    {
+        var (loop, port, events, _) = TestLoop.Create();
+        port.Faux.SetResponses(new[] { Reply("first")[0], Reply("second")[0] });
+        var got = new List<AgentSessionEvent>();
+        using var _ = events.Subscribe(got.Add, kinds: null);
+
+        var first = loop.RunAsync(new UserTrigger("one"), CancellationToken.None);
+        var second = loop.RunAsync(new UserTrigger("two"), CancellationToken.None);
+
+        var results = await Task.WhenAll(first, second);
+        events.Drain();
+
+        Assert.Equal(RunStatus.Completed, results[0].Status);
+        Assert.Equal(RunStatus.Completed, results[1].Status);
+        Assert.Equal("first", results[0].FinalText);
+        Assert.Equal("second", results[1].FinalText);
+
+        var lifecycle = got
+            .Where(e => e.Kind == AgentSessionEventKind.RunStarted || e.Kind == AgentSessionEventKind.RunEnded)
+            .Select(e => (e.Kind, e.Seq))
+            .ToArray();
+        Assert.Equal(
+            new[]
+            {
+                AgentSessionEventKind.RunStarted, AgentSessionEventKind.RunEnded,
+                AgentSessionEventKind.RunStarted, AgentSessionEventKind.RunEnded,
+            },
+            lifecycle.Select(e => e.Kind));
+        Assert.True(lifecycle[2].Seq > lifecycle[1].Seq, "第二个 RunStarted 必须晚于第一个 RunEnded");
+    }
+
+    /// <summary>T：<c>WaitForIdleAsync</c> 查全五项——只有队列积压（没有 run）时 <c>IsIdle</c> 为 false，不许返回（spec §4.8）。</summary>
+    [Fact]
+    public async Task WaitForIdle_does_not_return_while_a_queued_message_is_pending()
+    {
+        var (loop, port, _, _) = TestLoop.Create();
+        var policy = new QueuePolicy();
+        loop.State.SetQueueState(policy, 1);   // Phase 是 Idle，但排了一句没消费 → IsIdle = false
+
+        var waitTask = loop.WaitForIdleAsync(CancellationToken.None);
+        var early = await Task.WhenAny(waitTask, Task.Delay(100));
+        Assert.NotSame(waitTask, early);       // 不许因为"没有 run"就返回
+
+        // 队列清空后下一次 run 收尾会叫醒等待者 → 复查五项 → 真的空闲 → 返回
+        loop.State.SetQueueState(policy, 0);
+        port.Faux.SetResponses(Reply("ok"));
+        await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+
+        var finished = await Task.WhenAny(waitTask, Task.Delay(TimeSpan.FromSeconds(2)));
+        Assert.Same(waitTask, finished);
+        await waitTask;
+        Assert.True(loop.State.Status.IsIdle);
+    }
+
+    /// <summary>§4.11 关闭：<c>BeginClosing</c> 之后 <c>RunAsync</c> 抛 <c>InvalidOperationException</c>、队列拒收（<c>Rejected</c>）。</summary>
+    [Fact]
+    public async Task BeginClosing_rejects_new_runs_and_enqueues()
+    {
+        var (loop, port, _, _) = TestLoop.Create();
+        port.Faux.SetResponses(Reply("never"));
+
+        loop.BeginClosing();
+        loop.BeginClosing();   // 幂等
+
+        Assert.False(loop.Queue.Accepting);
+        Assert.Equal(EnqueueDisposition.Rejected, loop.Queue.Enqueue(new UserTrigger("late"), QueueSlot.Steer));
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => loop.RunAsync(new UserTrigger("hi"), CancellationToken.None));
+        Assert.Equal(0, port.Faux.State.CallCount);   // ① 就拒了，没到模型请求
+    }
+
+    /// <summary>R3：<c>QuiesceAsync</c> = ① 标 closing → ② abort 当前 run → ②′ 等门排空（带超时）；不拆件、超时不抛。</summary>
+    [Fact]
+    public async Task Quiesce_closes_aborts_and_releases_the_gate()
+    {
+        var (loop, port, _, _) = TestLoop.Create(models: SlowPort());
+        port.Faux.SetResponses(Reply(new string('q', 200)));
+
+        var runTask = loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        await WaitUntil(() => loop.State.Status.Phase != AgentPhase.Idle);
+
+        var sw = Stopwatch.StartNew();
+        var quiesce = loop.QuiesceAsync();
+        var finished = await Task.WhenAny(quiesce, Task.Delay(TimeSpan.FromSeconds(3)));
+        Assert.Same(quiesce, finished);   // 门真的排空了（不是等到 5 秒超时）
+        await quiesce;
+        sw.Stop();
+
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(2), $"Quiesce 花了 {sw.ElapsedMilliseconds}ms");
+        Assert.False(loop.Queue.Accepting);   // ① closing
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => loop.RunAsync(new UserTrigger("late"), CancellationToken.None));
+        Assert.Equal(RunStatus.Aborted, (await runTask).Status);   // ② abort
+    }
+
     // —— 帮手 ——
+
+    /// <summary>等一个条件成立（轮询）；超时抛 <see cref="TimeoutException"/>，让"没等到"变成失败而不是挂住。</summary>
+    private static async Task WaitUntil(Func<bool> condition, int timeoutMs = 5000)
+    {
+        var sw = Stopwatch.StartNew();
+        while (!condition())
+        {
+            if (sw.ElapsedMilliseconds > timeoutMs)
+                throw new TimeoutException($"条件在 {timeoutMs}ms 内没有成立");
+            await Task.Delay(2);
+        }
+    }
 
     /// <summary>慢速 Faux 端口：每块 1 个字符、每秒 100 块 → 流式持续几百毫秒，够轮询抓 partial / 稳定进入 Streaming。</summary>
     private static FauxModelPort SlowPort()

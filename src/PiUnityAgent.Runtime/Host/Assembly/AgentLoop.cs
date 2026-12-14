@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -22,8 +23,8 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 //
 // P5.4 起它真的会跑：RunAsync 的九步是 spec §4.2（顺序即契约），RunResult 的算法是 §4.6.1。
 // 事件与状态接线（§4.6 的 7 种事件、Phase 迁移、流式 partial、DroppedEventCount）在 ⑥ / ⑧ 与 EmitAsync 里；
-// AbortAsync / WaitForIdleAsync（§4.7 / §4.8）、队列消费与 PendingAtEnd（§4.6.1 末行）还没接，
-// 各处的注释写明"哪一步留给了谁"。
+// 控制面（§4.7 AbortAsync、§4.8 WaitForIdleAsync、§4.11 ct 只取消等待、§4.9 的 BeginClosing / QuiesceAsync）在
+// RunAsync 外层与文件下半；队列消费与 PendingAtEnd（§4.6.1 末行）还没接，注释写明"哪一步留给了谁"。
 
 /// <summary>智能体循环：一个会话的运行件（<c>18</c> §二 第 ⑤ 步；spec §4.2 的九步）。</summary>
 /// <remarks>
@@ -35,6 +36,10 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 /// <para><b>线程：所有状态写入都在 loop 线程</b>。单 runner 锁（<see cref="_gate"/>）保证同一时刻只有一个 run，
 /// 而 <see cref="SessionState"/> 的 setter 是"读—改—写"三步、不是原子操作——所以本类<b>只能在拿到门之后</b>碰它们，
 /// 这也是下面每个 <c>State.Xxx(...)</c> 都在 try 块里的原因，不是随手缩进。</para>
+/// <para><b>控制面有三个入口，规则各不相同</b>（spec §4.7 / §4.8 / §4.11）：
+/// <see cref="AbortAsync"/> <b>不接 ct、不持门</b>（门在正在跑的 run 手里，等它就是死锁）；
+/// <see cref="WaitForIdleAsync"/> 查全五项、它的 ct 只取消等待；
+/// <see cref="RunAsync"/> 的 ct 也<b>只取消等待</b>——能停 run 的只有 <see cref="AbortAsync"/>。</para>
 /// <para><b>七个依赖只存引用</b>：<see cref="ContextAssembler"/> / <see cref="ToolRegistry"/> / <c>guards</c> /
 /// <see cref="IPiUnityHost"/> 本段一个都不解引用（P5.5 才有工具与传输）；<paramref name="models"/> 可为 <c>null</c>
 /// ——那时 ④ 抛（spec §7.5 的 fail-closed）。</para>
@@ -52,8 +57,18 @@ internal sealed class AgentLoop : IDisposable
     private IPiUnityHost? _host;
     private EventDispatcher? _dispatcher;
     private IModelPort? _models;
-    private bool _closing;
+    private volatile bool _closing;
     private bool _disposed;
+
+    /// <summary>当前活跃的 run（§4.7 ① 的快照对象）或 <c>null</c>。写：loop 线程（持门，并在放门之前清）；读：<see cref="AbortAsync"/>（任意线程）。</summary>
+    private ActiveRun? _activeRun;
+
+    /// <summary>空闲信号（§4.8）：会话进入空闲时完成，<see cref="WaitForIdleAsync"/> 等它。</summary>
+    /// <remarks>
+    /// <para><b>只在"已完成"时换新</b>（<see cref="EnsureIdleSignal"/>）：未完成的那一颗要留给已经在等的人——换了他们永远醒不来。</para>
+    /// <para>写用 <see cref="Interlocked"/> / <see cref="Volatile"/>：写者是 loop 线程（run 起止）与等待者（换新），读侧是任意线程。</para>
+    /// </remarks>
+    private TaskCompletionSource<bool> _idle = NewIdleSignal();
 
     /// <summary>装配：只存引用（<paramref name="models"/> 可为 <c>null</c> = 没有模型来源）。</summary>
     /// <param name="facts">事实底座（索引 + 落盘）。</param>
@@ -102,12 +117,13 @@ internal sealed class AgentLoop : IDisposable
     internal SessionState State { get; }
 
     /// <summary>两条待消费队列：steer / followUp（spec §4.3）。</summary>
-    /// <remarks><b>本段不消费也不清空</b>：队列消费与 <c>PendingAtEnd</c> 是同一件事（§4.6.1 末行），还没接。</remarks>
+    /// <remarks><b>本段不消费也不清空</b>：队列消费与 <c>PendingAtEnd</c> 是同一件事（§4.6.1 末行），还没接。
+    /// 关闭后拒收入队由 <see cref="BeginClosing"/> 置 <see cref="TriggerQueue.Accepting"/> = <c>false</c>。</remarks>
     internal TriggerQueue Queue { get; }
 
     /// <summary>跑一次 run：投影 → <c>Core.AgentLoop.RunAsync</c> → <c>RunResult</c>（spec §4.2 的九步）。</summary>
     /// <param name="trigger">这次 run 的起因；<c>null</c> 当场抛。</param>
-    /// <param name="ct">只取消<b>等门</b>（§4.11）：能停 run 的只有 <c>AbortAsync</c>，不是这个 token。</param>
+    /// <param name="ct">只取消<b>等门与等结果</b>（§4.11）：能停 run 的只有 <see cref="AbortAsync"/>，不是这个 token。</param>
     /// <returns>这次 run 的结局（<c>FinalText</c> / <c>Status</c> / <c>Usage</c> / <c>PendingAtEnd</c>）。</returns>
     /// <remarks>
     /// <para><b>closing 时抛，不返回 <c>Rejected</c></b>（spec §7.2）：<c>RunStatus</c> 只有 Completed / Aborted / Failed，
@@ -116,265 +132,470 @@ internal sealed class AgentLoop : IDisposable
     /// run 手里。于是"读到 <c>_closing == false</c> → 等门 → 关闸 → 拿到门"是一个真实窗口。只在 ① 判一次的话，排队的
     /// 第二个 run 会在 abort 之后、flush / dispose 期间开跑，而那时 <see cref="SessionFacts"/> 已经 Dispose（<c>_store</c>
     /// 置 null），append 静默变成纯内存。</para>
+    /// <para><b>为什么要拆出 <see cref="RunCoreAsync"/></b>：<paramref name="ct"/> 只能取消"等结果"这个 await——
+    /// 同一个方法里 await 自己是不可能的，所以 ③–⑨ 交给一个独立的 task，外层用 <see cref="WaitOrCancelAsync{T}"/>
+    /// 和 ct 赛跑；ct 赢了只让调用方拿到 <see cref="OperationCanceledException"/>，那个 task 照样跑完并放门。</para>
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="trigger"/> 为 <c>null</c>。</exception>
     /// <exception cref="InvalidOperationException">会话正在关闭（① 或 ②′）；或没有可解析的模型（④）。</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="ct"/> 取消了等门或等结果（run 不会被取消）。</exception>
     internal async Task<RunResult> RunAsync(IAgentTrigger trigger, CancellationToken ct)
     {
         // ① 守卫（顺序按 §4.2）：closing 早失败——此时还没占门，直接抛不会让后来者多等一个来回。
         if (_closing) throw new InvalidOperationException("session is closing");
         if (trigger is null) throw new ArgumentNullException(nameof(trigger));
 
-        // ② 等单 runner 锁。ct 的作用到此为止（§4.11）——它取消的是"排队"，不是这次 run。
+        // ② 等单 runner 锁。ct 的第一段作用到此为止（§4.11）：它取消的是"排队"，不是这次 run。
         await _gate.WaitAsync(ct).ConfigureAwait(false);
 
+        // ②′ 拿门后重判（spec §7.9 / §4.2）：关闸可能发生在"等门"期间。还没进 RunCoreAsync，所以手动还门再抛。
+        if (_closing)
+        {
+            _gate.Release();
+            throw new InvalidOperationException("session is closing");
+        }
+
+        // ③–⑨ 交给 RunCoreAsync（它持门、并在自己的 finally 里放门）。这里只负责"等结果"（ct 的第二段作用）。
+        var runTask = RunCoreAsync(trigger);
+        return await WaitOrCancelAsync(runTask, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>run 的本体：③–⑨，持门直到放门（spec §4.2）。<b>不接 ct</b>——能停它的只有 <see cref="AbortAsync"/>。</summary>
+    /// <remarks>所有异常（④ 的模型解析、emit 的落盘失败若没被接住）都从这个 task 的终态出去；门在 finally 里必放。</remarks>
+    private async Task<RunResult> RunCoreAsync(IAgentTrigger trigger)
+    {
         try
         {
-            // ②′ 拿门后重判（spec §7.9 / §4.2）：关闸可能发生在"等门"期间。
-            if (_closing) throw new InvalidOperationException("session is closing");
-
             var facts = _facts!;
             var options = _options!;
             var dispatcher = _dispatcher!;
 
-            // ③ 本次 run 的取消源。本段没有任何东西会取消它（AbortAsync 归 §4.7），所以它不是"能中止的 run"，
-            //    而是"④–⑧ 拿到的 token 从第一天起就是本次 run 的"——不能拿调用方的 ct：ct 只取消等门（§4.11），
-            //    把它当 signal 传下去等于给调用方一个它不该有的 abort 权。
-            using var run = new CancellationTokenSource();
-
-            // ④ 取模型（§7.5 的 fail-closed）：没有端口、或端口解析不出，就都不跑——编一个内置默认模型比抛更糟，
-            //    它会让"没配模型"看起来能跑。
-            //    ★ §7.5 的第三条「options.Model.Default == null 也抛」不在这里硬判：null 的含义是"用默认"（§4.10），
-            //      而"默认是哪个"只有端口实现答得出来（P5.5 的 ModelCatalog 读 settings）。硬判会把 P5.5 的
-            //      "没指定就用全局默认"这条路永久堵死；而 P5.4 的生产路径**没有端口**，第一条已经让它一路抛。
-            var model = _models?.Resolve(options.Model?.Default)
-                ?? throw new InvalidOperationException(
-                    "没有可用的模型：IModelPort 为 null 或解析不出（spec §7.5 的 fail-closed）");
-
-            // ⑤ 投影：当前分支 → 模型看得到的消息 + 状态旁路（§4.5）。纯函数，不认识 store，诊断由这里落账。
-            var projection = Projector.Project(facts.Index.Path, options.ThinkingLevel);
-
-            foreach (var kind in projection.SkippedKinds)
-            {
-                // 不带正文（23 附六 的脱敏口径）：诊断包是给作者看的，而 entry 正文可能是玩家对话。
-                facts.ReportDiagnostic("投影跳过 " + kind + "：本阶段没有该 kind 的正文（spec §4.5）");
-            }
-
-            // system 一律给一条，空串也给（31 发现 2 / 20 §11.3）：provider 侧"没有 system"与"system 是空串"
-            // 是两种请求形状，后者才是 mod 说"我没有人设"时该发的那个。
-            var system = new SystemMessage
-            {
-                Content = MessageContent.From(options.SystemPrompt ?? string.Empty),
-                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-            };
-
-            var published = new List<Message>(projection.Messages.Count + 1) { system };
-            published.AddRange(projection.Messages);
-
-            // ★ 三个动作的次序与所有权（这是本方法的硬约束，不是风格）：
-            //   ① ResetTurns / SetPartial(null)：SessionState 的 setter 是「读—改—写」，不是原子操作——
-            //      只有写者全在 loop 线程才安全，本方法就是那个写者（SessionState 的 remarks 已把这条约束写给调用方）。
-            //   ② PublishMessages 接管入参引用：交出去之后一个元素都不许再改，所以下面给 Core 的是另一份副本。
-            //   ③ 先发布、后开跑：prompt 是第一条消息时，UI 在 run 期间看到的 Messages 也必须已经有 system（§4.2 ⑤）。
-            //   顺序也有出处：ResetTurns 在投影之后（投影不是一轮模型请求，不该占掉 1）、RunStarted 之前（订阅者读到的
-            //   TurnIndex 必须属于新 run）。
-            State.SetPartial(null);
-            State.ResetTurns();
-            State.PublishMessages(published);
-
-            var context = new CoreAgent.AgentContext
-            {
-                // 另拷一份：Core 会往它里面加 prompt / assistant 消息，而 published 已是 State 的 COW 快照。
-                Messages = new List<Message>(published),
-                Tools = null,   // 本阶段无工具（P5.5）：ToolLoadout 因此不会插工具声明消息
-            };
-
-            // Status 的模型三件套 + 档位（§4.4 #12 / #13 / #21 / #14）。档位取投影的旁路——P5.4 没有
-            // thinking_level_change 的生产者，两者相同；但写法按最终形状写，P5.6 接了压缩才不会漏。
-            State.SetModel(model.Id, model.Provider, model.ContextWindow);
-            State.SetThinkingLevel(projection.ThinkingLevel);
-
-            // ⑥ RunStarted{Trigger, Slot=Direct} → PhaseChanged(Idle→Thinking)（§4.6 的第一行）。先发事件再迁移：
-            //    订阅者在 RunStarted 回调里读到的还是"开始之前"的 Idle，紧接着的 PhaseChanged 才宣告 Thinking。
-            dispatcher.Publish(
-                AgentSessionEventKind.RunStarted,
-                new RunStartedPayload { Trigger = trigger, Slot = QueueSlot.Direct });
-            State.SetPhase(AgentPhase.Thinking);
-
-            // ⑦ 调 Core 的循环。prompts 只调一次 ToMessages()（D-275）：调两次会让一条 prompt 变成两条消息。
-            var prompts = trigger.ToMessages();
-
-            var config = new CoreAgent.AgentLoopConfig
-            {
-                Model = model,
-                // 我们的投影已经是 LLM 形（20 §6.7：custom_message 直接出 UserMessage），不需要再转一层。
-                ConvertToLlm = messages => Task.FromResult(messages),
-                ToolExecution = ToolExecutionMode.Sequential,   // 17 §二之四：先定死，本阶段没有工具
-                StreamOptions = new SimpleStreamOptions
-                {
-                    SessionId = facts.SessionId,          // Ai 的服务端续接要它
-                    Reasoning = projection.ThinkingLevel,  // 映射后的档位（§4.2 的表）
-                },
-            };
-
-            AssistantMessage? lastAssistant = null;
-            var usage = new Usage();
-            Exception? failure = null;
-
-            // emit：Core 的节拍 → spec §4.6 的事件表（TurnStart / MessageUpdate / MessageEnd / TurnEnd）。
-            // 这个委托里抛出的任何异常（最要紧的是 AppendAsync 的落盘失败）都由下面 RunAsync 的 catch 接住，
-            // 变成 RunResult.Failed —— 不逃出 RunAsync（§4.6「emit 抛了怎么办」）。
-            async Task EmitAsync(CoreAgent.AgentEvent @event)
-            {
-                switch (@event)
-                {
-                    // RunStarted / RunEnded 不来自 Core（在 ⑥ / ⑧ 发）；AgentStart / AgentEnd 不映射（Core 的内部节拍）；
-                    // ToolExecution* 归 P5.5；MessageStart 不发事件（它也不是流式开始的判据）。
-
-                    case CoreAgent.AgentEvent.TurnStart:
-                        // TurnIndex 每次 TurnStart +1（§4.4 #4）；载荷读回同一个值（与 AgentStatus.TurnIndex 同义）。
-                        State.BeginTurn();
-                        dispatcher.Publish(
-                            AgentSessionEventKind.TurnStarted,
-                            new TurnStartedPayload
-                            {
-                                TurnIndex = State.Status.TurnIndex,
-                                // ModelRef 是 (Provider, ModelId) 的值记录，不是 Model 对象本身（§4.6）。
-                                Model = new ModelRef(model.Provider, model.Id),
-                            });
-                        break;
-
-                    // 属性模式顺带挡住 Message 为 null 的坏数据（模式不匹配，不抛）。
-                    case CoreAgent.AgentEvent.MessageUpdate { Message: { } update }:
-                        // 只有 delta 才进入 Streaming（§4.4）：MessageStart 不算——初始 prompt 也会 MessageStart。
-                        // SetPhase 对同值是空操作（不发事件、不换引用），所以 PhaseChanged 只在第一条 delta 上发一次。
-                        State.SetPartial(update);
-                        State.SetPhase(AgentPhase.Streaming);
-                        break;
-
-                    case CoreAgent.AgentEvent.MessageEnd { Message: { } message }:
-                    {
-                        // ① COW 发布：UI 立刻看得见这条定稿消息（§7.3：①② 的顺序不能反，先让 UI 看到再落盘）。
-                        State.AppendMessage(message);
-
-                        // ② 落盘拿 id。★ 一律 CancellationToken.None（§7.10）：AppendAsync 开头就 ThrowIfCancellationRequested，
-                        //    传 run 的 token 会让已经定稿的消息在写盘前抛出——"停在一个干净的地方"就变成"停在半条消息上"。
-                        var entry = await facts.AppendAsync(new MessageEntry { Message = message }, CancellationToken.None)
-                            .ConfigureAwait(false);
-
-                        // ③ 两个事件都在落盘之后发：MessageId / EntryId 都要用盖过章的 entry.Id（§7.3），
-                        //    且 MessageEnded 严格早于 EntryAppended（21 §五 的 Seq 连续性）。
-                        //    角色规则（Fix round 1 的控制裁决）：User / Assistant / ToolResult → MessageEnded + EntryAppended；
-                        //    SystemMessage → **只发 EntryAppended**（文件里确实多了一条）、不发 MessageEnded——
-                        //    MessageRole 的四档（User / Assistant / ToolResult / Custom）里没有 System，DTO 表达不了，不编造映射。
-                        var role = RoleOf(message);
-                        if (role.HasValue)
-                        {
-                            dispatcher.Publish(
-                                AgentSessionEventKind.MessageEnded,
-                                new MessageEndedPayload
-                                {
-                                    MessageId = entry.Id,
-                                    Role = role.Value,
-                                    // 有无工具调用只对 assistant 有意义；其余消息恒 false（§4.6）。
-                                    HasToolCalls = message is AssistantMessage assistant
-                                        && assistant.Content.OfType<ToolCall>().Any(),
-                                });
-                        }
-
-                        dispatcher.Publish(
-                            AgentSessionEventKind.EntryAppended,
-                            new EntrySummary
-                            {
-                                EntryId = entry.Id,
-                                Kind = EntryKind.Message,
-                                TimestampUtcTicks = entry.TimestampUtcTicks,
-                            });
-
-                        // ④ 定稿之后半成品清空（§4.6 的 MessageEnd 四步）。放在发事件之后：订阅者读 partial 时它还是这条。
-                        State.SetPartial(null);
-
-                        // 本 run 的用量与"最后一条 assistant"都从这条流上取（而不是取 RunAsync 的返回值）：
-                        // 循环中途抛时没有返回值，而 RunResult 仍然要给出一份用量与一个终态。
-                        if (message is AssistantMessage assistantMessage)
-                        {
-                            lastAssistant = assistantMessage;
-                            usage = usage with
-                            {
-                                // 只累加 §4.6.1 点名的三个字段：RunResult 是"这次 run 花了多少"的口径，不是会话总账
-                                // （总账在 SessionState.AddUsage，那是另一件事）。
-                                Input = usage.Input + assistantMessage.Usage.Input,
-                                Output = usage.Output + assistantMessage.Usage.Output,
-                                TotalTokens = usage.TotalTokens + assistantMessage.Usage.TotalTokens,
-                            };
-                        }
-                        break;
-                    }
-
-                    case CoreAgent.AgentEvent.TurnEnd { Message: { } turnMessage }:
-                        // 会话总账（跨 run 累加）；本 run 的 RunResult.Usage 已在 assistant 的 MessageEnd 上累过，不在这里重复。
-                        State.AddUsage(turnMessage.Usage);
-
-                        // 先发 TurnEnded 再回 Thinking（§4.4：Streaming 的出口是 TurnEnd），与 ⑧ 的 RunEnded → Idle 同序。
-                        dispatcher.Publish(
-                            AgentSessionEventKind.TurnEnded,
-                            new TurnEndedPayload
-                            {
-                                TurnIndex = State.Status.TurnIndex,
-                                Usage = turnMessage.Usage,
-                                // ToWire 是 Ai 的公开扩展方法：载荷里是字符串，不是枚举（§4.6）。
-                                StopReason = turnMessage.StopReason.ToWire(),
-                            });
-                        State.SetPhase(AgentPhase.Thinking);
-                        break;
-                }
-            }
+            // ③ 本次 run 的活跃句柄（§4.2 ③ / §4.7）：AbortAsync 快照它、Cancel 它的 CTS、等它收口。
+            //    不能拿调用方的 ct 当 signal（§4.11）：ct 只取消等待，传下去等于给调用方一个它不该有的 abort 权。
+            var active = new ActiveRun();
+            Volatile.Write(ref _activeRun, active);
+            var runToken = active.Token;
 
             try
             {
-                await CoreAgent.AgentLoop
-                    .RunAsync(prompts, context, config, EmitAsync, run.Token, _models!.Stream)
-                    .ConfigureAwait(false);
+                // ④ 取模型（§7.5 的 fail-closed）：没有端口、或端口解析不出，就都不跑——编一个内置默认模型比抛更糟，
+                //    它会让"没配模型"看起来能跑。
+                //    ★ §7.5 的第三条「options.Model.Default == null 也抛」不在这里硬判：null 的含义是"用默认"（§4.10），
+                //      而"默认是哪个"只有端口实现答得出来（P5.5 的 ModelCatalog 读 settings）。硬判会把 P5.5 的
+                //      "没指定就用全局默认"这条路永久堵死；而 P5.4 的生产路径**没有端口**，第一条已经让它一路抛。
+                var model = _models?.Resolve(options.Model?.Default)
+                    ?? throw new InvalidOperationException(
+                        "没有可用的模型：IModelPort 为 null 或解析不出（spec §7.5 的 fail-closed）");
+
+                // ⑤ 投影：当前分支 → 模型看得到的消息 + 状态旁路（§4.5）。纯函数，不认识 store，诊断由这里落账。
+                var projection = Projector.Project(facts.Index.Path, options.ThinkingLevel);
+
+                foreach (var kind in projection.SkippedKinds)
+                {
+                    // 不带正文（23 附六 的脱敏口径）：诊断包是给作者看的，而 entry 正文可能是玩家对话。
+                    facts.ReportDiagnostic("投影跳过 " + kind + "：本阶段没有该 kind 的正文（spec §4.5）");
+                }
+
+                // system 一律给一条，空串也给（31 发现 2 / 20 §11.3）：provider 侧"没有 system"与"system 是空串"
+                // 是两种请求形状，后者才是 mod 说"我没有人设"时该发的那个。
+                var system = new SystemMessage
+                {
+                    Content = MessageContent.From(options.SystemPrompt ?? string.Empty),
+                    Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                };
+
+                var published = new List<Message>(projection.Messages.Count + 1) { system };
+                published.AddRange(projection.Messages);
+
+                // ★ 三个动作的次序与所有权（这是本方法的硬约束，不是风格）：
+                //   ① ResetTurns / SetPartial(null)：SessionState 的 setter 是「读—改—写」，不是原子操作——
+                //      只有写者全在 loop 线程才安全，本方法就是那个写者（SessionState 的 remarks 已把这条约束写给调用方）。
+                //   ② PublishMessages 接管入参引用：交出去之后一个元素都不许再改，所以下面给 Core 的是另一份副本。
+                //   ③ 先发布、后开跑：prompt 是第一条消息时，UI 在 run 期间看到的 Messages 也必须已经有 system（§4.2 ⑤）。
+                //   顺序也有出处：ResetTurns 在投影之后（投影不是一轮模型请求，不该占掉 1）、RunStarted 之前（订阅者读到的
+                //   TurnIndex 必须属于新 run）。
+                State.SetPartial(null);
+                State.ResetTurns();
+                State.PublishMessages(published);
+
+                var context = new CoreAgent.AgentContext
+                {
+                    // 另拷一份：Core 会往它里面加 prompt / assistant 消息，而 published 已是 State 的 COW 快照。
+                    Messages = new List<Message>(published),
+                    Tools = null,   // 本阶段无工具（P5.5）：ToolLoadout 因此不会插工具声明消息
+                };
+
+                // Status 的模型三件套 + 档位（§4.4 #12 / #13 / #21 / #14）。档位取投影的旁路——P5.4 没有
+                // thinking_level_change 的生产者，两者相同；但写法按最终形状写，P5.6 接了压缩才不会漏。
+                State.SetModel(model.Id, model.Provider, model.ContextWindow);
+                State.SetThinkingLevel(projection.ThinkingLevel);
+
+                // ⑥ RunStarted{Trigger, Slot=Direct} → PhaseChanged(Idle→Thinking)（§4.6 的第一行）。先发事件再迁移：
+                //    订阅者在 RunStarted 回调里读到的还是"开始之前"的 Idle，紧接着的 PhaseChanged 才宣告 Thinking。
+                //    ★ 在进入非空闲之前把空闲信号备成"未完成"的那一颗（§4.8 / EnsureIdleSignal 的 remarks）：
+                //      等的人要么看见 Idle 直接返回，要么看见 Thinking 后拿到的一定是新的那一颗。
+                _ = EnsureIdleSignal();
+                dispatcher.Publish(
+                    AgentSessionEventKind.RunStarted,
+                    new RunStartedPayload { Trigger = trigger, Slot = QueueSlot.Direct });
+                State.SetPhase(AgentPhase.Thinking);
+
+                // ⑦ 调 Core 的循环。prompts 只调一次 ToMessages()（D-275）：调两次会让一条 prompt 变成两条消息。
+                var prompts = trigger.ToMessages();
+
+                var config = new CoreAgent.AgentLoopConfig
+                {
+                    Model = model,
+                    // 我们的投影已经是 LLM 形（20 §6.7：custom_message 直接出 UserMessage），不需要再转一层。
+                    ConvertToLlm = messages => Task.FromResult(messages),
+                    ToolExecution = ToolExecutionMode.Sequential,   // 17 §二之四：先定死，本阶段没有工具
+                    StreamOptions = new SimpleStreamOptions
+                    {
+                        SessionId = facts.SessionId,          // Ai 的服务端续接要它
+                        Reasoning = projection.ThinkingLevel,  // 映射后的档位（§4.2 的表）
+                    },
+                };
+
+                AssistantMessage? lastAssistant = null;
+                var usage = new Usage();
+                Exception? failure = null;
+
+                // emit：Core 的节拍 → spec §4.6 的事件表（TurnStart / MessageUpdate / MessageEnd / TurnEnd）。
+                // 这个委托里抛出的任何异常（最要紧的是 AppendAsync 的落盘失败）都由下面 RunAsync 的 catch 接住，
+                // 变成 RunResult.Failed —— 不逃出 RunAsync（§4.6「emit 抛了怎么办」）。
+                async Task EmitAsync(CoreAgent.AgentEvent @event)
+                {
+                    switch (@event)
+                    {
+                        // RunStarted / RunEnded 不来自 Core（在 ⑥ / ⑧ 发）；AgentStart / AgentEnd 不映射（Core 的内部节拍）；
+                        // ToolExecution* 归 P5.5；MessageStart 不发事件（它也不是流式开始的判据）。
+
+                        case CoreAgent.AgentEvent.TurnStart:
+                            // TurnIndex 每次 TurnStart +1（§4.4 #4）；载荷读回同一个值（与 AgentStatus.TurnIndex 同义）。
+                            State.BeginTurn();
+                            dispatcher.Publish(
+                                AgentSessionEventKind.TurnStarted,
+                                new TurnStartedPayload
+                                {
+                                    TurnIndex = State.Status.TurnIndex,
+                                    // ModelRef 是 (Provider, ModelId) 的值记录，不是 Model 对象本身（§4.6）。
+                                    Model = new ModelRef(model.Provider, model.Id),
+                                });
+                            break;
+
+                        // 属性模式顺带挡住 Message 为 null 的坏数据（模式不匹配，不抛）。
+                        case CoreAgent.AgentEvent.MessageUpdate { Message: { } update }:
+                            // 只有 delta 才进入 Streaming（§4.4）：MessageStart 不算——初始 prompt 也会 MessageStart。
+                            // SetPhase 对同值是空操作（不发事件、不换引用），所以 PhaseChanged 只在第一条 delta 上发一次。
+                            State.SetPartial(update);
+                            State.SetPhase(AgentPhase.Streaming);
+                            break;
+
+                        case CoreAgent.AgentEvent.MessageEnd { Message: { } message }:
+                        {
+                            // ① COW 发布：UI 立刻看得见这条定稿消息（§7.3：①② 的顺序不能反，先让 UI 看到再落盘）。
+                            State.AppendMessage(message);
+
+                            // ② 落盘拿 id。★ 一律 CancellationToken.None（§7.10）：AppendAsync 开头就 ThrowIfCancellationRequested，
+                            //    传 run 的 token 会让已经定稿的消息在写盘前抛出——"停在一个干净的地方"就变成"停在半条消息上"。
+                            var entry = await facts.AppendAsync(new MessageEntry { Message = message }, CancellationToken.None)
+                                .ConfigureAwait(false);
+
+                            // ③ 两个事件都在落盘之后发：MessageId / EntryId 都要用盖过章的 entry.Id（§7.3），
+                            //    且 MessageEnded 严格早于 EntryAppended（21 §五 的 Seq 连续性）。
+                            //    角色规则（Fix round 1 的控制裁决）：User / Assistant / ToolResult → MessageEnded + EntryAppended；
+                            //    SystemMessage → **只发 EntryAppended**（文件里确实多了一条）、不发 MessageEnded——
+                            //    MessageRole 的四档（User / Assistant / ToolResult / Custom）里没有 System，DTO 表达不了，不编造映射。
+                            var role = RoleOf(message);
+                            if (role.HasValue)
+                            {
+                                dispatcher.Publish(
+                                    AgentSessionEventKind.MessageEnded,
+                                    new MessageEndedPayload
+                                    {
+                                        MessageId = entry.Id,
+                                        Role = role.Value,
+                                        // 有无工具调用只对 assistant 有意义；其余消息恒 false（§4.6）。
+                                        HasToolCalls = message is AssistantMessage assistant
+                                            && assistant.Content.OfType<ToolCall>().Any(),
+                                    });
+                            }
+
+                            dispatcher.Publish(
+                                AgentSessionEventKind.EntryAppended,
+                                new EntrySummary
+                                {
+                                    EntryId = entry.Id,
+                                    Kind = EntryKind.Message,
+                                    TimestampUtcTicks = entry.TimestampUtcTicks,
+                                });
+
+                            // ④ 定稿之后半成品清空（§4.6 的 MessageEnd 四步）。放在发事件之后：订阅者读 partial 时它还是这条。
+                            State.SetPartial(null);
+
+                            // 本 run 的用量与"最后一条 assistant"都从这条流上取（而不是取 RunAsync 的返回值）：
+                            // 循环中途抛时没有返回值，而 RunResult 仍然要给出一份用量与一个终态。
+                            if (message is AssistantMessage assistantMessage)
+                            {
+                                lastAssistant = assistantMessage;
+                                usage = usage with
+                                {
+                                    // 只累加 §4.6.1 点名的三个字段：RunResult 是"这次 run 花了多少"的口径，不是会话总账
+                                    // （总账在 SessionState.AddUsage，那是另一件事）。
+                                    Input = usage.Input + assistantMessage.Usage.Input,
+                                    Output = usage.Output + assistantMessage.Usage.Output,
+                                    TotalTokens = usage.TotalTokens + assistantMessage.Usage.TotalTokens,
+                                };
+                            }
+                            break;
+                        }
+
+                        case CoreAgent.AgentEvent.TurnEnd { Message: { } turnMessage }:
+                            // 会话总账（跨 run 累加）；本 run 的 RunResult.Usage 已在 assistant 的 MessageEnd 上累过，不在这里重复。
+                            State.AddUsage(turnMessage.Usage);
+
+                            // 先发 TurnEnded 再回 Thinking（§4.4：Streaming 的出口是 TurnEnd），与 ⑧ 的 RunEnded → Idle 同序。
+                            dispatcher.Publish(
+                                AgentSessionEventKind.TurnEnded,
+                                new TurnEndedPayload
+                                {
+                                    TurnIndex = State.Status.TurnIndex,
+                                    Usage = turnMessage.Usage,
+                                    // ToWire 是 Ai 的公开扩展方法：载荷里是字符串，不是枚举（§4.6）。
+                                    StopReason = turnMessage.StopReason.ToWire(),
+                                });
+                            State.SetPhase(AgentPhase.Thinking);
+                            break;
+                    }
+                }
+
+                try
+                {
+                    await CoreAgent.AgentLoop
+                        .RunAsync(prompts, context, config, EmitAsync, runToken, _models!.Stream)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception error)
+                {
+                    // 不吞、也不重新抛（§4.6）：RunResult 就是"这次 run 怎么了"的报告载体；重新抛会让调用方
+                    // 拿不到已经累出来的 Usage 与终态。真正的异常文本进 LastError。
+                    failure = error;
+                }
+
+                // ⑧ 收尾：算 RunResult（§4.6.1 的三档）→ 发 RunEnded → Phase→Idle → 同步丢弃计数。
+                //    清队列 + PendingAtEnd 归 §4.6.1 的末行——本段**不**清队列：清了却报空，等于把排队的句子静默丢掉。
+                //    清 partial 放在这里兜底：正常路径在 MessageEnd 的 ④ 已清（SetPartial 幂等，重复清无害）；
+                //    assistant 落盘抛错时 ④ 走不到，不在这里清就会留下"Phase=Idle 但 Partial 非 null"（违反 T23）。
+                State.SetPartial(null);
+
+                var status =
+                    runToken.IsCancellationRequested || lastAssistant?.StopReason == StopReason.Aborted ? RunStatus.Aborted
+                    : lastAssistant?.StopReason == StopReason.Error || failure is not null ? RunStatus.Failed
+                    : RunStatus.Completed;
+
+                // Failed 取 assistant 的 ErrorMessage，没有就取异常消息；Aborted 不覆盖上一次的 LastError（abort 不是错误）。
+                if (status == RunStatus.Failed) State.SetError(lastAssistant?.ErrorMessage ?? failure?.Message);
+
+                State.SetLastUsedModel(model.Id);
+
+                var result = new RunResult(status, FinalText(lastAssistant), usage, Array.Empty<QueuedTrigger>());
+                dispatcher.Publish(AgentSessionEventKind.RunEnded, result);
+                State.SetPhase(AgentPhase.Idle);
+
+                // DroppedEventCount 在离散点同步（§4.4 #27）：run 收尾是"这一轮事件都发完了"的时刻。
+                // 放在 Phase→Idle 之后读，才把最后一次 PhaseChanged 可能带来的丢弃也数进去。
+                State.SetDroppedEventCount((int)dispatcher.DroppedCount);
+
+                // ⑨ 返回。PendingAtEnd 本段恒空（队列消费还没接）。
+                return result;
             }
-            catch (Exception error)
+            finally
             {
-                // 不吞、也不重新抛（§4.6）：RunResult 就是"这次 run 怎么了"的报告载体；重新抛会让调用方
-                // 拿不到已经累出来的 Usage 与终态。真正的异常文本进 LastError。
-                failure = error;
+                // ③ 的收尾：摘 _activeRun → Dispose CTS → 完成收口信号 → 叫醒空闲等待者。
+                // 放在放门之前：AbortAsync 的"等一次收口"等到这里为止，此时 run 的状态与事件都已收完。
+                FinishActiveRun(active);
             }
-
-            // ⑧ 收尾：算 RunResult（§4.6.1 的三档）→ 发 RunEnded → Phase→Idle → 同步丢弃计数。
-            //    清队列 + PendingAtEnd 归 §4.6.1 的末行——本段**不**清队列：清了却报空，等于把排队的句子静默丢掉。
-            //    清 partial 放在这里兜底：正常路径在 MessageEnd 的 ④ 已清（SetPartial 幂等，重复清无害）；
-            //    assistant 落盘抛错时 ④ 走不到，不在这里清就会留下"Phase=Idle 但 Partial 非 null"（违反 T23）。
-            State.SetPartial(null);
-
-            var status =
-                run.IsCancellationRequested || lastAssistant?.StopReason == StopReason.Aborted ? RunStatus.Aborted
-                : lastAssistant?.StopReason == StopReason.Error || failure is not null ? RunStatus.Failed
-                : RunStatus.Completed;
-
-            // Failed 取 assistant 的 ErrorMessage，没有就取异常消息；Aborted 不覆盖上一次的 LastError（abort 不是错误）。
-            if (status == RunStatus.Failed) State.SetError(lastAssistant?.ErrorMessage ?? failure?.Message);
-
-            State.SetLastUsedModel(model.Id);
-
-            var result = new RunResult(status, FinalText(lastAssistant), usage, Array.Empty<QueuedTrigger>());
-            dispatcher.Publish(AgentSessionEventKind.RunEnded, result);
-            State.SetPhase(AgentPhase.Idle);
-
-            // DroppedEventCount 在离散点同步（§4.4 #27）：run 收尾是"这一轮事件都发完了"的时刻。
-            // 放在 Phase→Idle 之后读，才把最后一次 PhaseChanged 可能带来的丢弃也数进去。
-            State.SetDroppedEventCount((int)dispatcher.DroppedCount);
-
-            // ⑨ 返回。PendingAtEnd 本段恒空（队列消费还没接）。
-            return result;
         }
         finally
         {
-            // 放门：**唯一一次** Release，且只有真拿到门才会执行到这里（WaitAsync 抛时还没进 try）。
+            // 放门：**唯一一次** Release，且只有真拿到门才会执行到这里。
             // ④–⑦ 里任何一处抛——包括 emit 的落盘失败——都从这里走：门漏一次，这个会话此后再也跑不动。
             _gate.Release();
+        }
+    }
+
+    /// <summary>③ 的收尾：摘 <c>_activeRun</c> → Dispose CTS → 完成收口信号 → 叫醒空闲等待者。</summary>
+    /// <remarks>
+    /// <para><b>顺序不可换</b>：先摘再 Dispose CTS——<see cref="AbortAsync"/> 的快照若发生在摘之前，它的 <c>Cancel()</c>
+    /// 可能撞上已 Dispose 的 CTS，那由 <see cref="AbortAsync"/> 捕 <see cref="ObjectDisposedException"/> 兜住
+    /// （<c>Core.Agent.Abort</c> 同款竞态）。</para>
+    /// <para><b>用 CAS 摘、不用赋值</b>：只有"还是自己"才清——一次迟到的清理不许盖掉下一个 run 的句柄。</para>
+    /// <para>调用链保证此时持门（单 runner），所以不会有下一个 run 与本收尾并行。</para>
+    /// </remarks>
+    private void FinishActiveRun(ActiveRun run)
+    {
+        Interlocked.CompareExchange(ref _activeRun, null, run);
+        run.Cancellation.Dispose();
+        run.Completion.TrySetResult(true);
+
+        // 收尾走完（或 ④ 就抛了、根本没开跑）：无论哪种，叫醒空闲等待者重查五项（§4.8）。
+        SignalIdle();
+    }
+
+    /// <summary>中止当前 run 并等一次收口（spec §4.7 / <c>23</c> 附六）。<b>不接 ct、不持门</b>。</summary>
+    /// <param name="reason">为什么 abort（<c>23</c> §六）。P5.4 没有按 reason 分流的行为，只为签名完整与后续阶段留位。</param>
+    /// <returns>报告：有没有停到 run、等了多久；compaction / retry / 未决写在 P5.4 恒 <c>false</c> / <c>0</c> / <c>null</c>。</returns>
+    /// <remarks>
+    /// <para><b>不持门</b>：门在正在跑的 run 手里——在这里等门就是死锁（与 §4.9 ①② 必须在 ②′ 之前同一个道理）。</para>
+    /// <para><b>不接 ct</b>：abort 是收口动作，不能让调用方取消收口（<c>23</c> 附六 / §4.7）。</para>
+    /// <para><b>没有活跃 run 不抛</b>：<c>StoppedRun = false</c> 立即返回（§4.7 ①）——abort 一个已经收场的 run
+    /// 是合法竞态，不是错误。</para>
+    /// </remarks>
+    internal async Task<AbortResult> AbortAsync(AbortReason reason = AbortReason.Caller)
+    {
+        _ = reason;   // P5.4 无按 reason 分流的行为（签名留给 23 §六 的四档）
+
+        // ① 快照当前 run；没有 → 立即返回（不抛）。
+        var active = Volatile.Read(ref _activeRun);
+        if (active is null)
+            return new AbortResult(false, false, false, 0, 0, null);
+
+        var started = Stopwatch.GetTimestamp();
+
+        // ② 取消它的 CTS（一把抓：P5.4 只有 run，没有 compaction / retry）。
+        //    快照与 Cancel 之间 run 可能恰好收尾并 Dispose 了 CTS——ObjectDisposedException = 已经没什么可中止的，
+        //    吞掉（Core.Agent.Abort 捕的就是这一个）。
+        try
+        {
+            active.Cancellation.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        // ③ 等一次收口：run 完成或 AbortTimeout 先到，不无限等；超时也继续往下（§4.7 ③）。
+        //    AbortTimeout 只能取默认值（§7.6：AgentSessionOptions 里没有 PiSettings，读不到 mod 配的那份）。
+        var timeout = new HealthPolicy().AbortTimeout;
+        using (var delayCts = new CancellationTokenSource())
+        {
+            var delay = Task.Delay(timeout, delayCts.Token);
+            var winner = await Task.WhenAny(active.Completion.Task, delay).ConfigureAwait(false);
+            if (!ReferenceEquals(winner, delay)) delayCts.Cancel();   // run 先收口：把计时器撤了
+        }
+
+        var waitedMs = (long)((Stopwatch.GetTimestamp() - started) * 1000.0 / Stopwatch.Frequency);
+
+        // ④ 报告：P5.4 没有 compaction / retry / 写工具 → 后三样恒 false / 0 / null（§4.7）。
+        return new AbortResult(true, false, false, 0, waitedMs, null);
+    }
+
+    /// <summary>等会话真的空闲（五项，spec §4.8）；<paramref name="ct"/> 只取消等待，不碰 run（§4.11）。</summary>
+    /// <remarks>
+    /// <para><b>查全五项</b>：判据是 <see cref="AgentStatus.IsIdle"/>（<c>Phase == Idle</c> + <c>!IsCompacting</c> +
+    /// <c>!IsRetrying</c> + <c>PendingMessageCount == 0</c> + <c>UnresolvedQuarantineCount == 0</c>）。
+    /// <b>不能只等"没有 run"</b>：空闲时入队一条 steer 会让 <c>IsIdle</c> 变 false，而它要等下一次 run 才被消费。</para>
+    /// <para><b>信号形状</b>：一颗 <see cref="TaskCompletionSource{TResult}"/>；进入非空闲前保证它是"未完成"的
+    /// （<see cref="EnsureIdleSignal"/>），run 收尾时完成它（<see cref="SignalIdle"/>）。
+    /// 被叫醒后<b>重查</b> <c>IsIdle</c>——完成与换新之间可能刚好错过一次，所以拿完信号再查一次（double-check）。</para>
+    /// </remarks>
+    internal async Task WaitForIdleAsync(CancellationToken ct)
+    {
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (State.Status.IsIdle) return;
+
+            var signal = EnsureIdleSignal();
+
+            // 拿信号与读状态之间 run 可能刚好收尾（完成信号并换了一颗新的）：再查一次，别把那次唤醒丢了。
+            if (State.Status.IsIdle) return;
+
+            await WaitOrCancelAsync(signal.Task, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>关闸（spec §4.11 关闭 / §4.9 ①）：此后 <c>RunAsync</c> 抛 <c>InvalidOperationException</c>、<c>Enqueue*</c> 返回 <c>Rejected</c>。</summary>
+    /// <remarks>
+    /// <para><b>幂等</b>（重复调不抛）。<b>不持门</b>：门在正在跑的 run 手里——拿不到也不该拿。</para>
+    /// <para>因为不持门，<c>RunAsync</c> 拿门后必须重判一次 <c>_closing</c>（②′，§7.9）：否则"读到 false → 等门 → 关闸 → 拿到门"的
+    /// 窗口里，排队的第二个 run 会在 abort 之后、flush / dispose 期间开跑。</para>
+    /// </remarks>
+    internal void BeginClosing()
+    {
+        _closing = true;
+        Queue.Accepting = false;
+    }
+
+    /// <summary>关闭收口：① 标 closing → ② abort 当前 run → ②′ 等门排空（带 <c>AbortTimeout</c>，超时不无限等）。</summary>
+    /// <remarks>
+    /// <para><b>为什么在 <c>AgentLoop</c> 里</b>（R3）：<see cref="_gate"/> 是私有字段，<c>AgentSession.DisposeAsync</c> 够不到；
+    /// 把关闭三段 ①→②→②′ 合成一个方法，执行的才是"拥有门的那一方"。Task 10 的 <c>DisposeAsync</c> 以它为第一步，
+    /// 接着做 ③ flush → ④ 拆件。</para>
+    /// <para><b>不拆任何东西、超时不抛</b>：等不到门（run 没在期限内收口）就继续往下——"关不掉比关不干净更糟"（<c>23</c> 附二 / §4.9）。
+    /// 排队的第二个 run 若先抢到门，会在自己的 ②′ 重判 <c>_closing</c> → 抛 → 放门（§4.2 ②′）。</para>
+    /// </remarks>
+    internal async Task QuiesceAsync()
+    {
+        // ① 标 closing、拒收（不持门）。
+        BeginClosing();
+
+        // ② abort 当前 run + 等一次收口（不持门；内部带 AbortTimeout）。
+        await AbortAsync(AbortReason.SessionClosing).ConfigureAwait(false);
+
+        // ②′ 等门排空：带超时（② 超时了 run 还活着、门还在它手里，这里无超时就是死锁）。
+        var acquired = await _gate.WaitAsync(new HealthPolicy().AbortTimeout).ConfigureAwait(false);
+        if (acquired) _gate.Release();
+    }
+
+    /// <summary>取当前未完成的空闲信号；已是完成态（上一轮 idle 发过的）就换一颗新的。</summary>
+    /// <remarks>多个等待者并发时 CAS 只换一次——输家重读，大家拿到同一颗未完成的信号。
+    /// 只在 <see cref="_idle"/> 上做 CAS/Volatile：写者是 loop 线程与等待者，读侧任意线程。</remarks>
+    private TaskCompletionSource<bool> EnsureIdleSignal()
+    {
+        while (true)
+        {
+            var current = Volatile.Read(ref _idle);
+            if (!current.Task.IsCompleted) return current;
+
+            var fresh = NewIdleSignal();
+            if (ReferenceEquals(Interlocked.CompareExchange(ref _idle, fresh, current), current)) return fresh;
+        }
+    }
+
+    /// <summary>叫醒空闲等待者重查五项（run 收尾时调）。</summary>
+    /// <remarks>对已完成或已经换新的信号都是安全的：<c>TrySetResult</c> 是幂等的，返回 <c>false</c> 就代表那颗已经完成了。</remarks>
+    private void SignalIdle() => Volatile.Read(ref _idle).TrySetResult(true);
+
+    private static TaskCompletionSource<bool> NewIdleSignal()
+        => new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>等 <paramref name="task"/> 完成，或 <paramref name="ct"/> 取消——<b>只取消等待，不取消 task</b>（§4.11）。</summary>
+    /// <remarks>
+    /// <para><c>Task.WaitAsync</c> 是 .NET 6+（D-278 家族，netstandard2.1 没有），手写成 <c>Task.WhenAny(task, ctTcs.Task)</c>：
+    /// <c>ctTcs</c> 由 <c>ct.Register</c> 完成，<c>using</c> 里注销（不注销的话回调会一直挂在那颗 token 源上）。</para>
+    /// <para>ct 赢时给 <paramref name="task"/> 挂一个只观察异常的续体：调用方走了，后台 run 的失败不该变成
+    /// <c>UnobservedTaskException</c>。</para>
+    /// </remarks>
+    private static async Task<T> WaitOrCancelAsync<T>(Task<T> task, CancellationToken ct)
+    {
+        if (task.IsCompleted || !ct.CanBeCanceled) return await task.ConfigureAwait(false);
+
+        var ctTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using (ct.Register(state => ((TaskCompletionSource<bool>)state!).TrySetResult(true), ctTcs))
+        {
+            var winner = await Task.WhenAny(task, ctTcs.Task).ConfigureAwait(false);
+            if (!ReferenceEquals(winner, task))
+            {
+                _ = task.ContinueWith(
+                    completed => { _ = completed.Exception; },
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+
+                throw new OperationCanceledException("等待已取消（run 继续在后台跑，spec §4.11）", ct);
+            }
+
+            return await task.ConfigureAwait(false);
         }
     }
 
@@ -403,7 +624,7 @@ internal sealed class AgentLoop : IDisposable
     /// 先拆门会让收尾抛 <see cref="ObjectDisposedException"/>——门没有非托管资源，不拆不会漏。</para>
     /// <para><b>置 <c>_closing</c></b>：拆完之后的 loop 是一个"指向空"的对象，此时 <c>RunAsync</c> 必须明确拒绝
     /// （<c>InvalidOperationException</c>），而不是在 ⑤ 上 <c>NullReferenceException</c>。规范的五步
-    /// （<c>DisposeAsync</c> 先标 closing、再 abort、再等门）归 §4.9。</para>
+    /// （<c>DisposeAsync</c> 先标 closing、再 abort、再等门）归 §4.9，其中 ①②②′ 是 <see cref="QuiesceAsync"/>。</para>
     /// </remarks>
     public void Dispose()
     {
@@ -419,5 +640,26 @@ internal sealed class AgentLoop : IDisposable
         _host = null;
         _dispatcher = null;
         _models = null;
+    }
+
+    /// <summary>一次 run 的活跃句柄（spec §4.2 ③ / §4.7）：取消源 + 收口信号。</summary>
+    /// <remarks>形状参照 <c>Core.Agent</c> 的 <c>ActiveRun</c>：同一个问题（一个 run 的 CTS + 完成信号），那边已验证过。
+    /// 只在 <see cref="_gate"/> 内创建与收尾；<see cref="AbortAsync"/> 从任意线程读它。</remarks>
+    private sealed class ActiveRun
+    {
+        internal ActiveRun()
+        {
+            Token = Cancellation.Token;
+        }
+
+        /// <summary>本次 run 的取消源（<see cref="AbortAsync"/> 的 <c>Cancel()</c> 打在这上面）。</summary>
+        internal CancellationTokenSource Cancellation { get; } = new CancellationTokenSource();
+
+        /// <summary>本次 run 的 token（创建时缓存一次：收尾 Dispose 之后不再碰 CTS）。</summary>
+        internal CancellationToken Token { get; }
+
+        /// <summary>收口信号：run 收尾（含 CTS Dispose）后完成；<see cref="AbortAsync"/> 等它（带超时）。</summary>
+        internal TaskCompletionSource<bool> Completion { get; } =
+            new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 }
