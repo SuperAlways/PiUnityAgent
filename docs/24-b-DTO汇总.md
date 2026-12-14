@@ -1,6 +1,7 @@
 # 24-b · DTO 汇总：被 55 行签名引用的全部类型（2026-12-13）
 
-> **状态**：**v1.5（2026-12-13，P5.1 开工前）**。**v1.5 改动**：§4.4 的标题与正文按 **D-280** 拆开——"8 个实现面类型 = 6 接口 + 2 record"，"mod 实现面 = 7 个"。原写"这 8 个是 mod 实现的"把 record 也算成了实现面。**v1.4（2026-12-13，P5.0 收口）**。**v1.4 改动**：§4.1 的 `SessionInfoEntry` 裁决按 **D-268⑦** 回改——原写"state-only 不带 `ParentId`"（D-241），现为"继承 `SessionEntry` + `ParentId` 可空恒 null + 投影按 `EntryKind` 跳过"，`TODO` #40 关账；§三 的"净变化 27→29"补时代注（D-267① 后是 31）。原状态行：**v1.3（2026-12-13，A6 收口；v1.2 补 `ResourceErrorCount`=int 与 `ToolInfo`=11 字段；v1.3 改 `ITool`=8 成员并澄清"8 个实现面"）**。本文是 `24` 的第二次交付——`24-a`（骨架表：名字 / 签名 / 面 / 层 / 形态 / 委托目标）+ **本文 `24-b`**（被签名引用的类型的形状）。
+> **状态**：**v1.6（2026-12-14，P5.2 开工前）**。**v1.6 改动**：§4.1 的 `SessionInfoEntry` 把「`ParentId` 可空**恒 null**」改成「可空，**实现写当前 leaf**」，`Path` 与投影都按 `EntryKind.SessionInfo` 跳过（**D-282**）——恒 null 会让它是末条时 `leafId` 落在它身上、`Path` 只剩自己，**改名后重开游戏历史全丢**。另：§三 的 `TODO` #40 行同步。
+> **v1.5（2026-12-13，P5.1 开工前）**。**v1.5 改动**：§4.4 的标题与正文按 **D-280** 拆开——"8 个实现面类型 = 6 接口 + 2 record"，"mod 实现面 = 7 个"。原写"这 8 个是 mod 实现的"把 record 也算成了实现面。**v1.4（2026-12-13，P5.0 收口）**。**v1.4 改动**：§4.1 的 `SessionInfoEntry` 裁决按 **D-268⑦** 回改——原写"state-only 不带 `ParentId`"（D-241），现为"继承 `SessionEntry` + `ParentId` 可空恒 null + 投影按 `EntryKind` 跳过"，`TODO` #40 关账；§三 的"净变化 27→29"补时代注（D-267① 后是 31）。原状态行：**v1.3（2026-12-13，A6 收口；v1.2 补 `ResourceErrorCount`=int 与 `ToolInfo`=11 字段；v1.3 改 `ITool`=8 成员并澄清"8 个实现面"）**。本文是 `24` 的第二次交付——`24-a`（骨架表：名字 / 签名 / 面 / 层 / 形态 / 委托目标）+ **本文 `24-b`**（被签名引用的类型的形状）。
 > **性质**：**冻结**。P5 实现期照抄本文；本文写错的字段就是代码里写错的字段。
 > **上游**：`19`（附录 A 的类型定义）、`20`（11 种 entry）、`21`（24 种事件）、`23`（运行期类型）、`24` §八（待补清单）、`35`（扩展形状）、`36`（R16–R18 的 5 个类型）、`29` §七（`IResourceSource`）。
 > **本文不改 `Core`、不改 `Ai`、不改 55 个对外成员、不改 24 种事件、不改 11 种 entry 类型。** 它只做三件事：**抄**（形状已定的逐字抄）、**裁**（同名不同形的裁决）、**挂**（零形状的判"该不该现在定"）。
@@ -368,7 +369,7 @@ public sealed record AgentStatus
 | 6 | `ModelChange` | `ModelChangeEntry` | `required string Provider` / `required string ModelId` |
 | 7 | `Usage` | `UsageEntry` | `required string Kind` / `required string Provider` / `required string Model` / `required Usage Usage` / `string? Note` |
 | 8 | `Label` | `LabelEntry` | `required string TargetId` / `string? Label` |
-| 9 | `SessionInfo` | `SessionInfoEntry` | `string? Name`（**v1.4 修正**：§4.1 末尾的 D-241 裁决已被 **D-268⑦** 取代——`SessionInfoEntry : SessionEntry`，`ParentId` 可空恒 null，投影按 `EntryKind.SessionInfo` 跳过。实际形状见 `EntryKinds.cs`） |
+| 9 | `SessionInfo` | `SessionInfoEntry` | `string? Name`（**v1.6 修正**：D-241 已被 **D-268⑦** 取代——`SessionInfoEntry : SessionEntry`；`ParentId` **可空、实现写当前 leaf**，`Path` 与投影**都按 `EntryKind.SessionInfo` 跳过**（**D-282**）。实际形状见 `EntryKinds.cs`） |
 | 10 | `Custom` | `CustomEntry` | `required string CustomType` / `JsonNode? Data` |
 | 11 | `ContextEdit` | `ContextEditEntry` | `required string TargetId` / `ContextEditReplacement? Replacement`（`{ required JsonNode Content }`） |
 
@@ -582,7 +583,7 @@ public enum RetryKind { ModelRequest, Compaction, BranchSummary }
 | 3 | ~~`AgentStatus.ResourceErrorCount`（int）是不是第 30 个漏抄字段~~ ✅ **已收口（D-267）**：算，类型 `int`，**存值 31** | — |
 | 4 | `EntryKind` 枚举顺序：`19`（按用途分组）vs `20` §4（按 pi 顺序） | 只影响可读性，不影响语义 |
 | 5 | `CompactionStartedPayload` 的第一个字段：`21` 写 `Reason` 但没给类型，本文按 `CompactionMode` 定 | 若 `21` 本意是别的枚举，要改 |
-| 6 | ~~`SessionInfoEntry` 的 `ParentId`~~ ✅ **已收口（D-268⑦）**：继承 `SessionEntry` + `ParentId` 可空恒 null + 投影按 `EntryKind` 跳过；`TODO` #40 关账 | — |
+| 6 | ~~`SessionInfoEntry` 的 `ParentId`~~ ✅ **已收口（D-268⑦ + D-282）**：继承 `SessionEntry` + `ParentId` **可空、实现写当前 leaf** + `Path`/投影按 `EntryKind` 跳过；`TODO` #40 关账 | — |
 | 7 | ~~§六 的五处新漂移怎么收（尤其第 2 条会改 54）~~ ✅ **第 2 条已收口（D-266 → 55）**；其余四条已在 A10 / `38` 处理 | — |
 | 8 | `MessageRole`（§4.2.1）与 `Ai.Types` 四类消息的关系——**另立一套**（本文）还是**复用 `Ai` 的判别方式** | 只影响实现选择，不影响契约 |
 

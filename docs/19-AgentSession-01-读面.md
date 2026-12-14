@@ -1,6 +1,7 @@
 # 19 · AgentSession 对外面：38 项读 + 角色接口划分（2026-11-29）
 
-> **状态**：**v5.38**。**v5.38 改动**：B.6.1 的 `SessionInfoEntry` 补时代注——D-268⑦ 推翻"不带 `ParentId`"，改为继承 + `ParentId` 可空恒 null + 投影跳过。
+> **状态**：**v5.39**。**v5.39 改动（P5.2 开工前）**：B.6.1 的 `SessionInfoEntry` **把「`ParentId` 恒 null」改成「可空，实现写当前 leaf，`Path` 跳过」**——恒 null 会让它是末条时 `leafId` 落在它身上、`Path` 只剩自己，**改名后重开游戏历史全丢**（**D-282**）。
+> **v5.38 改动**：B.6.1 的 `SessionInfoEntry` 补时代注——D-268⑦ 推翻「不带 `ParentId`」，改为继承 + 投影跳过。
 > **v5.37**。读面逐条重审完成；附录 A 角色接口（5 使用面 + 6 实现面 + 76 完整映射）；**附录 B 逐面定稿 A~I 全部完成（9 面收口）**。**对外成员 `Read 23 + Control 23 + Admin 9 = 55`**。
 > **v5.36 改动（2026-12-13，D-266，收口 `TODO` #43）**：**`RunToolAsync` 从 B.6.6 的 `IToolCatalogRead` 移到 A.4 的 Control 面「工具集」组**——它执行工具、可能写世界，按面的判据（Read = 不改任何状态）它不能留在 Read。**对外成员 54 → 55**（`Control 22 → 23`，自造 9 → 10）。**这是 A1 之后第一次改 54。**
 > **v5.35 改动（2026-12-13，A8/A9/A10 / `38`）**：① **§四 `AgentStatus.SessionKey` 的"A9 待判"注释改为已收口**（D-256，业务键是 `string`）；② **B.6.6 `RunToolAsync` 的返回类型 `ToolResult` → `AgentToolResult`**（D-263）；③ A.4a 的 `IAgentTrigger` 定义未动（`21` / `27` 的"零定义"待定已标为过期）。
@@ -1395,7 +1396,7 @@ WorldId（存档）          ← pi 没有：一个进程一个工作目录
 | pi | 处置 | 说明 |
 |---|---|---|
 | `sessionId` | 留 | 语义不变 |
-| `sessionName` | 留，**改存储形态** | 改成 **继承 `SessionEntry` 但 `ParentId` 恒 null、不参与会话树**（投影按 `EntryKind.SessionInfo` 跳过，**D-268⑦**）。pi 的 `session_info` 带 `parentId`，会让"改名"变成一个树节点、污染 `navigateTree`——"不参与树"这条要留，但**不必**因此不继承（不继承会让它跌出"11 种 entry"，而 11 是契约数）。**（v5.38 修正：原写"state-only，不带 `ParentId`"，D-268⑦ 推翻了"不继承"那一半；见 `24-b` §4.1 末。）** |
+| `sessionName` | 留，**改存储形态** | 改成 **继承 `SessionEntry`，但 `Path`（leaf→root）与投影都按 `EntryKind.SessionInfo` 跳过它**（**D-268⑦** / **D-282**）。pi 的 `session_info` 带 `parentId`，会让"改名"变成一个树节点、污染 `navigateTree`——"不参与树"这条要留，做法是**在 `Path` 与投影里按 kind 跳过**；**不继承**会让它跌出"11 种 entry"（11 是契约数），而**把 `ParentId` 置 null** 会让它是末条时 `leafId` 落在它身上、`Path` 只剩自己，**改名后重开游戏历史全丢**。所以 `ParentId` **写当前 leaf**。**（v5.39 修正：v5.38 写的"恒 null"是转述过强——D-268⑦ 只说"可空"；见 `24-b` §4.1 末。）** |
 | `sessionFile` | 改 | 路径结构变（按存档隔离 + 按 key 命名）；**保留懒创建** |
 | — | 增 `SessionKey` | 业务键，`GetOrCreateSessionAsync` 的入参 |
 | — | 增 `WorldId` | 存档隔离；**契约要求：同一存档每次启动返回同一值** |
