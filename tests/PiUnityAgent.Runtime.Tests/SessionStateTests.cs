@@ -309,6 +309,48 @@ public sealed class SessionStateTests
         Assert.Empty(state.Messages);              // partial 不进定稿列表
     }
 
+    // Fix round 1/5：SessionState 有两个写者——loop 线程（SetPhase / BeginTurn / AddUsage …）与主线程（入队后刷
+    // SetQueueState，AgentLoop.Enqueue）。每个 setter 都是「读旧快照 → with → 写回」；不加锁时两线程各持一份旧快照各自
+    // 写回，后写者的旧字段会盖掉先写者的新值（丢更新，例如 UI 看见 Phase 从 Thinking 退回 Idle）。
+    // 注意：单核调度下两个线程可能没有真正重叠，这条并发用例可能存活（与 Task 1 的并发测试同一条已知局限）；
+    // 多核上未加锁版本几乎必红。断言不许削弱。
+    [Fact]
+    public async Task Concurrent_setters_do_not_lose_each_others_fields()
+    {
+        var (state, _) = NewState();
+        var policy = new QueuePolicy();
+        const int rounds = 2000;
+
+        // 线程 A 只写「模型 + 错误」两个字段（跨 2000 轮反复重写，保证不是一次性写入）。
+        var threadA = Task.Run(() =>
+        {
+            for (var i = 0; i < rounds; i++)
+            {
+                state.SetLastUsedModel("model-a");
+                state.SetError("e");
+            }
+        });
+
+        // 线程 B 只写「队列 + 阶段」两组字段（每轮都 Thinking → Idle 两次真实迁移）。
+        var threadB = Task.Run(() =>
+        {
+            for (var i = 0; i < rounds; i++)
+            {
+                state.SetQueueState(policy, 1);
+                state.SetPhase(AgentPhase.Thinking);
+                state.SetPhase(AgentPhase.Idle);
+            }
+        });
+
+        await Task.WhenAll(threadA, threadB);
+
+        var status = state.Status;
+        Assert.Equal("model-a", status.LastUsedModel);      // A 写的字段没被 B 的旧快照盖掉
+        Assert.Equal("e", status.LastError);
+        Assert.Equal(1, status.PendingMessageCount);        // B 写的字段没被 A 的旧快照盖掉
+        Assert.Equal(policy, status.QueuePolicy);
+    }
+
     private static (SessionState State, EventDispatcher Events) NewState()
     {
         var events = new EventDispatcher(Key);

@@ -15,9 +15,12 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 /// （UI 线程可能正握着上一帧拿到的那份在遍历）；<see cref="Status"/> 是缓存——只在离散变化点重建，
 /// getter 里不 <c>new</c>（UI 每帧读，<c>19</c> §四「发布频率：只在离散事件上换引用，不在 delta 上更新」）；
 /// <c>_partial</c> 是单引用——流式的每一帧都换，读者只取最新一份。</para>
-/// <para><b>单写者是 loop 线程</b>（<c>19</c> §六：<c>Messages</c> 的写者只有后台 loop 这一条执行流），
-/// 所以写侧不需要 CAS 循环，只靠 <see cref="Volatile"/> 的发布语义让读线程看见完整对象；
-/// 读侧可能是主线程（UI）或任意订阅者，一律 <c>Volatile.Read</c>。</para>
+/// <para><b>多写者：loop 线程 + 主线程</b>（<c>19</c> §六：steer / followUp 由主线程入队——<c>AgentLoop.Enqueue</c> 会刷
+/// <c>SetQueueState</c>；loop 线程同时在推 Phase / Turn / Usage）。每个 setter 的「读旧快照 — <c>with</c> — 写回」整段在
+/// <see cref="_gate"/> 里串行化：两线程各持一份旧快照各自写回时，后写者的旧字段会盖掉先写者的新值（丢更新）。
+/// 锁只包写入，<see cref="SetPhase"/> 的 <c>PhaseChanged</c> 在锁外发（不持锁回调订阅者）。</para>
+/// <para><b>getter 不加锁</b>：读出来的是不可变快照（record / 数组 / <see cref="Usage"/> 都是换引用、发布后不再变），
+/// 只靠 <see cref="Volatile.Read"/> 的发布语义让读线程看见完整对象；读侧可能是主线程（UI）或任意订阅者。</para>
 /// <para><b>本类不碰 entries、不碰队列</b>（spec §4.4 的分工表）：它只存"跑起来之后变了什么"，
 /// 落盘归 <c>SessionFacts</c>、排队归 <c>TriggerQueue</c>。</para>
 /// <para><b>spec §4.4 的 32 行里本阶段只有 13 行有生产者</b>，其余恒为 0 / null / false——
@@ -27,7 +30,10 @@ internal sealed class SessionState
 {
     private readonly EventDispatcher _events;
 
-    /// <summary>COW 的消息快照。写侧只有 loop 线程，读侧任意。</summary>
+    /// <summary>写侧串行化（Fix round 1/5）：setter 的读-改-写整段进这把锁——写者是 loop 线程与主线程（入队刷状态）两条执行流。</summary>
+    private readonly object _gate = new object();
+
+    /// <summary>COW 的消息快照。写侧串行化（见 setter 的锁），读侧任意。</summary>
     private IReadOnlyList<Message> _messages = Array.Empty<Message>();
 
     /// <summary>流式的半成品；null = 没在流式。</summary>
@@ -67,25 +73,32 @@ internal sealed class SessionState
     /// <remarks>
     /// <para><b>先换引用再发事件</b>：订阅者在回调里读 <see cref="Status"/> 时看见的必须是迁移后的阶段，
     /// 否则 UI 会在"事件到了但状态还是旧的"之间闪一帧。</para>
-    /// <para><b>为什么不带锁</b>：阶段只由 loop 线程推（spec §4.4 的三条边都在同一条执行流上），
-    /// 一次比较 + 一次写入天然原子；加锁反而把"发布"和"订阅者回调"捆进临界区。</para>
+    /// <para><b>比较与写入在锁内、发布在锁外</b>：同值早退的比较也必须在锁内（主线程入队会并发写 <c>Status</c>，
+    /// 锁外比较再写回仍可能丢更新）；<c>PhaseChanged</c> 放到锁外发——订阅者回调不持锁（回调里再碰本类不会死锁），
+    /// 且回调里读 <see cref="Status"/> 看见的已是迁移后的阶段（"先换引用再发事件"不变）。</para>
     /// <para><b>心跳跟着迁移走</b>（spec §4.4 #25）：<c>LastHeartbeatTicks</c> 记的就是"最近一次阶段变化"的时刻，
     /// 判定逻辑（多久算没心跳）归 P5.8，这里只负责写。</para>
     /// </remarks>
     internal void SetPhase(AgentPhase phase)
     {
-        var current = Volatile.Read(ref _status);
-        if (current.Phase == phase) return;      // 同值：spec §4.4 只认真实迁移
-
-        Volatile.Write(ref _status, current with
+        AgentPhase from;
+        lock (_gate)
         {
-            Phase = phase,
-            LastHeartbeatTicks = Stopwatch.GetTimestamp(),
-        });
+            var current = Volatile.Read(ref _status);
+            if (current.Phase == phase) return;      // 同值：spec §4.4 只认真实迁移（锁内比较）
 
+            from = current.Phase;
+            Volatile.Write(ref _status, current with
+            {
+                Phase = phase,
+                LastHeartbeatTicks = Stopwatch.GetTimestamp(),
+            });
+        }
+
+        // 锁外发：不持锁回调订阅者；此时 Status 已是迁移后的快照。
         _events.Publish(
             AgentSessionEventKind.PhaseChanged,
-            new PhaseChangedPayload { From = current.Phase, To = phase });
+            new PhaseChangedPayload { From = from, To = phase });
     }
 
     /// <summary>整份替换消息列表（run 开始投影完 / 压缩后重投影）。</summary>
@@ -98,7 +111,10 @@ internal sealed class SessionState
     internal void PublishMessages(IReadOnlyList<Message> messages)
     {
         if (messages is null) throw new ArgumentNullException(nameof(messages));
-        Volatile.Write(ref _messages, messages);
+        lock (_gate)
+        {
+            Volatile.Write(ref _messages, messages);
+        }
     }
 
     /// <summary>COW 追加一条定稿消息：建新数组 + 拷旧内容 + 换引用，<b>旧数组不动</b>。</summary>
@@ -112,35 +128,50 @@ internal sealed class SessionState
     {
         if (message is null) throw new ArgumentNullException(nameof(message));
 
-        var current = Volatile.Read(ref _messages);
-        var next = new Message[current.Count + 1];
-        for (var i = 0; i < current.Count; i++) next[i] = current[i];
-        next[current.Count] = message;
+        lock (_gate)
+        {
+            var current = Volatile.Read(ref _messages);
+            var next = new Message[current.Count + 1];
+            for (var i = 0; i < current.Count; i++) next[i] = current[i];
+            next[current.Count] = message;
 
-        Volatile.Write(ref _messages, next);
+            Volatile.Write(ref _messages, next);
+        }
     }
 
     /// <summary>换掉流式半成品；null = 流式结束（定稿走 <see cref="AppendMessage"/>）。</summary>
-    internal void SetPartial(Message? partial) => Volatile.Write(ref _partial, partial);
+    internal void SetPartial(Message? partial)
+    {
+        lock (_gate)
+        {
+            Volatile.Write(ref _partial, partial);
+        }
+    }
 
     /// <summary>换模型三件套（spec §4.4 #12 / #13 / #21）。</summary>
     /// <remarks>P5.4 不做解析与 clamp：传进来的就是当前生效的（解析归 P5.5）。</remarks>
     internal void SetModel(string modelName, string providerName, int contextWindow)
     {
-        var current = Volatile.Read(ref _status);
-        Volatile.Write(ref _status, current with
+        lock (_gate)
         {
-            ModelName = modelName,
-            ProviderName = providerName,
-            ContextWindow = contextWindow,
-        });
+            var current = Volatile.Read(ref _status);
+            Volatile.Write(ref _status, current with
+            {
+                ModelName = modelName,
+                ProviderName = providerName,
+                ContextWindow = contextWindow,
+            });
+        }
     }
 
     /// <summary>换思考档位（spec §4.4 #14）。</summary>
     internal void SetThinkingLevel(ThinkingLevel level)
     {
-        var current = Volatile.Read(ref _status);
-        Volatile.Write(ref _status, current with { ThinkingLevel = level });
+        lock (_gate)
+        {
+            var current = Volatile.Read(ref _status);
+            Volatile.Write(ref _status, current with { ThinkingLevel = level });
+        }
     }
 
     /// <summary>换队列快照：排空策略 + 积压条数（spec §4.4 #15 / #29）。</summary>
@@ -148,32 +179,42 @@ internal sealed class SessionState
     /// <c>AgentLoop</c> 在每次入队 / 出队 / 清空的<b>离散点</b>上各调一次，
     /// 让 <see cref="Status"/> 保持新鲜而不用每帧重算（<c>19</c> §四）。<paramref name="pendingCount"/> 由调用方报，
     /// 本类不持有队列（spec §4.4 分工：排队归 <c>TriggerQueue</c>）。
+    /// <b>可来自主线程</b>（入队后的离散点刷新，<c>AgentLoop.Enqueue</c>）——与 loop 线程的其它 setter 靠 <see cref="_gate"/> 串行化。
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="policy"/> 为 <c>null</c>。</exception>
     internal void SetQueueState(QueuePolicy policy, int pendingCount)
     {
         if (policy is null) throw new ArgumentNullException(nameof(policy));
 
-        var current = Volatile.Read(ref _status);
-        Volatile.Write(ref _status, current with
+        lock (_gate)
         {
-            QueuePolicy = policy,
-            PendingMessageCount = pendingCount,
-        });
+            var current = Volatile.Read(ref _status);
+            Volatile.Write(ref _status, current with
+            {
+                QueuePolicy = policy,
+                PendingMessageCount = pendingCount,
+            });
+        }
     }
 
     /// <summary>换"因队列满而丢弃的事件数"（spec §4.4 #27，P5.3 门票；单调只增，取 <c>EventQueue.DroppedCount</c>）。</summary>
     internal void SetDroppedEventCount(int dropped)
     {
-        var current = Volatile.Read(ref _status);
-        Volatile.Write(ref _status, current with { DroppedEventCount = dropped });
+        lock (_gate)
+        {
+            var current = Volatile.Read(ref _status);
+            Volatile.Write(ref _status, current with { DroppedEventCount = dropped });
+        }
     }
 
     /// <summary>一轮模型请求开始：<c>TurnIndex + 1</c>（spec §4.4 #4）。</summary>
     internal void BeginTurn()
     {
-        var current = Volatile.Read(ref _status);
-        Volatile.Write(ref _status, current with { TurnIndex = current.TurnIndex + 1 });
+        lock (_gate)
+        {
+            var current = Volatile.Read(ref _status);
+            Volatile.Write(ref _status, current with { TurnIndex = current.TurnIndex + 1 });
+        }
     }
 
     /// <summary>一次 run 开始：<c>TurnIndex</c> 归零——它是「本轮 run 内」的计数，不是会话累计（spec §4.4 #4）。</summary>
@@ -185,10 +226,13 @@ internal sealed class SessionState
     /// </remarks>
     internal void ResetTurns()
     {
-        var current = Volatile.Read(ref _status);
-        if (current.TurnIndex == 0) return;
+        lock (_gate)
+        {
+            var current = Volatile.Read(ref _status);
+            if (current.TurnIndex == 0) return;
 
-        Volatile.Write(ref _status, current with { TurnIndex = 0 });
+            Volatile.Write(ref _status, current with { TurnIndex = 0 });
+        }
     }
 
     /// <summary>累加一次模型响应的用量（spec §4.4 #17 的邻居：只累加，不读回、不清零）。</summary>
@@ -206,8 +250,11 @@ internal sealed class SessionState
     {
         if (usage is null) throw new ArgumentNullException(nameof(usage));
 
-        var current = Volatile.Read(ref _usage);
-        Volatile.Write(ref _usage, Sum(current, usage));
+        lock (_gate)
+        {
+            var current = Volatile.Read(ref _usage);
+            Volatile.Write(ref _usage, Sum(current, usage));
+        }
     }
 
     /// <summary>记最近一次错误（spec §4.4 #7）。<b>null / 空串都不覆盖已有值</b>。</summary>
@@ -220,19 +267,25 @@ internal sealed class SessionState
     {
         if (string.IsNullOrEmpty(error)) return;
 
-        var current = Volatile.Read(ref _status);
-        if (string.Equals(current.LastError, error, StringComparison.Ordinal)) return;
+        lock (_gate)
+        {
+            var current = Volatile.Read(ref _status);
+            if (string.Equals(current.LastError, error, StringComparison.Ordinal)) return;
 
-        Volatile.Write(ref _status, current with { LastError = error });
+            Volatile.Write(ref _status, current with { LastError = error });
+        }
     }
 
     /// <summary>记"最近一次实际跑过的模型"（spec §4.4 #17："配置 A 实际跑 B"）。</summary>
     internal void SetLastUsedModel(string? modelId)
     {
-        var current = Volatile.Read(ref _status);
-        if (string.Equals(current.LastUsedModel, modelId, StringComparison.Ordinal)) return;
+        lock (_gate)
+        {
+            var current = Volatile.Read(ref _status);
+            if (string.Equals(current.LastUsedModel, modelId, StringComparison.Ordinal)) return;
 
-        Volatile.Write(ref _status, current with { LastUsedModel = modelId });
+            Volatile.Write(ref _status, current with { LastUsedModel = modelId });
+        }
     }
 
     private static Usage Sum(Usage a, Usage b) => new Usage
