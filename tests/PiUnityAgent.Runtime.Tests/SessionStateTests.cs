@@ -1,0 +1,301 @@
+using PiUnityAgent.Ai.Types;
+using PiUnityAgent.Core.Agent;
+using PiUnityAgent.Runtime.Events;
+using PiUnityAgent.Runtime.Host.Assembly;
+using PiUnityAgent.Runtime.Types;
+
+namespace PiUnityAgent.Runtime.Tests;
+
+/// <summary><c>SessionState</c> 的断言：COW 的 <c>Messages</c> / 缓存的 <c>Status</c> / 十来个 setter（spec §4.4、<c>19</c> §四）。</summary>
+/// <remarks>
+/// <para><b>只钉本阶段有生产者的字段</b>：spec §4.4 那张 32 行的表里，其余行的生产者是 P5.5–P5.9，
+/// 本阶段它们恒为 0 / null / false——<see cref="Status_keeps_the_p5x_fields_at_their_zero_values"/>
+/// 逐行断言"还没接线"，防止某个 setter 顺手把别人的字段写脏。</para>
+/// <para><b>两条不变量</b>：① <c>Messages</c> 是 COW——换写不改旧引用（UI 线程可能还握着它）；
+/// ② <c>Status</c> 只在离散变化点换引用，getter 里不 new（UI 每帧读，<c>19</c> §四「发布频率」）。</para>
+/// <para><b>PhaseChanged 读法</b>：用 <c>Count</c> 钉"发了几条"（队列是唯一能数的地方），
+/// 再 <c>Drain</c> 出来钉 <c>From</c> / <c>To</c>。</para>
+/// </remarks>
+public sealed class SessionStateTests
+{
+    private const string Key = "sess-test";
+
+    [Fact]
+    public void Messages_starts_empty()
+    {
+        var (state, _) = NewState();
+
+        Assert.Empty(state.Messages);
+        Assert.Null(state.Partial);
+    }
+
+    [Fact]
+    public void AppendMessage_swaps_the_reference_and_old_one_is_unchanged()
+    {
+        var (state, _) = NewState();
+        var first = Say("甲");
+        var second = Say("乙");
+
+        var before = state.Messages;
+        state.AppendMessage(first);
+        var afterOne = state.Messages;
+
+        Assert.NotSame(before, afterOne);
+        Assert.Empty(before);                 // 旧引用一动不动：UI 线程可能正遍历它
+        Assert.Same(first, Assert.Single(afterOne));
+
+        state.AppendMessage(second);
+
+        Assert.NotSame(afterOne, state.Messages);
+        Assert.Single(afterOne);              // 上一次交出去的那份仍是 1 条
+        Assert.Equal(new Message[] { first, second }, state.Messages);
+    }
+
+    [Fact]
+    public void PublishMessages_replaces_the_whole_list()
+    {
+        var (state, _) = NewState();
+        var a = Say("甲");
+        var b = Say("乙");
+
+        state.AppendMessage(a);
+        state.PublishMessages(new Message[] { a, b });
+        var published = state.Messages;
+
+        Assert.Equal(2, published.Count);
+
+        state.PublishMessages(new Message[] { b });
+
+        Assert.NotSame(published, state.Messages);
+        Assert.Equal(2, published.Count);     // 整份替换：旧列表不缩短
+        Assert.Same(b, Assert.Single(state.Messages));
+    }
+
+    [Fact]
+    public void SetPhase_publishes_PhaseChanged_once_per_real_change()
+    {
+        var (state, events) = NewState();
+        var got = new List<AgentSessionEvent>();
+        using var _ = events.Subscribe(got.Add, kinds: null);
+
+        state.SetPhase(AgentPhase.Thinking);
+        state.SetPhase(AgentPhase.Thinking);       // 同值：不发事件、不换引用
+        var afterNoop = state.Status;
+
+        Assert.Equal(1, events.Count);             // 只入队了一条
+        Assert.True(afterNoop.LastHeartbeatTicks > 0);   // §4.4 #25：心跳跟着迁移走（判定归 P5.8）
+        state.SetPhase(AgentPhase.Thinking);
+        Assert.Same(afterNoop, state.Status);      // 第三次同值仍是同一份快照
+
+        state.SetPhase(AgentPhase.Streaming);
+        state.SetPhase(AgentPhase.Thinking);
+
+        Assert.Equal(3, events.Count);
+        Assert.Equal(3, events.Drain());
+        Assert.Equal(3, got.Count);
+        Assert.All(got, e =>
+        {
+            Assert.Equal(AgentSessionEventKind.PhaseChanged, e.Kind);
+            Assert.Equal(Key, e.SessionKey);
+        });
+
+        var payloads = got.Select(e => Assert.IsType<PhaseChangedPayload>(e.Payload)).ToArray();
+        Assert.Equal(
+            new[] { (AgentPhase.Idle, AgentPhase.Thinking), (AgentPhase.Thinking, AgentPhase.Streaming), (AgentPhase.Streaming, AgentPhase.Thinking) },
+            payloads.Select(p => (p.From, p.To)));
+    }
+
+    [Fact]
+    public void Status_carries_configured_values()
+    {
+        var (state, _) = NewState();
+        var policy = new QueuePolicy(QueueMode.All, QueueMode.OneAtATime);
+
+        state.SetModel("claude-sonnet-4", "anthropic", 200_000);
+        state.SetThinkingLevel(ThinkingLevel.High);
+        state.SetQueueState(policy, 3);
+        state.SetDroppedEventCount(7);
+        state.SetLastUsedModel("claude-sonnet-4-20260101");
+
+        var status = state.Status;
+
+        Assert.Equal(Key, status.SessionKey);
+        Assert.Equal("claude-sonnet-4", status.ModelName);
+        Assert.Equal("anthropic", status.ProviderName);
+        Assert.Equal(200_000, status.ContextWindow);
+        Assert.Equal(ThinkingLevel.High, status.ThinkingLevel);
+        Assert.Equal(policy, status.QueuePolicy);
+        Assert.Equal(3, status.PendingMessageCount);
+        Assert.Equal(7, status.DroppedEventCount);
+        Assert.Equal("claude-sonnet-4-20260101", status.LastUsedModel);
+
+        Assert.Same(status, state.Status);          // getter 不 new：每帧读的是同一份快照
+    }
+
+    [Fact]
+    public void Status_keeps_the_p5x_fields_at_their_zero_values()
+    {
+        var (state, _) = NewState();
+        state.SetPhase(AgentPhase.Thinking);        // 先造一次真实迁移，确保断言的是"重建后"的那份
+
+        var status = state.Status;
+
+        Assert.Equal(AgentPhase.Thinking, status.Phase);
+        Assert.False(status.IsStreaming);
+
+        Assert.Equal(0, status.WorldGeneration);              // P5.9
+        Assert.False(status.IsCompacting);                    // P5.6
+        Assert.False(status.IsRetrying);                      // P5.8
+        Assert.Equal(0, status.RetryAttempt);                 // P5.8
+        Assert.Null(status.CurrentTool);                      // P5.5
+        Assert.False(status.IsCommandRunning);                // P5.8
+        Assert.False(status.HasPendingCommandOutput);         // P5.8
+        Assert.Empty(status.ModelScope);                      // P5.5
+        Assert.False(status.AutoCompactionEnabled);           // P5.6
+        Assert.False(status.AutoRetryEnabled);                // P5.8
+        Assert.Null(status.ContextTokens);                    // P5.6
+        Assert.Null(status.ContextPercent);                   // P5.6
+        Assert.Empty(status.ActiveToolNames);                 // P5.5
+        Assert.Equal(0, status.ResourceErrorCount);           // P5.6
+        Assert.Equal(0, status.ConsecutiveFailures);          // P5.8
+        Assert.Null(status.NextRetryAtTicks);                 // P5.8
+        Assert.Equal(0, status.PendingInjectedCount);         // P5.8
+        Assert.Equal(0, status.PendingWriteCount);            // P5.8
+        Assert.Equal(0, status.UnresolvedQuarantineCount);    // P5.8
+        Assert.False(status.HasUnresolvedQuarantine);
+    }
+
+    [Fact]
+    public void IsIdle_is_true_only_when_idle_and_queue_empty()
+    {
+        var (state, _) = NewState();
+        var policy = new QueuePolicy();
+
+        Assert.True(state.Status.IsIdle);
+
+        state.SetQueueState(policy, 1);             // 排了一句没消费 → 不算空闲
+        Assert.False(state.Status.IsIdle);
+
+        state.SetQueueState(policy, 0);
+        Assert.True(state.Status.IsIdle);
+
+        state.SetPhase(AgentPhase.Thinking);        // 阶段不是 Idle → 不算空闲
+        Assert.False(state.Status.IsIdle);
+
+        state.SetPhase(AgentPhase.Idle);
+        Assert.True(state.Status.IsIdle);
+    }
+
+    [Fact]
+    public void BeginTurn_increments_TurnIndex()
+    {
+        var (state, _) = NewState();
+
+        Assert.Equal(0, state.Status.TurnIndex);
+
+        state.BeginTurn();
+        Assert.Equal(1, state.Status.TurnIndex);
+
+        state.BeginTurn();
+        Assert.Equal(2, state.Status.TurnIndex);
+        Assert.Equal(0, state.Status.PendingMessageCount);      // 只动 TurnIndex
+    }
+
+    [Fact]
+    public void AddUsage_accumulates_every_field()
+    {
+        var (state, _) = NewState();
+
+        Assert.Equal(0, state.Usage.Input);         // 还没跑过 = 全 0
+
+        state.AddUsage(new Usage
+        {
+            Input = 10,
+            Output = 20,
+            CacheRead = 30,
+            CacheWrite = 40,
+            CacheWrite1h = 5,
+            Reasoning = 6,
+            TotalTokens = 100,
+            Cost = new UsageCost { Input = 0.5, Output = 1.5, CacheRead = 0.25, CacheWrite = 0.75, Total = 3.0, TotalFromProvider = true },
+        });
+        state.AddUsage(new Usage
+        {
+            Input = 1,
+            Output = 2,
+            CacheRead = 3,
+            CacheWrite = 4,
+            CacheWrite1h = 7,
+            Reasoning = 8,
+            TotalTokens = 10,
+            Cost = new UsageCost { Input = 0.5, Output = 0.5, CacheRead = 0.25, CacheWrite = 0.25, Total = 1.5, TotalFromProvider = true },
+        });
+
+        var sum = state.Usage;
+
+        Assert.Equal(11, sum.Input);
+        Assert.Equal(22, sum.Output);
+        Assert.Equal(33, sum.CacheRead);
+        Assert.Equal(44, sum.CacheWrite);
+        Assert.Equal(12, sum.CacheWrite1h);
+        Assert.Equal(14, sum.Reasoning);
+        Assert.Equal(110, sum.TotalTokens);
+        Assert.Equal(1.0, sum.Cost.Input);
+        Assert.Equal(2.0, sum.Cost.Output);
+        Assert.Equal(0.5, sum.Cost.CacheRead);
+        Assert.Equal(1.0, sum.Cost.CacheWrite);
+        Assert.Equal(4.5, sum.Cost.Total);
+        Assert.True(sum.Cost.TotalFromProvider);
+
+        // int? 的两个字段：null = 这一侧没报，按 0 参与累加（否则种子是 null，"两侧都非空才加"会让它们永远是 null）。
+        state.AddUsage(new Usage { Input = 100, CacheWrite1h = null, Reasoning = null });
+
+        var partial = state.Usage;
+
+        Assert.Equal(111, partial.Input);
+        Assert.Equal(12, partial.CacheWrite1h);
+        Assert.Equal(14, partial.Reasoning);
+    }
+
+    [Fact]
+    public void SetError_does_not_clear_an_existing_error_with_empty_string()
+    {
+        var (state, _) = NewState();
+
+        state.SetError("boom");
+        Assert.Equal("boom", state.Status.LastError);
+
+        state.SetError("");
+        Assert.Equal("boom", state.Status.LastError);
+
+        state.SetError(null);
+        Assert.Equal("boom", state.Status.LastError);
+
+        state.SetError("next");
+        Assert.Equal("next", state.Status.LastError);
+    }
+
+    // 计划没列这条：SetPartial 是 GetCurrentPartialAsync（Task 9）唯一的来源，不钉它等于没测流式那一路。
+    [Fact]
+    public void SetPartial_swaps_the_reference_and_null_clears_it()
+    {
+        var (state, _) = NewState();
+        var delta = Say("半句");
+
+        state.SetPartial(delta);
+        Assert.Same(delta, state.Partial);
+
+        state.SetPartial(null);
+        Assert.Null(state.Partial);
+        Assert.Empty(state.Messages);              // partial 不进定稿列表
+    }
+
+    private static (SessionState State, EventDispatcher Events) NewState()
+    {
+        var events = new EventDispatcher(Key);
+        return (new SessionState(Key, events), events);
+    }
+
+    private static UserMessage Say(string text)
+        => new UserMessage { Timestamp = 1, Content = MessageContent.From(text) };
+}
