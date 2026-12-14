@@ -248,6 +248,44 @@ public sealed class EventDispatchTests
 
         Assert.Throws<ObjectDisposedException>(() => d.Subscribe(_ => { }, null));
     }
+
+    // 第 15 条（pre-review 补）：过滤层抛异常——不进回调、也不消耗「连续 5 次」的额度（21 §7.6 与 §7.4 必须分层）。
+    // 把过滤并回回调那层 try，这条就红：20 次过滤抛会把这个订阅者直接退订掉（SubscriberCount 掉到 1）。
+    [Fact]
+    public void A_throwing_kind_filter_skips_that_subscriber_without_counting_a_failure()
+    {
+        var d = new EventDispatcher("k");
+        var good = new List<AgentSessionEvent>();
+        var badCalls = 0;
+        using var bad = d.Subscribe(_ => badCalls++, new ThrowingKinds());
+        using var ok = d.Subscribe(good.Add, null);
+
+        for (var i = 0; i < 20; i++) d.Publish(AgentSessionEventKind.TurnStarted, null);
+        d.Drain();
+
+        // 夹具自检：这条绿 = 上面 Drain 里的过滤**真的抛了**——否则 badCalls == 0 也可能只是「过滤不匹配」。
+        Assert.Throws<InvalidOperationException>(() => new ThrowingKinds().Contains(AgentSessionEventKind.TurnStarted));
+        Assert.Equal(0, badCalls);                  // 过滤器抛 → 根本没进回调
+        Assert.Equal(20, good.Count);               // 另一个订阅者不受影响
+        Assert.Equal(2, d.SubscriberCount);         // **关键**：20 次过滤抛没有把它退订掉
+    }
+
+    /// <summary>自定义集合：枚举即抛（模拟 mod 写坏的 <c>IReadOnlyCollection</c>）。</summary>
+    /// <remarks>
+    /// <c>IReadOnlyCollection&lt;T&gt;</c> 没有 <c>Contains</c> 成员——<see cref="EventDispatcher"/> 里那句
+    /// <c>sub.Kinds.Contains(...)</c> 实际解析到 <c>Enumerable.Contains</c>，而它是<b>枚举</b>而不是调成员方法。
+    /// 所以让 <c>GetEnumerator()</c> 抛是唯一与调用点绑定的写法：不依赖 <c>Enumerable.Contains</c>
+    /// 有没有「<c>ICollection&lt;T&gt;</c> 快路径」这个实现细节——有也抛、没有也抛。
+    /// </remarks>
+    private sealed class ThrowingKinds : IReadOnlyCollection<AgentSessionEventKind>
+    {
+        public int Count => 0;
+
+        public IEnumerator<AgentSessionEventKind> GetEnumerator()
+            => throw new InvalidOperationException("bad filter");
+
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
 }
 
 /// <summary><see cref="EventQueue"/> 的断言：<c>Seq</c> 保序 / 满则丢最旧 / 丢事件留空洞（<c>21</c> §7.2–7.3）。</summary>
