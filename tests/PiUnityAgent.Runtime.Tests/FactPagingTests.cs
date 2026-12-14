@@ -216,7 +216,7 @@ public sealed class FactPagingTests
         var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>());
         // P5.3：三个构造拿<b>同一个</b>分发器（它们是一套装配，不是三份）。
         var events = new EventDispatcher("yaolao/chat");
-        var loop = new AgentLoop(facts, context, tools, Array.Empty<IToolGuard>(), null, new TestHost(), events);
+        var loop = new AgentLoop(facts, context, tools, Array.Empty<IToolGuard>(), AgentSessionOptions.Minimal("k"), new TestHost(), events, models: null);
         var extensions = new ExtensionHost(facts, context, tools, events);
         var options = new AgentSessionOptions("yaolao/chat", string.Empty, Array.Empty<ITool>());
         return new AgentSession("yaolao/chat", facts, context, tools, loop, extensions, events, options);

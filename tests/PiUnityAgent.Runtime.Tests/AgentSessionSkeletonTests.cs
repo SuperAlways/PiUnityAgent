@@ -87,7 +87,7 @@ public sealed class AgentSessionSkeletonTests
         var ctx = new ContextAssembler(facts, null);
         var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>());
         var events = new EventDispatcher("k");
-        var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), null, host, events);
+        var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), AgentSessionOptions.Minimal("k"), host, events, models: null);
         var ext = new ExtensionHost(facts, ctx, tools, events);
         var session = new AgentSession("k", facts, ctx, tools, loop, ext, events, new AgentSessionOptions("k", "", Array.Empty<ITool>()));
 
@@ -119,7 +119,7 @@ public sealed class AgentSessionSkeletonTests
         var ctx = new ContextAssembler(facts, null);
         var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>());
         var events = new EventDispatcher("k");
-        var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), null, new TestHost(), events);
+        var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), AgentSessionOptions.Minimal("k"), new TestHost(), events, models: null);
         var ext = new ExtensionHost(facts, ctx, tools, events);
         var session = new AgentSession("k", facts, ctx, tools, loop, ext, events, new AgentSessionOptions("k", "", Array.Empty<ITool>()));
 
@@ -194,7 +194,7 @@ public sealed class AgentSessionSkeletonTests
         var ctx = new ContextAssembler(facts, null);
         var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>());
         var events = new EventDispatcher("k");
-        var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), null, host, events);
+        var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), AgentSessionOptions.Minimal("k"), host, events, models: null);
         var ext = new ExtensionHost(facts, ctx, tools, events);
         var opts = new AgentSessionOptions("k", "", Array.Empty<ITool>());
         return (new AgentSession("k", facts, ctx, tools, loop, ext, events, opts), opts);

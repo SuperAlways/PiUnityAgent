@@ -106,8 +106,10 @@ internal static class AgentSessionFactory
             var guards = options.Guards ?? Array.Empty<IToolGuard>();
 
             // "loop" —— 18 §二：Loop 依赖前四个（facts / context / tools / guards）+ 环境接口。
+            // 第 5 个参数是整份 options（loop 要 SystemPrompt 与 ThinkingLevel，不只是模型）；第 8 个是 IModelPort——
+            // P5.4 没有生产实现，传 null 让 RunAsync 在 ④ fail-closed（spec §7.5 / §4.10），P5.5 的 ModelCatalog 从这里接进去。
             trace?.Step("loop");
-            var loop = new AgentLoop(facts, context, tools, guards, options.Model, host, events);
+            var loop = new AgentLoop(facts, context, tools, guards, options, host, events, null);
             created.Add(loop);
 
             // "extensions" —— 18 §二 第 ⑤ 步：注册扩展。
