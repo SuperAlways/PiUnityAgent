@@ -30,8 +30,11 @@ namespace PiUnityAgent.Runtime.Facts;
 /// <para><b>不校验父链以外的任何东西</b>：id 重复、时间倒流、kind 未知的子类都不在本阶段的约定里
 /// （文件是 append-only 的，id 由 <see cref="NewId"/> 随机发）。唯一被认真处理的是"父 id 不存在"——
 /// 那是手改文件最常见的结果（<c>20</c> §1.4）。</para>
-/// <para><b>线程</b>：单写者（D-079）。索引只在 loop 线程写；读侧要么在同一个线程，要么自己拿快照。
-/// <b>不加锁</b>——加锁会把"读"变成潜在阻塞点，而这层没有任何 IO 需要保护。</para>
+/// <para><b>线程</b>：单写者（D-079）——只有 loop 线程写（<see cref="Append"/> / <see cref="Stamp"/>）。
+/// P5.4 起读侧来自主线程（<c>GetRecentEntries</c> / <c>GetHistoryAsync</c> / <c>ExportJsonlAsync</c> 三条），
+/// 所以自持一把锁：每个实例成员整个方法体在锁里进出，<see cref="Path"/> / <see cref="Tail"/> /
+/// <see cref="ForkPoints"/> 在锁内建好<b>新列表</b>才返回，调用方出了方法可以安全遍历。
+/// <b>单写者仍然成立</b>（只有 loop 写）——锁解决的只是"写侧与读侧不同线程"，不是要支持多写。</para>
 /// <para><b>为什么 Path 不缓存</b>：缓存要在 <see cref="Append"/> 与将来的 navigate（P5.4 改 leaf）里同步失效，
 /// 两处漏一处就是"历史看起来没变"。父链一次走的成本是 O(深度)，而它的消费者（导出 / 分叉点）本来就是低频操作；
 /// 每帧读的是 <see cref="Tail"/>，那一个不碰父链。</para>
@@ -48,6 +51,12 @@ internal sealed class EntryIndex
     private readonly List<string> _order = new List<string>();
     private string? _leafId;
     private int _orphanCount;
+
+    /// <summary>唯一的锁：写侧（loop 线程）与读侧（P5.4 起的主线程）都从它进出。</summary>
+    /// <remarks>不用 <c>System.Threading.Lock</c>（.NET 9+）——Unity 的 netstandard2.1 上没有；
+    /// 也不拆成读写锁：写是每轮对话几条、读是每帧几条，<c>lock</c> 的争用本来就可忽略，
+    /// 而 <c>ReaderWriterLockSlim</c> 多出来的复杂度换不到东西。</remarks>
+    private readonly object _gate = new object();
 
     /// <summary>从一份（<b>已剔掉 <see cref="SessionHeader"/></b> 的）entry 列表建索引。</summary>
     /// <param name="entries">文件顺序的 entry；空列表 = 空会话（合法，懒创建的第一步就走到这里）。</param>
@@ -78,7 +87,10 @@ internal sealed class EntryIndex
     /// <summary>当前的 leaf（投影起点 / 导出终点）；空会话为 <c>null</c>。</summary>
     /// <remarks>加载时是"最后一条被接受的 entry"；<see cref="Append"/> 之后是刚追加的那条。
     /// 它是<b>可写状态</b>而非常量——P5.4 的 navigate 会把它移到别处（spec §4.5 的 Cold 场景）。</remarks>
-    internal string? LeafId => _leafId;
+    internal string? LeafId
+    {
+        get { lock (_gate) return _leafId; }
+    }
 
     /// <summary>root→leaf 的父链，<b>跳过 <see cref="EntryKind.SessionInfo"/></b>。</summary>
     /// <remarks>
@@ -87,30 +99,38 @@ internal sealed class EntryIndex
     /// <para><b>防环</b>：手改出来的 <c>a.parent=b / b.parent=a</c> 会让朴素走法死循环；访问过的 id 记在
     /// <see cref="HashSet{T}"/> 里，重复即停。<b>这不是在"修复"坏数据</b>——只是让读侧不挂死，
     /// 返回值仍是"从 leaf 往上能走到的那一段"。</para>
+    /// <para><b>返回的是快照</b>：整条父链在锁内走完、装进新列表才返回，调用方遍历时不会再撞上并发写。</para>
     /// </remarks>
     internal IReadOnlyList<SessionEntry> Path
     {
-        get
+        get { lock (_gate) return BuildPathLocked(); }
+    }
+
+    /// <summary><see cref="Path"/> 的实现本体，<b>调用方必须已持有 <see cref="_gate"/></b>。</summary>
+    /// <remarks>单拆一个私有方法是为了让 <see cref="ForkPoints"/> 在同一把锁里复用，不必重入锁。</remarks>
+    private List<SessionEntry> BuildPathLocked()
+    {
+        if (_leafId is null) return new List<SessionEntry>();
+
+        var chain = new List<SessionEntry>();
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        var id = _leafId;
+
+        while (id is not null && visited.Add(id) && _byId.TryGetValue(id, out var entry))
         {
-            if (_leafId is null) return Array.Empty<SessionEntry>();
-
-            var chain = new List<SessionEntry>();
-            var visited = new HashSet<string>(StringComparer.Ordinal);
-            var id = _leafId;
-
-            while (id is not null && visited.Add(id) && _byId.TryGetValue(id, out var entry))
-            {
-                if (KindOf(entry) != EntryKind.SessionInfo) chain.Add(entry);   // ③ 跳过，但仍沿它的 ParentId 继续往上
-                id = entry.ParentId;
-            }
-
-            chain.Reverse();
-            return chain;
+            if (KindOf(entry) != EntryKind.SessionInfo) chain.Add(entry);   // ③ 跳过，但仍沿它的 ParentId 继续往上
+            id = entry.ParentId;
         }
+
+        chain.Reverse();
+        return chain;
     }
 
     /// <summary>构造时被判定为孤立的条目数（父 id 在文件里根本不存在）；<see cref="Append"/> 不改它。</summary>
-    internal int OrphanCount => _orphanCount;
+    internal int OrphanCount
+    {
+        get { lock (_gate) return _orphanCount; }
+    }
 
     /// <summary>按 id 取条目；被丢掉的（孤立的）条目取不到，未知 id 与 <c>null</c> 都返回 <c>null</c>。</summary>
     /// <param name="id">条目 id。<c>null</c> 是 <see cref="SessionEntry.ParentId"/> 的常态（根），所以不抛，直接返回 <c>null</c>。</param>
@@ -118,7 +138,7 @@ internal sealed class EntryIndex
     {
         if (id is null) return null;
 
-        return _byId.TryGetValue(id, out var entry) ? entry : null;
+        lock (_gate) return _byId.TryGetValue(id, out var entry) ? entry : null;
     }
 
     /// <summary>文件顺序里最后一条 <see cref="SessionInfoEntry"/> 的 <see cref="SessionInfoEntry.Name"/>；没有这类条目 → <c>null</c>。</summary>
@@ -128,12 +148,15 @@ internal sealed class EntryIndex
     {
         get
         {
-            for (var i = _order.Count - 1; i >= 0; i--)
+            lock (_gate)
             {
-                if (_byId[_order[i]] is SessionInfoEntry info) return info.Name;
-            }
+                for (var i = _order.Count - 1; i >= 0; i--)
+                {
+                    if (_byId[_order[i]] is SessionInfoEntry info) return info.Name;
+                }
 
-            return null;
+                return null;
+            }
         }
     }
 
@@ -149,17 +172,20 @@ internal sealed class EntryIndex
     {
         if (max <= 0) return Array.Empty<SessionEntry>();
 
-        var picked = new List<SessionEntry>(max < _order.Count ? max : _order.Count);
-        for (var i = _order.Count - 1; i >= 0 && picked.Count < max; i--)
+        lock (_gate)
         {
-            var entry = _byId[_order[i]];
-            if (!Wanted(KindOf(entry), kinds)) continue;
+            var picked = new List<SessionEntry>(max < _order.Count ? max : _order.Count);
+            for (var i = _order.Count - 1; i >= 0 && picked.Count < max; i--)
+            {
+                var entry = _byId[_order[i]];
+                if (!Wanted(KindOf(entry), kinds)) continue;
 
-            picked.Add(entry);
+                picked.Add(entry);
+            }
+
+            picked.Reverse();
+            return picked;
         }
-
-        picked.Reverse();
-        return picked;
     }
 
     /// <summary><see cref="Path"/> 上的分叉点，root→leaf 顺序（spec §4.5 的表）。</summary>
@@ -175,32 +201,35 @@ internal sealed class EntryIndex
     /// </remarks>
     internal IReadOnlyList<ForkPoint> ForkPoints()
     {
-        var path = Path;
-        if (path.Count == 0) return Array.Empty<ForkPoint>();
-
-        var conversations = 0;
-        foreach (var entry in path) if (IsConversation(entry)) conversations++;
-
-        var points = new List<ForkPoint>();
-        var seenConversations = 0;
-        var turnIndex = 0;
-
-        foreach (var entry in path)
+        lock (_gate)
         {
-            if (IsConversation(entry)) seenConversations++;
+            var path = BuildPathLocked();
+            if (path.Count == 0) return Array.Empty<ForkPoint>();
 
-            if (entry is MessageEntry message && message.Message is UserMessage user)
+            var conversations = 0;
+            foreach (var entry in path) if (IsConversation(entry)) conversations++;
+
+            var points = new List<ForkPoint>();
+            var seenConversations = 0;
+            var turnIndex = 0;
+
+            foreach (var entry in path)
             {
-                points.Add(new ForkPoint(
-                    message.Id,
-                    Truncate(EntrySerializer.ExtractText(user.Content), MaxForkTextLength),
-                    DateTimeOffset.FromUnixTimeMilliseconds(message.TimestampUtcTicks),   // ④ 毫秒，不是 ticks
-                    turnIndex++,
-                    conversations - seenConversations));
-            }
-        }
+                if (IsConversation(entry)) seenConversations++;
 
-        return points;
+                if (entry is MessageEntry message && message.Message is UserMessage user)
+                {
+                    points.Add(new ForkPoint(
+                        message.Id,
+                        Truncate(EntrySerializer.ExtractText(user.Content), MaxForkTextLength),
+                        DateTimeOffset.FromUnixTimeMilliseconds(message.TimestampUtcTicks),   // ④ 毫秒，不是 ticks
+                        turnIndex++,
+                        conversations - seenConversations));
+                }
+            }
+
+            return points;
+        }
     }
 
     /// <summary>追加一条（<b>已经 <see cref="Stamp{T}"/> 过</b>的）entry：进三个字段，并把 leaf 推到它身上。</summary>
@@ -216,9 +245,12 @@ internal sealed class EntryIndex
     {
         if (entry is null) throw new ArgumentNullException(nameof(entry));
 
-        _byId[entry.Id] = entry;
-        _order.Add(entry.Id);
-        _leafId = entry.Id;
+        lock (_gate)
+        {
+            _byId[entry.Id] = entry;
+            _order.Add(entry.Id);
+            _leafId = entry.Id;
+        }
     }
 
     /// <summary>填 <c>Id</c> / <c>ParentId</c> / <c>TimestampUtcTicks</c>——<b>唯一的构造入口</b>（spec §4.7）。</summary>
@@ -237,15 +269,20 @@ internal sealed class EntryIndex
     {
         if (entry is null) throw new ArgumentNullException(nameof(entry));
 
-        SessionEntry source = entry;
-        var stamped = source with
+        // 整段在锁里：parentId 取的是"此刻的 leaf"，同时 NewId 要读 _byId 的键集合——
+        // 键集合是 _byId 的活视图，出了锁再遍历就是在裸奔。
+        lock (_gate)
         {
-            Id = NewId(_byId.Keys),
-            ParentId = _leafId,                                             // 第一条为 null（那时还没有 leaf）
-            TimestampUtcTicks = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-        };
+            SessionEntry source = entry;
+            var stamped = source with
+            {
+                Id = NewId(_byId.Keys),
+                ParentId = _leafId,                                             // 第一条为 null（那时还没有 leaf）
+                TimestampUtcTicks = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            };
 
-        return (T)stamped;
+            return (T)stamped;
+        }
     }
 
     /// <summary>发一个 8 位 hex 的 id，避开 <paramref name="knownIds"/> 里已有的。</summary>

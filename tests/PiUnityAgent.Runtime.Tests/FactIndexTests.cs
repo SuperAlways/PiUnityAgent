@@ -324,4 +324,46 @@ public class FactIndexTests
         // 抽满 100 次仍撞 → 退回 Guid("N")（32 位 hex），不再重试。
         Assert.Matches("^[0-9a-f]{32}$", EntryIndex.NextFreeId(new HashSet<string> { "aaaaaaaa" }, () => "aaaaaaaa"));
     }
+
+    // 读侧从 P5.4 起来自 Unity 主线程（GetRecentEntries / GetHistoryAsync / ExportJsonlAsync），
+    // 而写侧仍在 loop 线程——所以索引必须自持一把锁，不能只靠"读侧自己拿快照"的约定。
+    // 写者只做 Append（不改 leaf 以外的东西），读者只做 Tail / Path / ForkPoints——生产里被跨线程读的就是这三个。
+    //
+    // 与计划里的片段有两处偏离，都是为了这条测试真的能红（实测都在 12 核 x86-64 上量过）：
+    //  ① 每条给唯一 Id。Append 的约定是"已经 Stamp 过的 entry"（Id 是 8 位 hex，非空不重复）；
+    //     片段里省略 Id（= 空串），2000 次只会覆盖 _byId[""] 同一个键、_byId 一次都不扩容，于是只剩 _order 扩容可撞。
+    //  ② 写 50000 条而不是 2000 条。2000 条 append 是微秒级，写者早退了，三个读线程才热身——
+    //     实测 2000 条（不论唯一 Id 与否）在无锁实现下**稳定通过**，等于没有断言力；50000 条下无锁实现稳定失败
+    //     （见任务报告的 RED：KeyNotFoundException / ArgumentNullException，Index 的半截状态被读到）。
+    //
+    // 已知局限（与 P5.3 的 Seq 并发测试同一条）：DOTNET_PROCESSOR_COUNT=1（单核）下这条测试可能存活——
+    // 单核上 Task 之间几乎只在调度点切换，落不进扩容窗口。它**不是**变异测试的靶子，是回归网：
+    // 多核机器上一旦把锁去掉，failures 会非零。
+    [Fact]
+    public async Task Concurrent_reads_during_appends_do_not_throw()
+    {
+        var index = new EntryIndex(Array.Empty<SessionEntry>());
+        var failures = 0;
+        var writer = Task.Run(() =>
+        {
+            for (var i = 0; i < 50000; i++)
+                index.Append(new MessageEntry
+                {
+                    Id = i.ToString(),
+                    Message = new UserMessage { Content = MessageContent.From("x"), Timestamp = i },
+                });
+        });
+        // 读线程的 lambda 参数不能叫 _：那会让下面的 `_ = ...` 变成"给 int 赋值"而不是弃元。
+        var readers = Enumerable.Range(0, 3).Select(readerIndex => Task.Run(() =>
+        {
+            for (var i = 0; i < 2000; i++)
+            {
+                try { _ = index.Tail(50, null); _ = index.Path; _ = index.ForkPoints(); }
+                catch { Interlocked.Increment(ref failures); }
+            }
+        })).ToArray();
+
+        await Task.WhenAll(readers.Append(writer));
+        Assert.Equal(0, failures);
+    }
 }
