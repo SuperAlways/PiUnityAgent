@@ -264,6 +264,9 @@ internal sealed class AgentLoop : IDisposable
 
                         // ③ 两个事件都在落盘之后发：MessageId / EntryId 都要用盖过章的 entry.Id（§7.3），
                         //    且 MessageEnded 严格早于 EntryAppended（21 §五 的 Seq 连续性）。
+                        //    角色规则（Fix round 1 的控制裁决）：User / Assistant / ToolResult → MessageEnded + EntryAppended；
+                        //    SystemMessage → **只发 EntryAppended**（文件里确实多了一条）、不发 MessageEnded——
+                        //    MessageRole 的四档（User / Assistant / ToolResult / Custom）里没有 System，DTO 表达不了，不编造映射。
                         var role = RoleOf(message);
                         if (role.HasValue)
                         {
@@ -342,6 +345,10 @@ internal sealed class AgentLoop : IDisposable
 
             // ⑧ 收尾：算 RunResult（§4.6.1 的三档）→ 发 RunEnded → Phase→Idle → 同步丢弃计数。
             //    清队列 + PendingAtEnd 归 §4.6.1 的末行——本段**不**清队列：清了却报空，等于把排队的句子静默丢掉。
+            //    清 partial 放在这里兜底：正常路径在 MessageEnd 的 ④ 已清（SetPartial 幂等，重复清无害）；
+            //    assistant 落盘抛错时 ④ 走不到，不在这里清就会留下"Phase=Idle 但 Partial 非 null"（违反 T23）。
+            State.SetPartial(null);
+
             var status =
                 run.IsCancellationRequested || lastAssistant?.StopReason == StopReason.Aborted ? RunStatus.Aborted
                 : lastAssistant?.StopReason == StopReason.Error || failure is not null ? RunStatus.Failed
@@ -379,7 +386,8 @@ internal sealed class AgentLoop : IDisposable
             : string.Concat(lastAssistant.Content.OfType<TextContent>().Select(text => text.Text));
 
     /// <summary>消息 → <see cref="MessageRole"/>；<see cref="SystemMessage"/> 返回 <c>null</c>（枚举只有四档，没有 System——D-267③）。</summary>
-    /// <remarks>返回 <c>null</c> 的调用方（<c>MessageEnd</c>）跳过 <c>MessageEnded</c>：角色没有对应值时不编一个"最接近的"。</remarks>
+    /// <remarks>返回 <c>null</c> 时 <c>MessageEnd</c> 只发 <c>EntryAppended</c>、跳过 <c>MessageEnded</c>：
+    /// 角色没有对应值时不编一个"最接近的"（Fix round 1 控制裁决）。</remarks>
     private static MessageRole? RoleOf(Message message) => message switch
     {
         UserMessage => MessageRole.User,

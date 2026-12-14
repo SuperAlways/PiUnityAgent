@@ -464,6 +464,84 @@ public sealed class RunLifecycleTests
         Assert.Equal(AgentPhase.Idle, loop.State.Status.Phase);   // 失败也走完收尾，不把 Phase 留在 Thinking
     }
 
+    /// <summary>Fix round 1：<c>SystemMessage</c> 只发 <c>EntryAppended</c>（文件里确实多了一条），不发 <c>MessageEnded</c>——
+    /// <c>MessageRole</c> 没有 System 档，不编造映射；但那条 system 消息仍经 <c>AppendMessage</c> 留在 <c>Messages</c> 里。</summary>
+    [Fact]
+    public async Task System_message_entry_gets_EntryAppended_without_MessageEnded()
+    {
+        var (loop, port, events, facts) = TestLoop.Create();
+        port.Faux.SetResponses(Reply("ok"));
+        var injected = new SystemMessage { Content = MessageContent.From("世界状态注入"), Timestamp = 1 };
+        var trigger = new SystemTrigger(new Message[] { injected }, "过月");
+        var got = new List<AgentSessionEvent>();
+        using var _ = events.Subscribe(got.Add, kinds: null);
+
+        var result = await loop.RunAsync(trigger, CancellationToken.None);
+        events.Drain();
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+
+        // 落盘的那条 system MessageEntry
+        var systemEntry = Assert.IsType<MessageEntry>(
+            Assert.Single(MessageEntries(facts), e => e.Message is SystemMessage));
+
+        // 有一条 EntryAppended 引用它
+        var appended = got
+            .Where(e => e.Kind == AgentSessionEventKind.EntryAppended)
+            .Select(e => Assert.IsType<EntrySummary>(e.Payload))
+            .ToArray();
+        Assert.Contains(appended, s => s.EntryId == systemEntry.Id && s.Kind == EntryKind.Message);
+
+        // 没有属于它的 MessageEnded；全流只有 assistant 那一条 MessageEnded
+        Assert.DoesNotContain(got, e => e.Kind == AgentSessionEventKind.MessageEnded
+            && e.Payload is MessageEndedPayload p && p.MessageId == systemEntry.Id);
+        var ended = got
+            .Where(e => e.Kind == AgentSessionEventKind.MessageEnded)
+            .Select(e => Assert.IsType<MessageEndedPayload>(e.Payload))
+            .ToArray();
+        Assert.Equal(new[] { MessageRole.Assistant }, ended.Select(p => p.Role));
+
+        // 那条 system 消息仍在 Messages 里（定稿走 AppendMessage，发不发事件是另一回事）
+        Assert.Contains(loop.State.Messages.OfType<SystemMessage>(), m =>
+            m.Content is MessageContent.Text text && text.Value == "世界状态注入");
+    }
+
+    /// <summary>Fix round 1：assistant 落盘抛错时 <c>MessageEnd</c> 的 ④ 走不到——收尾必须把 <c>Partial</c> 清掉，
+    /// 且失败的那条 assistant 既没有 <c>MessageEnded</c> 也没有 <c>EntryAppended</c>（事件在落盘之后才发）。</summary>
+    /// <remarks>store 的调用序：第 1 次 header、第 2 次 user 条目（都成功）、第 3 次 assistant 条目（抛）。</remarks>
+    [Fact]
+    public async Task Append_failure_clears_the_partial()
+    {
+        var (loop, port, events, facts) = TestLoop.Create(store: new FailOnNthAppendStore(failOnCall: 3));
+        port.Faux.SetResponses(Reply("assistant text"));
+        var got = new List<AgentSessionEvent>();
+        using var _ = events.Subscribe(got.Add, kinds: null);
+
+        var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        events.Drain();
+
+        Assert.Equal(RunStatus.Failed, result.Status);
+        Assert.False(string.IsNullOrEmpty(loop.State.Status.LastError));
+        Assert.Equal(AgentPhase.Idle, loop.State.Status.Phase);
+        Assert.Null(loop.State.Partial);                       // 正常路径在 MessageEnd ④ 清；失败路径靠 ⑧ 兜底
+
+        // 只有 user 那条落了盘（assistant 的 AppendAsync 抛了，不进索引）
+        var userEntry = Assert.IsType<MessageEntry>(Assert.Single(MessageEntries(facts)));
+        Assert.Equal("user", userEntry.Message.Role);
+
+        var ended = got
+            .Where(e => e.Kind == AgentSessionEventKind.MessageEnded)
+            .Select(e => Assert.IsType<MessageEndedPayload>(e.Payload))
+            .ToArray();
+        var appended = got
+            .Where(e => e.Kind == AgentSessionEventKind.EntryAppended)
+            .Select(e => Assert.IsType<EntrySummary>(e.Payload))
+            .ToArray();
+        Assert.Equal(MessageRole.User, Assert.Single(ended).Role);
+        Assert.Equal(userEntry.Id, ended[0].MessageId);
+        Assert.Equal(userEntry.Id, Assert.Single(appended).EntryId);
+    }
+
     // —— 帮手 ——
 
     /// <summary>慢速 Faux 端口：每块 1 个字符、每秒 100 块 → 流式持续几百毫秒，够轮询抓 partial / 稳定进入 Streaming。</summary>
@@ -528,6 +606,34 @@ public sealed class RunLifecycleTests
 
         public Task AppendAsync(FileEntry entry, CancellationToken ct)
             => throw new IOException("disk full");
+
+        public Task<IReadOnlyList<FileEntry>> ReadAllAsync(CancellationToken ct)
+            => Task.FromResult<IReadOnlyList<FileEntry>>(Array.Empty<FileEntry>());
+
+        public Task FlushAsync(CancellationToken ct) => Task.CompletedTask;
+
+        public Task DeleteAsync(CancellationToken ct) => Task.CompletedTask;
+    }
+
+    /// <summary>第 <c>failOnCall</c> 次 <c>AppendAsync</c> 才抛的 store：让失败精确落在指定的那条条目上。</summary>
+    private sealed class FailOnNthAppendStore : ISessionStore
+    {
+        private readonly int _failOnCall;
+        private int _calls;
+
+        internal FailOnNthAppendStore(int failOnCall) => _failOnCall = failOnCall;
+
+        public string? Location => "fail-on-nth.jsonl";
+
+        public bool Exists => false;
+
+        public Task AppendAsync(FileEntry entry, CancellationToken ct)
+        {
+            _calls++;
+            return _calls == _failOnCall
+                ? throw new IOException("disk full on call " + _calls)
+                : Task.CompletedTask;
+        }
 
         public Task<IReadOnlyList<FileEntry>> ReadAllAsync(CancellationToken ct)
             => Task.FromResult<IReadOnlyList<FileEntry>>(Array.Empty<FileEntry>());
