@@ -205,6 +205,20 @@ internal sealed class SessionFacts : IDisposable
         }
     }
 
+    /// <summary>往会话诊断里记一条（P5.4 起投影的诊断落点）。</summary>
+    /// <param name="message">一行说明。<b>调用方负责"只写类型 / 条数，不写条目正文"</b>（<c>23</c> 附六 的脱敏）。</param>
+    /// <remarks>
+    /// <para><b>severity 恒 <see cref="DiagnosticSeverity.Warning"/></b>：走到这里的是"本阶段刻意没做"与"数据略有出入"
+    /// 这类不该打断 run 的事；真正的失败在调用点抛，落进诊断的是 <see cref="AddWriteFailure"/> 那一路。</para>
+    /// <para><b><c>sourcePath</c> 传空串</b>：这不是文件问题，没有路径可贴——贴会话路径会让人以为去那个文件里找错。</para>
+    /// <para><b>不带正文</b>：行内容可能是玩家对话，而诊断包是给作者看的。本方法不替调用方擦——
+    /// 擦不掉的东西（正文）根本不该被传进来。</para>
+    /// </remarks>
+    internal void ReportDiagnostic(string message)
+    {
+        AddDiagnostic(string.Empty, message, DiagnosticSeverity.Warning);
+    }
+
     /// <summary>首次落盘时写第一行；恢复之后是<b>文件里那一份</b>（导出照抄，不重新生成）。</summary>
     internal SessionHeader Header => _header;
 
