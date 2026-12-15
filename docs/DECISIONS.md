@@ -1,6 +1,7 @@
 # DECISIONS · 决策登记簿
 
-> **状态**：v1.42（2026-11-28 建立，2026-12-04 增至 182 条，2026-12-14 增至 288 条，2026-12-15 增至 **317** 条）
+> **状态**：v1.43（2026-11-28 建立，2026-12-04 增至 182 条，2026-12-14 增至 288 条，2026-12-15 增至 **319** 条）
+> **v1.43 改动（P5.6 终审 fix wave）**：新增 **D-327 ~ D-328** 两条（自动压缩在 ⑧ 跳过被中止 / 关闭中的 run；`Compactor` 快照 / 写档 / 刷新异常归 `Failed` 并补发 `CompactionEnded`）。
 > **v1.42 改动（P5.6 收口）**：新增 **D-306 ~ D-326** 二十一条（上下文与压缩：`ContextPreview` 4 字段 / 四段格式与配额截断（无 `TrimOrder`）/ 资源扫描 `System.IO` + 三前缀 + `ResourceScanResult` / 压缩与 run 共用 `_gate` + 压缩中 `RunAsync` 抛 + `_runDepth` / 排队·`Interrupt` 先 abort·pending 可取消 / 回合起点切（无 split-turn）+ 切点取 `≤ i` / `CustomInstructions` 仅默认策略 + `previousSummary` 从 path 读 / 摘要 system 写 `Messages[0]` / 取消按 `StopReason.Aborted` / 摘要折 `<summary>` 包裹 `UserMessage` / `HasCompactionSystemSnapshot` 优先 / 导航走 `AppendWithParentAsync` + `SetLeaf` 仅内存 / 自动压缩默认关 + 85% + run 尾 + 空闲信号 / R18a 闸门 + `ArtifactStore` 归 P5.6 / `ArtifactStore` meta 仅内存 + 目录取 `facts.Store?.Location` / F2 精确白名单 `DefaultCompactionStrategy` / `Compactor` 三回调 / `SyncBranch` null 保留 `_current` / `ComputeUsage` 去双算 / 摘要 `SessionId = facts.SessionId` / `AppendWithParentAsync` 写失败 parked）。
 > **v1.41 改动（P5.5 收口）**：新增 **D-298 ~ D-305** 八条（模型与工具：`Resolve` = 可用模型（目录 + 凭据）/ 控制槽两处应用 / 生成参数走 StreamFn 的 `SamplingParams` / `ThinkingLevel` 无 `Off` 不降级 / `RequireUserConfirmation` 按拒绝 + 诊断 / `InputId = ToolCallId` + 解析范围 + 嵌套只挂直接子调用 / `SessionFacts` 写门 + `AppendSync` 懒创建期不落盘 / `PrepareArguments` null → `?? raw`）。
 > **v1.40 改动（P5.4 收口）**：新增 **D-286 ~ D-297** 十二条（会话外壳：驱动方式 / `IModelPort` / `WorldGeneration` 恒 0 / 不加 `UiDelta` / `AgentLoop` 长成 run driver / 事件时序 / 关闸时序 / 索引与状态加锁 / closing 抛 / 不发两种生命周期事件 / `SystemMessage` 只发 `EntryAppended`）。
@@ -405,6 +406,8 @@
 | D-324 | **`ComputeUsage` 估 messages 时去掉快照 system（防双算）。** 有 compaction 快照时 `systemTokens` 已算过那条 `SystemMessage`，若再 `EstimateContextTokens(projection.Messages)` 会双算 → 估 messages 用「去掉快照 system 的消息」；`EstimateContextTokens` 自身口径不动；`BuildContextPreviewAsync.Messages` 同步剥掉快照 system（`[SystemMessage(SystemPrompt), ..Messages]` 等式） | P5.6 spec §4.5 / §4.6 / R8 | **新增** |
 | D-325 | **摘要请求 `SimpleStreamOptions.SessionId = facts.SessionId`**（与 run 的 `StreamOptions` 一致；spec §4.9 带问号处） | P5.6 spec §4.9 / R9 | **新增** |
 | D-326 | **`SessionFacts.AppendWithParentAsync` 异步写失败时，盖过章的 entry / leaf 已留在索引（spec §4.12 明定用 `AppendFreshAt`；与 `AppendSync` §7.7 同取舍）。** 失败由 `AppendWithParentAsync` 抛出、导航不继续；**残余风险 parked**：失败后再写入的子链重启后成孤立（内存索引与磁盘分叉）——供后续阶段评估「条件回滚 leaf」补偿；代价仅限磁盘写失败后的降级窗口，不影响本阶段其余依赖 | P5.6 Task 6 review Ruling（parked） / spec §4.12 | **新增** |
+| D-327 | **⑧ 自动压缩在 `runToken.IsCancellationRequested \|\| _closing` 时跳过。** 被 `AbortAsync` 中止或 `QuiesceAsync` 关闭中的 run 结束后不再调 `TryAutoCompactAsync`（`EnsureIdleSignal()` 也留在守卫内）：否则会再发起摘要 LLM 调用，把 `AbortAsync` / `DisposeAsync` 阻塞到 `AbortTimeout`；超时后 `DisposeAsync` 继续 flush / dispose，压缩仍在跑会访问已释放的 facts 并从 run task 逃出异常 | P5.6 终审 Important 1 / spec §4.8 | **新增** |
+| D-328 | **`Compactor.RunAsync` 的快照 / 写档 / 刷新异常编码为 `Failed` 并补发一次 `CompactionEnded`。** 发出 `CompactionStarted` 且摘要成功后，第 8–10 步（`_snapshotSystemMessage()` / `_facts.AppendAsync` / `_refreshMessagesFromPath()` / 结果报告）任一抛错 → `CompactionResult(Failed, …, ex.Message)` + `CompactionEnded(result)` + 返回（`finally` 照常清状态）；快照先于写档求值（失败时无 entry、无 `EntryAppended`）；写档后刷新失败也归 `Failed`（不补发 `Completed`）；不向调用方抛业务异常 | P5.6 终审 Important 2 / spec §4.8 | **新增** |
 
 
 ---
