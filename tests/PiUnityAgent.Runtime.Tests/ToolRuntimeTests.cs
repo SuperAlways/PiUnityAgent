@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json.Nodes;
+using PiUnityAgent.Ai.Providers;
 using PiUnityAgent.Ai.Types;
 using PiUnityAgent.Core.Agent;
 using PiUnityAgent.Core.Tools;
@@ -7,6 +8,7 @@ using PiUnityAgent.Runtime.Contracts;
 using PiUnityAgent.Runtime.Entries;
 using PiUnityAgent.Runtime.Events;
 using PiUnityAgent.Runtime.Facts;
+using PiUnityAgent.Runtime.Host;
 using PiUnityAgent.Runtime.Host.Assembly;
 using PiUnityAgent.Runtime.Types;
 
@@ -1019,5 +1021,344 @@ public sealed class ToolRuntimeTests
         Assert.All(nested.Calls, c => Assert.Equal(NestedToolCallStatus.Ok, c.Status));
         Assert.DoesNotContain(nested.Calls, c => c.Name == "leaf");
         Assert.Null(registry.TryTakeNestedCalls("call-outer"));
+    }
+}
+
+// AgentLoop 工具接线（P5.5 Task 10）：context.Tools / Guard 钩子 / 工具事件 / NestedCalls 补挂。
+public sealed class AgentLoopToolTests
+{
+    private static AgentToolResult Ok(string text) => new AgentToolResult
+    {
+        Content = new ContentBlock[] { new TextContent { Text = text } },
+    };
+
+    /// <summary>订阅后把队列排空（<c>Drain</c> 单次上限 64，多轮事件超过 64 条）。</summary>
+    private static List<AgentSessionEvent> DrainAll(EventDispatcher events)
+    {
+        var drained = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(drained.Add, null);
+        while (events.Drain(64) > 0)
+        {
+        }
+
+        return drained;
+    }
+
+    [Fact]
+    public async Task Model_initiated_tool_call_runs_end_to_end_with_ordered_events()
+    {
+        var echo = new DelegateTool("echo", (inv, _) => Task.FromResult(Ok("echoed:" + inv.Arguments!.ToJsonString())));
+        var faux = new FauxProvider();
+        faux.SetResponses(new[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage(Faux.ToolCall("echo", new JsonObject { ["x"] = 1 }, "call-1"), StopReason.ToolUse)),
+            new FauxResponseStep.Response(Faux.AssistantMessage("done")),
+        });
+        var (loop, _, events, facts) = TestLoop.Create(models: new FauxModelPort(faux), tools: new ITool[] { echo });
+
+        var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        var seen = DrainAll(events);
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        Assert.Equal("done", result.FinalText);
+
+        var startedEvent = seen.Single(e => e.Kind == AgentSessionEventKind.ToolStarted);
+        var endedEvent = seen.Single(e => e.Kind == AgentSessionEventKind.ToolEnded);
+        var started = Assert.IsType<ToolStartedPayload>(startedEvent.Payload);
+        var ended = Assert.IsType<ToolEndedPayload>(endedEvent.Payload);
+
+        Assert.Equal("call-1", started.CallId);
+        Assert.Equal("echo", started.ToolName);
+        Assert.Null(started.ParentCallId);
+        Assert.Equal("{\"x\":1}", started.ArgsSummary);
+
+        Assert.Equal(started.CallId, ended.CallId);
+        Assert.Equal("echo", ended.ToolName);
+        Assert.Null(ended.ParentCallId);
+        Assert.False(ended.IsError);
+        Assert.True(ended.DurationMs >= 0);
+        Assert.Equal("echoed:{\"x\":1}", ended.ResultSummary);
+
+        var toolResultEntry = facts.Tail(50, new[] { EntryKind.Message }).OfType<MessageEntry>()
+            .Select(e => e.Message).OfType<ToolResultMessage>().Single();
+        Assert.Equal("call-1", toolResultEntry.ToolCallId);
+        Assert.Equal("echo", toolResultEntry.ToolName);
+        Assert.False(toolResultEntry.IsError);
+        Assert.Equal("echoed:{\"x\":1}", ToolAdapter.TextOf(toolResultEntry.Content));
+        Assert.Null(toolResultEntry.NestedCalls);
+
+        var messageEnded = seen.Single(e => e.Kind == AgentSessionEventKind.MessageEnded
+            && ((MessageEndedPayload)e.Payload!).Role == MessageRole.ToolResult);
+        Assert.True(startedEvent.Seq < endedEvent.Seq);
+        Assert.True(endedEvent.Seq < messageEnded.Seq);
+    }
+
+    [Fact]
+    public async Task Tool_events_and_status_reflect_running_tool()
+    {
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var slow = new DelegateTool("slow", async (_, _) =>
+        {
+            entered.TrySetResult(true);
+            await release.Task.ConfigureAwait(false);
+            return Ok("slow-done");
+        });
+        var (loop, port, events, _) = TestLoop.Create(tools: new ITool[] { slow });
+        port.Faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage(Faux.ToolCall("slow", new JsonObject(), "call-slow"), StopReason.ToolUse)),
+            new FauxResponseStep.Response(Faux.AssistantMessage("done")),
+        });
+
+        var run = loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(AgentPhase.ToolRunning, loop.State.Status.Phase);
+        Assert.Equal("slow", loop.State.Status.CurrentTool);
+
+        release.TrySetResult(true);
+        var result = await run.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        Assert.Equal(AgentPhase.Idle, loop.State.Status.Phase);
+        Assert.Null(loop.State.Status.CurrentTool);
+
+        var seen = DrainAll(events);
+        var started = Assert.IsType<ToolStartedPayload>(seen.Single(e => e.Kind == AgentSessionEventKind.ToolStarted).Payload);
+        var ended = Assert.IsType<ToolEndedPayload>(seen.Single(e => e.Kind == AgentSessionEventKind.ToolEnded).Payload);
+        Assert.Equal("slow", started.ToolName);
+        Assert.Equal(started.CallId, ended.CallId);
+        Assert.Contains(seen, e => e.Kind == AgentSessionEventKind.PhaseChanged
+            && e.Payload is PhaseChangedPayload p && p.From == AgentPhase.Thinking && p.To == AgentPhase.ToolRunning);
+        Assert.Contains(seen, e => e.Kind == AgentSessionEventKind.PhaseChanged
+            && e.Payload is PhaseChangedPayload p && p.From == AgentPhase.ToolRunning && p.To == AgentPhase.Thinking);
+    }
+
+    [Fact]
+    public async Task Args_and_result_summaries_are_truncated()
+    {
+        var tool = new DelegateTool("long", (_, _) => Task.FromResult(Ok(new string('r', 500))));
+        var (loop, port, events, _) = TestLoop.Create(tools: new ITool[] { tool });
+        port.Faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage(
+                Faux.ToolCall("long", new JsonObject { ["payload"] = new string('a', 500) }, "call-long"), StopReason.ToolUse)),
+            new FauxResponseStep.Response(Faux.AssistantMessage("done")),
+        });
+
+        var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        var seen = DrainAll(events);
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        var started = Assert.IsType<ToolStartedPayload>(seen.Single(e => e.Kind == AgentSessionEventKind.ToolStarted).Payload);
+        var ended = Assert.IsType<ToolEndedPayload>(seen.Single(e => e.Kind == AgentSessionEventKind.ToolEnded).Payload);
+
+        Assert.True(started.ArgsSummary.Length <= 201);
+        Assert.EndsWith("…", started.ArgsSummary);
+        Assert.True(ended.ResultSummary.Length <= 201);
+        Assert.EndsWith("…", ended.ResultSummary);
+        Assert.Equal(new string('r', 200) + "…", ended.ResultSummary);
+    }
+
+    [Fact]
+    public async Task Tool_set_changes_are_declared_and_removed_tool_is_not_found()
+    {
+        var gateEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gateRelease = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new DelegateTool("gate", async (_, _) =>
+        {
+            gateEntered.TrySetResult(true);
+            await gateRelease.Task.ConfigureAwait(false);
+            return Ok("gate-done");
+        });
+        var otherCalled = 0;
+        var other = new DelegateTool("other", (_, _) => { otherCalled++; return Task.FromResult(Ok("other-done")); });
+        var (registry, facts, state, events) = ToolRegistryFixtures.Create(tools: new ITool[] { gate, other });
+
+        var faux = new FauxProvider();
+        faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage(Faux.ToolCall("gate", new JsonObject(), "call-gate"), StopReason.ToolUse)),
+            new FauxResponseStep.Response(Faux.AssistantMessage("after-gate")),
+            new FauxResponseStep.Response(Faux.AssistantMessage(Faux.ToolCall("other", new JsonObject(), "call-other"), StopReason.ToolUse)),
+            new FauxResponseStep.Response(Faux.AssistantMessage("done")),
+        });
+        var port = new TranscriptCapturingPort(new FauxModelPort(faux));
+        var loop = CreateLoop(registry, facts, state, events, port);
+
+        // 第一轮：模型调 gate（阻塞）→ 期间把 active 集改成只有 gate。
+        var firstRun = loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        await gateEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var effective = registry.SetActiveTools(new[] { "gate" });
+        Assert.Equal(new[] { "gate" }, effective);
+        gateRelease.TrySetResult(true);
+        var firstResult = await firstRun.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(RunStatus.Completed, firstResult.Status);
+        Assert.Equal("after-gate", firstResult.FinalText);
+
+        // 第二轮：模型仍调 other —— 已不在 active 集 → 工具结果 "Tool other not found"。
+        var secondResult = await loop.RunAsync(new UserTrigger("again"), CancellationToken.None);
+        Assert.Equal(RunStatus.Completed, secondResult.Status);
+        Assert.Equal("done", secondResult.FinalText);
+
+        Assert.Equal(new[] { "gate" }, state.Status.ActiveToolNames);
+        Assert.Equal(0, otherCalled);
+
+        var requests = port.Requests;
+        Assert.Equal(4, requests.Count);
+
+        // 第一轮请求：前导 SystemMessage 声明了两个工具。
+        var firstAdded = Assert.Single(requests[0].OfType<SystemMessage>(), m => m.ToolsAdded is { Count: > 0 });
+        Assert.Equal(new[] { "gate", "other" }, firstAdded.ToolsAdded!.Select(t => t.Name));
+
+        // 第二轮请求：PrepareNextTurn 把新 active 集带进去 → Core 追加一条 ToolsRemoved("other")。
+        var removed = Assert.Single(requests[1].OfType<SystemMessage>(), m => m.ToolsRemoved is { Count: > 0 });
+        Assert.Equal(new[] { "other" }, removed.ToolsRemoved!.Select(t => t.Name));
+        Assert.Null(removed.ToolsAdded);
+
+        // 第二次 run 里模型调 other 的 toolResult 是 not found。
+        var notFound = facts.Tail(100, new[] { EntryKind.Message }).OfType<MessageEntry>()
+            .Select(e => e.Message).OfType<ToolResultMessage>()
+            .Single(m => m.ToolCallId == "call-other");
+        Assert.True(notFound.IsError);
+        Assert.Equal("Tool other not found", ToolAdapter.TextOf(notFound.Content));
+        Assert.Equal("other", notFound.ToolName);
+    }
+
+    [Fact]
+    public async Task Parent_tool_result_message_carries_nested_calls()
+    {
+        var inner = new DelegateTool("inner", (inv, _) => Task.FromResult(Ok("inner:" + inv.Arguments!["v"]!.GetValue<int>())));
+        var outer = new StubTool("outer")
+        {
+            OnExecute = async (_, ctx, ct) =>
+            {
+                var outcome = await ctx.ExecuteToolAsync("inner", new JsonObject { ["v"] = 1 }, ct);
+                Assert.False(outcome.IsError);
+                Assert.Equal("inner:1", ToolAdapter.TextOf(outcome.Result.Content));
+                return Ok("outer-done");
+            },
+        };
+        var (loop, port, events, facts) = TestLoop.Create(tools: new ITool[] { outer, inner });
+        port.Faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage(Faux.ToolCall("outer", new JsonObject(), "call-outer"), StopReason.ToolUse)),
+            new FauxResponseStep.Response(Faux.AssistantMessage("done")),
+        });
+
+        var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        var seen = DrainAll(events);
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+
+        var outerResult = facts.Tail(50, new[] { EntryKind.Message }).OfType<MessageEntry>()
+            .Select(e => e.Message).OfType<ToolResultMessage>()
+            .Single(m => m.ToolCallId == "call-outer");
+        Assert.False(outerResult.IsError);
+        Assert.NotNull(outerResult.NestedCalls);
+        Assert.True(outerResult.NestedCalls!.Complete);
+        var call = Assert.Single(outerResult.NestedCalls.Calls);
+        Assert.Equal("inner", call.Name);
+        Assert.Equal(NestedToolCallStatus.Ok, call.Status);
+        Assert.NotNull(call.DurationMs);
+        Assert.True(call.DurationMs >= 0);
+        Assert.False(string.IsNullOrEmpty(call.Id));
+        Assert.StartsWith("nst-", call.Id);
+        Assert.Equal(1, call.Arguments!["v"]!.GetValue<int>());
+
+        // 内存态（State.Messages）拿到的也是补挂后的副本。
+        var inMemory = loop.State.Messages.OfType<ToolResultMessage>().Single(m => m.ToolCallId == "call-outer");
+        Assert.NotNull(inMemory.NestedCalls);
+
+        // 嵌套事件带 ParentCallId；顶层事件 ParentCallId 为 null。
+        var started = seen.Where(e => e.Kind == AgentSessionEventKind.ToolStarted)
+            .Select(e => Assert.IsType<ToolStartedPayload>(e.Payload)).ToArray();
+        Assert.Equal(2, started.Length);
+        var outerStarted = started.Single(p => p.ToolName == "outer");
+        var innerStarted = started.Single(p => p.ToolName == "inner");
+        Assert.Null(outerStarted.ParentCallId);
+        Assert.Equal("call-outer", innerStarted.ParentCallId);
+        Assert.StartsWith("nst-", innerStarted.CallId);
+    }
+
+    [Fact]
+    public async Task Dispose_during_a_gated_run_does_not_break_the_inflight_run()
+    {
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new DelegateTool("gate", async (_, _) =>
+        {
+            entered.TrySetResult(true);
+            await release.Task.ConfigureAwait(false);
+            return Ok("gate-done");
+        });
+        var (loop, port, events, _) = TestLoop.Create(tools: new ITool[] { gate });
+        port.Faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage(Faux.ToolCall("gate", new JsonObject(), "call-gate"), StopReason.ToolUse)),
+            new FauxResponseStep.Response(Faux.AssistantMessage("final")),
+        });
+
+        var run = loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        loop.Dispose();
+        release.TrySetResult(true);
+
+        var result = await run.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        Assert.Equal("final", result.FinalText);
+        Assert.Equal(AgentPhase.Idle, loop.State.Status.Phase);
+        Assert.Null(loop.State.Status.CurrentTool);
+
+        var seen = DrainAll(events);
+        var started = Assert.IsType<ToolStartedPayload>(seen.Single(e => e.Kind == AgentSessionEventKind.ToolStarted).Payload);
+        var ended = Assert.IsType<ToolEndedPayload>(seen.Single(e => e.Kind == AgentSessionEventKind.ToolEnded).Payload);
+        Assert.Equal("call-gate", started.CallId);
+        Assert.Equal(started.CallId, ended.CallId);
+        Assert.Equal("gate-done", ended.ResultSummary);
+        Assert.Contains(seen, e => e.Kind == AgentSessionEventKind.RunEnded);
+
+        // 重复 Dispose 幂等。
+        loop.Dispose();
+    }
+
+    /// <summary>手装一个 loop（T40 要拿 <see cref="ToolRegistry"/> 引用，<see cref="TestLoop.Create"/> 不暴露它）。</summary>
+    private static PiUnityAgent.Runtime.Host.Assembly.AgentLoop CreateLoop(
+        ToolRegistry registry, SessionFacts facts, SessionState state, EventDispatcher events, IModelPort models)
+        => new PiUnityAgent.Runtime.Host.Assembly.AgentLoop(
+            facts,
+            new ContextAssembler(facts, null),
+            registry,
+            Array.Empty<IToolGuard>(),
+            new AgentSessionOptions("k", "sys", Array.Empty<ITool>()),
+            new TestHost(),
+            events,
+            models,
+            state);
+
+    /// <summary>包一层：每次 <c>Stream</c> 把请求的 transcript 消息拍一份快照（T40 断言工具声明）。</summary>
+    private sealed class TranscriptCapturingPort : IModelPort
+    {
+        private readonly IModelPort _inner;
+        private readonly object _gate = new object();
+        private readonly List<Message[]> _requests = new List<Message[]>();
+
+        internal TranscriptCapturingPort(IModelPort inner) => _inner = inner;
+
+        internal IReadOnlyList<Message[]> Requests
+        {
+            get { lock (_gate) return _requests.ToArray(); }
+        }
+
+        public Model? Resolve(ModelRef? preferred) => _inner.Resolve(preferred);
+
+        public StreamFn Stream => (model, transcript, options) =>
+        {
+            lock (_gate) _requests.Add(transcript.Messages.ToArray());
+            return _inner.Stream(model, transcript, options);
+        };
     }
 }

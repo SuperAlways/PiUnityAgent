@@ -40,9 +40,9 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 /// <see cref="AbortAsync"/> <b>不接 ct、不持门</b>（门在正在跑的 run 手里，等它就是死锁）；
 /// <see cref="WaitForIdleAsync"/> 查全五项、它的 ct 只取消等待；
 /// <see cref="RunAsync"/> 的 ct 也<b>只取消等待</b>——能停 run 的只有 <see cref="AbortAsync"/>。</para>
-/// <para><b>七个依赖只存引用</b>：<see cref="ContextAssembler"/> / <see cref="ToolRegistry"/> / <c>guards</c> /
-/// <see cref="IPiUnityHost"/> 本段一个都不解引用（P5.5 才有工具与传输）；<paramref name="models"/> 可为 <c>null</c>
-/// ——那时 ④ 抛（spec §7.5 的 fail-closed）。</para>
+/// <para><b>七个依赖只存引用</b>：<see cref="ToolRegistry"/> 从 P5.5 起在 run 里用（工具快照 / Guard / 嵌套记录）；
+/// <see cref="ContextAssembler"/> / <c>guards</c> / <see cref="IPiUnityHost"/> 仍一个都不解引用；
+/// <paramref name="models"/> 可为 <c>null</c>——那时 ④ 抛（spec §7.5 的 fail-closed）。</para>
 /// </remarks>
 internal sealed class AgentLoop : IDisposable
 {
@@ -85,7 +85,8 @@ internal sealed class AgentLoop : IDisposable
     /// <summary>装配：只存引用（<paramref name="models"/> 可为 <c>null</c> = 没有模型来源）。</summary>
     /// <param name="facts">事实底座（索引 + 落盘）。</param>
     /// <param name="context">上下文装配件（本段不解引用）。</param>
-    /// <param name="tools">工具册（本段不解引用，<c>Tools</c> 传 <c>null</c>）。</param>
+    /// <param name="tools">工具册：run 里用它的 active 适配器快照（<c>context.Tools</c> / <c>PrepareNextTurn</c>）、
+    /// Guard 链（<c>BeforeToolCall</c>）与嵌套调用记录（<c>TryTakeNestedCalls</c>）；<c>RunCoreAsync</c> 顶部捕获局部引用。</param>
     /// <param name="guards">写保护链（本段不解引用）。</param>
     /// <param name="options">会话装配输入：本段要 <c>SessionKey</c>（状态）、<c>SystemPrompt</c> 与 <c>ThinkingLevel</c>（投影）。</param>
     /// <param name="host">环境适配器（本段不解引用）。</param>
@@ -282,9 +283,12 @@ internal sealed class AgentLoop : IDisposable
     {
         try
         {
+            // ★ 局部捕获（builder check Q3 / spec §4.8-10）：Dispose() 会把字段置 null；关闭超时后仍在飞的 run
+            //   靠这里的局部引用跑完。钩子与 EmitAsync 一律用这些局部，不再读字段。
             var facts = _facts!;
             var options = _options!;
             var dispatcher = _dispatcher!;
+            var tools = _tools!;
 
             // ③ 本次 run 的活跃句柄（§4.2 ③ / §4.7）：AbortAsync 快照它、Cancel 它的 CTS、等它收口。
             //    不能拿调用方的 ct 当 signal（§4.11）：ct 只取消等待，传下去等于给调用方一个它不该有的 abort 权。
@@ -334,11 +338,14 @@ internal sealed class AgentLoop : IDisposable
                 State.ResetTurns();
                 State.PublishMessages(published);
 
+                // active 集的适配器快照（spec §4.8-3）：空集传空数组而不是 null。取一次给 context 与
+                // PrepareNextTurn 的基准共用同一个引用（中途 SetActiveTools 换引用才算"变了"）。
+                var activeTools = tools.ActiveAgentTools;
                 var context = new CoreAgent.AgentContext
                 {
                     // 另拷一份：Core 会往它里面加 prompt / assistant 消息，而 published 已是 State 的 COW 快照。
                     Messages = new List<Message>(published),
-                    Tools = null,   // 本阶段无工具（P5.5）：ToolLoadout 因此不会插工具声明消息
+                    Tools = activeTools,   // DeclareToolChanges 据此写前导 ToolsAdded 系统消息
                 };
 
                 // Status 的模型三件套 + 档位（§4.4 #12 / #13 / #21 / #14）。档位取投影的旁路——P5.4 没有
@@ -359,6 +366,10 @@ internal sealed class AgentLoop : IDisposable
                 // ⑦ 调 Core 的循环。prompts 只调一次 ToMessages()（D-275）：调两次会让一条 prompt 变成两条消息。
                 var prompts = trigger.ToMessages();
 
+                // 工具集在运行期变更后的更新点（spec §4.14）：只有下一个 turn 顶部的 PrepareNextTurn 会刷新
+                // context.Tools（不挂 PrepareRequest——首轮声明必须来自 ⑤ 的快照）。基准 = ⑤ 装进 context 的那个引用。
+                var lastTools = activeTools;
+
                 var config = new CoreAgent.AgentLoopConfig
                 {
                     Model = model,
@@ -370,7 +381,19 @@ internal sealed class AgentLoop : IDisposable
                         TakeQueuedMessages(QueueSlot.Steer, Queue.Policy.Steering)),
                     GetFollowUpMessages = () => Task.FromResult(
                         TakeQueuedMessages(QueueSlot.FollowUp, Queue.Policy.FollowUp)),
-                    ToolExecution = ToolExecutionMode.Sequential,   // 17 §二之四：先定死，本阶段没有工具
+                    ToolExecution = ToolExecutionMode.Sequential,   // 17 §二之四：先定死（并发批归后续阶段）
+                    // 写保护链（spec §4.11 / §4.8-4）：tools 是顶部捕获的局部引用，不是字段。
+                    BeforeToolCall = (ctx, signal) => tools.CheckGuardAsync(ctx, signal),
+                    // 轮次边界只做工具集快照刷新（Task 11 会在同一委托里加控制槽应用与 Model/ThinkingLevel）。
+                    PrepareNextTurn = turn =>
+                    {
+                        var snapshot = tools.ActiveAgentTools;
+                        if (ReferenceEquals(snapshot, lastTools)) return Task.FromResult<CoreAgent.AgentLoopTurnUpdate?>(null);
+
+                        lastTools = snapshot;
+                        return Task.FromResult<CoreAgent.AgentLoopTurnUpdate?>(
+                            new CoreAgent.AgentLoopTurnUpdate { Context = turn.Context with { Tools = snapshot } });
+                    },
                     StreamOptions = new SimpleStreamOptions
                     {
                         SessionId = facts.SessionId,          // Ai 的服务端续接要它
@@ -390,7 +413,8 @@ internal sealed class AgentLoop : IDisposable
                     switch (@event)
                     {
                         // RunStarted / RunEnded 不来自 Core（在 ⑥ / ⑧ 发）；AgentStart / AgentEnd 不映射（Core 的内部节拍）；
-                        // ToolExecution* 归 P5.5；MessageStart 不发事件（它也不是流式开始的判据）。
+                        // ToolExecutionUpdate 不映射（21 §2.2：P5.4 起暂不提供；保持无 case）；
+                        // MessageStart 不发事件（它也不是流式开始的判据）。
 
                         case CoreAgent.AgentEvent.TurnStart:
                             // TurnIndex 每次 TurnStart +1（§4.4 #4）；载荷读回同一个值（与 AgentStatus.TurnIndex 同义）。
@@ -415,6 +439,15 @@ internal sealed class AgentLoop : IDisposable
 
                         case CoreAgent.AgentEvent.MessageEnd { Message: { } message }:
                         {
+                            // ⓪ 顶层工具结果的 NestedCalls 补挂（spec §4.12 第 6 条 / §4.14）：嵌套调用的记录暂存在
+                            //    ToolRegistry 里（执行在 loop 的 emit 之外），到这里取走挂上。只换传给 State / facts 的
+                            //    这条副本——下面 MessageEnded 的 HasToolCalls 只对 assistant 有意义，不受影响。
+                            if (message is ToolResultMessage toolResult
+                                && tools.TryTakeNestedCalls(toolResult.ToolCallId) is { } nested)
+                            {
+                                message = toolResult with { NestedCalls = nested };
+                            }
+
                             // ① COW 发布：UI 立刻看得见这条定稿消息（§7.3：①② 的顺序不能反，先让 UI 看到再落盘）。
                             State.AppendMessage(message);
 
@@ -476,6 +509,38 @@ internal sealed class AgentLoop : IDisposable
                             State.SetPhase(AgentPhase.Thinking);
                             break;
                         }
+
+                        // 顶层工具调用的起止（spec §4.14）：嵌套调用 / RunToolAsync 由 ToolRegistry 自己发（带非 null 的
+                        // ParentCallId），不经过这里的 emit——两边不会重复发。ToolExecutionUpdate 刻意没有 case。
+                        case CoreAgent.AgentEvent.ToolExecutionStart start:
+                            State.SetCurrentTool(start.ToolName);
+                            State.SetPhase(AgentPhase.ToolRunning);
+                            dispatcher.Publish(
+                                AgentSessionEventKind.ToolStarted,
+                                new ToolStartedPayload
+                                {
+                                    CallId = start.ToolCallId,
+                                    ToolName = start.ToolName,
+                                    ArgsSummary = ToolAdapter.Summarize(start.Args.ToJsonString()),
+                                    ParentCallId = null,
+                                });
+                            break;
+
+                        case CoreAgent.AgentEvent.ToolExecutionEnd end:
+                            State.SetCurrentTool(null);
+                            State.SetPhase(AgentPhase.Thinking);
+                            dispatcher.Publish(
+                                AgentSessionEventKind.ToolEnded,
+                                new ToolEndedPayload
+                                {
+                                    CallId = end.ToolCallId,
+                                    ToolName = end.ToolName,
+                                    IsError = end.IsError,
+                                    DurationMs = end.DurationMs ?? 0,
+                                    ResultSummary = ToolAdapter.Summarize(ToolAdapter.TextOf(end.Result.Content)),
+                                    ParentCallId = null,
+                                });
+                            break;
 
                         case CoreAgent.AgentEvent.TurnEnd { Message: { } turnMessage }:
                             // 会话总账（跨 run 累加）；本 run 的 RunResult.Usage 已在 assistant 的 MessageEnd 上累过，不在这里重复。

@@ -18,21 +18,26 @@ namespace PiUnityAgent.Runtime.Tests;
 /// </remarks>
 internal static class TestLoop
 {
-    /// <summary>装一个 loop；<paramref name="store"/> 为 <c>null</c> = 只进索引、不落盘。</summary>
+    /// <summary>装一个 loop；<paramref name="store"/> 为 <c>null</c> = 只进索引、不落盘；<paramref name="tools"/> 为 <c>null</c> = 没有工具。</summary>
     internal static (AgentLoop Loop, FauxModelPort Faux, EventDispatcher Events, SessionFacts Facts)
-        Create(string systemPrompt = "sys", ISessionStore? store = null, IModelPort? models = null)
+        Create(
+            string systemPrompt = "sys",
+            ISessionStore? store = null,
+            IModelPort? models = null,
+            IReadOnlyList<ITool>? tools = null)
     {
         var faux = models as FauxModelPort ?? new FauxModelPort();
+        var registryTools = tools ?? Array.Empty<ITool>();
 
         var facts = SessionFacts.Create(store, "w", "k", null);
         var events = new EventDispatcher("k");
         var state = new SessionState("k", events);
-        var options = new AgentSessionOptions("k", systemPrompt, Array.Empty<ITool>());
+        var options = new AgentSessionOptions("k", systemPrompt, registryTools);
 
         var loop = new AgentLoop(
             facts,
             new ContextAssembler(facts, null),
-            new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>(), facts, state, events, Array.Empty<IToolGuard>(), "k"),
+            new ToolRegistry(Array.Empty<ITool>(), registryTools, facts, state, events, Array.Empty<IToolGuard>(), "k"),
             Array.Empty<IToolGuard>(),
             options,
             new TestHost(),
