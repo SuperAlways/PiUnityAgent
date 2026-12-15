@@ -93,3 +93,80 @@ public sealed class ArtifactStoreTests
         Assert.Null(store.TryGetMeta("nope"));
     }
 }
+
+public sealed class ToolResultGateTests
+{
+    private static AfterToolCallContext Ctx(ContentBlock[] content, JsonNode? details = null, string toolName = "grep")
+        => new(
+            new AssistantMessage
+            {
+                Content = new ContentBlock[] { new TextContent { Text = "" } }, Api = "a", Provider = "p", Model = "m",
+                Usage = new Usage(), StopReason = StopReason.ToolUse, Timestamp = 1,
+            },
+            new ToolCall { Id = "call-1", Name = toolName, Arguments = new JsonObject() },
+            null,
+            new AgentToolResult { Content = content, Details = details, IsError = false },
+            false,
+            new AgentContext { Messages = new List<Message>() });        // Messages 是 List<Message>（不是 Message[]）
+
+    [Fact]
+    public void Exactly_16384_bytes_and_anything_smaller_passes_through()
+    {
+        var gate = new ToolResultGate(new ArtifactStore(new MemoryFileStore(), null));
+        var exact = Ctx(new ContentBlock[] { new TextContent { Text = new string('a', 16384) } });
+        Assert.Null(gate.Apply(exact));
+
+        var small = Ctx(new ContentBlock[] { new TextContent { Text = new string('a', 5 * 1024) } },
+            new JsonObject { ["rows"] = 2 });
+        Assert.Null(gate.Apply(small));
+    }
+
+    [Fact]
+    public void Multiple_blocks_are_kept_at_block_boundaries_and_details_are_deep_copied()
+    {
+        var store = new ArtifactStore(new MemoryFileStore(), null);
+        var gate = new ToolResultGate(store);
+        var details = new JsonObject { ["rows"] = 3 };
+        var ctx = Ctx(new ContentBlock[]
+        {
+            new TextContent { Text = new string('a', 10 * 1024) },
+            new TextContent { Text = new string('b', 10 * 1024) },
+        }, details);
+
+        var result = gate.Apply(ctx)!;
+
+        Assert.Equal(2, result.Content!.Count);                      // 第一块整块 + 指路块
+        Assert.Equal(new string('a', 10 * 1024), Assert.IsType<TextContent>(result.Content![0]).Text);
+        var pointer = Assert.IsType<TextContent>(result.Content![1]).Text;
+        Assert.Contains("[truncated: 20480 bytes total; first 10240 bytes shown.", pointer);
+        Assert.Contains("read(path=\"artifact://", pointer);
+        Assert.Matches("artifact://[0-9a-f]{16}", pointer);
+
+        var newDetails = Assert.IsType<JsonObject>(result.Details);
+        Assert.Equal("tool_result_limit_exceeded", newDetails["code"]!.GetValue<string>());
+        Assert.Equal(3, newDetails["rows"]!.GetValue<int>());
+        Assert.Null(details["code"]);                                // 原对象未被改
+
+        Assert.Null(result.IsError);
+        Assert.Null(result.Usage);
+    }
+
+    [Fact]
+    public void A_single_oversized_block_is_cut_on_a_utf8_boundary_without_broken_surrogates()
+    {
+        var gate = new ToolResultGate(new ArtifactStore(new MemoryFileStore(), null));
+        var text = string.Concat(Enumerable.Repeat("😀", 5 * 1024));   // 4 字节/字 → 20 KB
+        var ctx = Ctx(new ContentBlock[] { new TextContent { Text = text } });
+
+        var result = gate.Apply(ctx)!;
+
+        var kept = Assert.IsType<TextContent>(result.Content![0]).Text;
+        Assert.True(Encoding.UTF8.GetByteCount(kept) <= 16384);
+        Assert.Equal(16384, Encoding.UTF8.GetByteCount(kept));        // 4096 个 emoji
+        Assert.DoesNotContain('\uFFFD', kept);
+        Assert.Equal(kept, Encoding.UTF8.GetString(Encoding.UTF8.GetBytes(kept)));
+        var pointer = Assert.IsType<TextContent>(result.Content![1]).Text;
+        Assert.Contains("first 16384 bytes shown", pointer);
+        Assert.Contains("20480 bytes total", pointer);
+    }
+}
