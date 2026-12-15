@@ -23,9 +23,9 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 //  ② **首写顺序不可换**：header → _pendingSetup（按加入顺序）→ 触发落盘的那条（spec §4.2 的 ②③④）。
 //     换顺序会让 parentId 指向后面才写的节点，读回时那条链被判孤立。
 //  ③ **写失败的那条不进索引**（§4.2 末）：否则内存里有一条 parentId 指向"文件里不存在"的节点，
-//     之后每次 append 都继承这个断链。反过来"索引先更新、落盘后到"只用在同步成员（SetSessionName）上——
+//     之后每次 append 都继承这个断链。反过来"索引先更新、落盘后到"只用在同步追加（AppendSync，含 SetSessionName）上——
 //     那条路没有 await 可用，所以失败**不回退**索引，只记诊断（§7.7）。
-//  ④ **方法体里不许 .GetAwaiter().GetResult()**（反目标 §2.3 第三条）：SetSessionName 只入队，不阻塞等 IO。
+//  ④ **方法体里不许 .GetAwaiter().GetResult()**（反目标 §2.3 第三条）：AppendSync / SetSessionName 只入队，不阻塞等 IO。
 //  ⑤ **诊断不带正文**：行内容可能是玩家对话，而诊断包是给作者看的。只留行号 + 异常类型 + 条目类型。
 //  ⑥ **Dispose 不 await 任何东西**：flush 是 FlushAsync 的事（spec §5 表第 5 行）。
 
@@ -45,6 +45,13 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 /// 索引从 P5.4 起也自持一把锁（写侧不再是一个线程：消息在 loop 的池线程、改名在主线程），本类对它只有一条额外规矩
 /// ——<b>改名必须走 <see cref="EntryIndex.AppendFresh{T}"/></b>，把"盖章 + 进索引"压进一次加锁；
 /// 拆成 <c>Stamp</c> + <c>Append</c> 会让交错的追加把一条消息挤出父链。</para>
+/// <para><b>写门</b>（P5.5）：<see cref="_writeGate"/>（<c>SemaphoreSlim(1,1)</c>）套住<b>所有</b>
+/// <see cref="ISessionStore.AppendAsync"/> 调用——<see cref="WriteSetupFirstAsync"/> 的整批（header + 队列）、
+/// <see cref="WriteQueuedAsync"/> 的排队写、<see cref="AppendAsync"/> 的直接写——同一时刻只有一个写进 store，
+/// 堵掉两个 <c>AppendLineAsync</c> 并发写同一文件的交错。它<b>只关掉写交错这一半</b>：P5.4 终审挂起的
+/// 「<see cref="SessionInfoEntry"/> 仍推进 leaf、同步写者的内存父链与磁盘顺序在并发 loop append 下可能不一致」
+/// 那一半<b>仍然 parked</b>（本阶段不动）。<see cref="AppendAsync"/> 必须<b>先</b> <see cref="AwaitPendingWritesAsync"/>
+/// <b>再</b>拿写门：排队写自己也要拿门，反过来会死锁。</para>
 /// </remarks>
 internal sealed class SessionFacts : IDisposable
 {
@@ -58,10 +65,14 @@ internal sealed class SessionFacts : IDisposable
     // 所以 IFileStore 单独给：Create 的第 4 个参数，null = 本会话不导出。
     private readonly IFileStore? _files;
 
-    // 后台写的续体（SetSessionName 那条路）与写失败诊断都会跨线程碰这两样东西。
+    // 后台写的续体（AppendSync / SetSessionName 那条路）与写失败诊断都会跨线程碰这两样东西。
     private readonly object _gate = new object();
     private readonly List<Task> _pendingWrites = new List<Task>();
     private readonly List<ResourceDiagnostic> _diagnostics = new List<ResourceDiagnostic>();
+
+    // 写门（P5.5，spec §4.15）：所有 store.AppendAsync 都从这里过——同一时刻只有一个写进 store。
+    // 只包 store.AppendAsync 调用（不是整段逻辑），且不跟 _gate 嵌套：AppendAsync 的拿门顺序见那里的注释。
+    private readonly SemaphoreSlim _writeGate = new SemaphoreSlim(1, 1);
 
     // 首写之前攒下的 setup 条目（改名 / 用量 / 思考档位 / 自定义……）：等首条对话时一起写（§4.2 的"不能省"）。
     // 由 _gate 保护：两个写者——loop 的 AppendAsync（池线程）与主线程的 SetSessionName（P5.4 起可并发）。
@@ -285,7 +296,17 @@ internal sealed class SessionFacts : IDisposable
         {
             await WriteSetupFirstAsync(ct).ConfigureAwait(false);   // header → _pendingSetup（顺序不可换）
             await AwaitPendingWritesAsync().ConfigureAwait(false);   // 排队里的写先落地：文件顺序 = 链顺序
-            await store.AppendAsync(stamped, ct).ConfigureAwait(false);
+
+            // 写门必须在 AwaitPendingWritesAsync **之后**拿：排队写自己也要拿门，先拿门再等就是死锁（spec §4.15）。
+            await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await store.AppendAsync(stamped, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _writeGate.Release();
+            }
         }
         catch (Exception ex) when (!(ex is OperationCanceledException))
         {
@@ -297,32 +318,61 @@ internal sealed class SessionFacts : IDisposable
         return stamped;
     }
 
+    /// <summary>同步成员的追加：<b>立刻进索引</b>（盖章 + 进索引一次加锁），写盘排进队列（<b>不等 IO</b>）。</summary>
+    /// <param name="entry">还没填 <c>Id</c> / <c>ParentId</c> / <c>TimestampUtcTicks</c> 的条目（本方法负责 Stamp）。</param>
+    /// <returns><b>盖过章、且已经在索引里的那一条</b>（id / parentId / 时间已填）——调用方要用 id 才能引用它。</returns>
+    /// <remarks>
+    /// <para><b>与 <see cref="AppendAsync"/> 分工</b>：控制面（<see cref="SetSessionName"/>、<c>SetModel</c>、
+    /// <c>SetThinkingLevel</c>、<c>AppendEntry</c>）是同步成员，没有 await 可用，但「应用成功必须同时落 entry」
+    /// （spec §4.15）：所以走这条同步路——<see cref="EntryIndex.AppendFresh{T}"/> 把"取 leaf → 发号 → 进索引 →
+    /// 推进 leaf"压进一次加锁（内存立刻可见），写盘交给 <see cref="_pendingWrites"/> 的后台写完成。
+    /// 失败不回退索引，只记诊断（§7.7）。</para>
+    /// <para><b>懒创建口径与 <see cref="SetSessionName"/> 同款</b>：没有 store 或 <c>!_headerWritten</c> 时只进
+    /// <see cref="_pendingSetup"/>（G6：没有对话就不建文件），等首条对话一起写（T49）。</para>
+    /// <para><b>登记先于启动</b>：<see cref="WriteQueuedAsync"/> 的启动与 <see cref="_pendingWrites"/> 的 Add
+    /// 在同一把 <see cref="_gate"/> 锁里（spec §4.15）——否则并发 <see cref="FlushAsync"/> 可能漏等一条
+    /// 已经发出、还没登记的写。锁内没有 <c>await</c>：<c>WriteQueuedAsync</c> 只同步跑到它的第一个
+    /// <c>await _writeGate.WaitAsync()</c> 为止。</para>
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="entry"/> 为 <c>null</c>。</exception>
+    internal SessionEntry AppendSync(SessionEntry entry)
+    {
+        if (entry is null) throw new ArgumentNullException(nameof(entry));
+
+        // 盖章与进索引必须一次做完（AppendFresh）：分两次加锁的话，两次之间 loop 可能追加一条消息——
+        // 那条消息的 parentId 与这次追加相同、却排在它之后，于是从 leaf 往回走的父链上再也没有它。
+        // 它已经落盘，重载后 BuildIndex 给的是同一条链，永久掉出投影（D-282 的并发版，review I1）。
+        var stamped = _index.AppendFresh(entry);   // 立刻可见
+        var store = _store;
+        if (store is null || !_headerWritten)
+        {
+            lock (_gate) _pendingSetup.Add(stamped);
+            return stamped;
+        }
+
+        Task write;
+        lock (_gate)
+        {
+            write = WriteQueuedAsync(store, stamped);
+            _pendingWrites.Add(write);      // 登记先于启动：与创建同锁（spec §4.15）
+        }
+
+        return stamped;
+    }
+
     /// <summary>改名：追加一条 <see cref="SessionInfoEntry"/>。<b>同步</b>（<c>19</c> L624 冻结）。</summary>
     /// <param name="name">新名字；<c>null</c> = 清空名字。</param>
     /// <remarks>
     /// <para><b>先更索引、后落盘</b>（§4.7）：<see cref="SessionName"/> 要立刻可见，同步成员也不能等 IO。
     /// 文件还没建时只排进 <see cref="_pendingSetup"/>，等首条对话一起写（T20：既不建空文件、也不丢名字）。</para>
-    /// <para><b>文件已建时排队写</b>：本方法是同步的，所以只能把 <see cref="ISessionStore.AppendAsync"/> 的
-    /// <see cref="Task"/> 存进 <see cref="_pendingWrites"/>，由 <see cref="FlushAsync"/> 统一等。
+    /// <para><b>走 <see cref="AppendSync"/></b>（P5.5）：文件已建时把 <see cref="ISessionStore.AppendAsync"/> 的
+    /// <see cref="Task"/> 存进 <see cref="_pendingWrites"/>（经写门串行化），由 <see cref="FlushAsync"/> 统一等。
     /// <b>失败不回退索引</b>（§7.7 的取舍）：回退会让"名字闪一下又变回去"，而索引里那条与磁盘的差异
     /// 最多活到下次重启——重启后以文件为准，正是我们想要的。</para>
     /// </remarks>
     internal void SetSessionName(string name)
     {
-        // 盖章与进索引必须一次做完（AppendFresh）：分两次加锁的话，两次之间 loop 可能追加一条消息——
-        // 那条消息的 parentId 与这次改名相同、却排在改名之后，于是从 leaf 往回走的父链上再也没有它。
-        // 它已经落盘，重载后 BuildIndex 给的是同一条链，永久掉出投影（D-282 的并发版，review I1）。
-        var entry = _index.AppendFresh(new SessionInfoEntry { Name = name });   // 立刻可见
-
-        var store = _store;
-        if (store is null || !_headerWritten)
-        {
-            lock (_gate) _pendingSetup.Add(entry);
-            return;
-        }
-
-        var write = WriteQueuedAsync(store, entry);
-        lock (_gate) _pendingWrites.Add(write);
+        _ = AppendSync(new SessionInfoEntry { Name = name });
     }
 
     /// <summary>历史翻页（游标 + 方向 + 三个过滤器，spec §4.6）。</summary>
@@ -528,8 +578,12 @@ internal sealed class SessionFacts : IDisposable
     /// 那时 <see cref="SetSessionName"/> 可能又排进一条写，于是盘上顺序变成"排队的那条先、卡住的 setup 后"——
     /// 后者的 <c>parentId</c> 指向的节点会出现在它之后，读回时被当孤立丢掉。<b>这条不做处理</b>：修它要把
     /// 两条写路径合成一条串行链，代价远大于"两次连续 IO 失败之后丢一条改名"，而重启后以文件为准本来就正确。</para>
+    /// <para><b>整批在写门内</b>（P5.5，spec §4.15）：从 header 到 <see cref="_pendingSetup"/> 的每一条都在
+    /// <see cref="_writeGate"/> 里写——不是逐条拿门：逐条放门会让别的 <c>store.AppendAsync</c> 插进批中，
+    /// "header → setup 按加入顺序"就被拆开了。本方法只在 <see cref="AppendAsync"/>（写门之外）与
+    /// <see cref="FlushAsync"/> 里调，不会嵌套拿门。</para>
     /// <para><b>快照 / 写盘 / 摘除三段</b>：队列有两个写者（loop 的 <see cref="AppendAsync"/> 与主线程的
-    /// <see cref="SetSessionName"/>），所以锁内只做 <c>ToArray()</c> 与 <c>RemoveRange</c>，写盘在锁外
+    /// <see cref="SetSessionName"/> / <see cref="AppendSync"/>），所以锁内只做 <c>ToArray()</c> 与 <c>RemoveRange</c>，写盘在锁外
     /// （<b>不许有 <c>lock</c> 跨 <c>await</c></b>）。按索引遍历活列表会在 Add 撞进来时读到半截槽位（<c>null</c>），
     /// 那正是 review 抓到的 <c>ArgumentNullException (entry)</c>。</para>
     /// </remarks>
@@ -537,36 +591,44 @@ internal sealed class SessionFacts : IDisposable
     {
         var store = _store!;
 
-        if (!_headerWritten)
-        {
-            await store.AppendAsync(_header, ct).ConfigureAwait(false);
-            _headerWritten = true;
-        }
-
-        // 快照在锁里取、写盘在锁外做、摘除再回锁里——三段，<b>没有 lock 跨 await</b>。
-        // 快照是必须的：_pendingSetup 有两个写者（loop 的 AppendAsync 与主线程的 SetSessionName），
-        // 按索引遍历一份会变的 List 会漏条（Add 把元素插在"已读下标"之前）或读到写了一半的槽位（null）。
-        SessionEntry[] batch;
-        lock (_gate)
-        {
-            if (_pendingSetup.Count == 0) return;
-
-            batch = _pendingSetup.ToArray();
-        }
-
-        var written = 0;
+        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            for (; written < batch.Length; written++)
-                await store.AppendAsync(batch[written], ct).ConfigureAwait(false);
+            if (!_headerWritten)
+            {
+                await store.AppendAsync(_header, ct).ConfigureAwait(false);
+                _headerWritten = true;
+            }
+
+            // 快照在锁里取、写盘在锁外做、摘除再回锁里——三段，<b>没有 lock 跨 await</b>。
+            // 快照是必须的：_pendingSetup 有两个写者（loop 的 AppendAsync 与主线程的 SetSessionName / AppendSync），
+            // 按索引遍历一份会变的 List 会漏条（Add 把元素插在"已读下标"之前）或读到写了一半的槽位（null）。
+            SessionEntry[] batch;
+            lock (_gate)
+            {
+                if (_pendingSetup.Count == 0) return;
+
+                batch = _pendingSetup.ToArray();
+            }
+
+            var written = 0;
+            try
+            {
+                for (; written < batch.Length; written++)
+                    await store.AppendAsync(batch[written], ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                // 摘"已经写成功的那几条"，只从队头摘：写盘期间新 Add 的条目永远排在 batch 之后，不会被误摘。
+                if (written > 0)
+                {
+                    lock (_gate) _pendingSetup.RemoveRange(0, written);
+                }
+            }
         }
         finally
         {
-            // 摘"已经写成功的那几条"，只从队头摘：写盘期间新 Add 的条目永远排在 batch 之后，不会被误摘。
-            if (written > 0)
-            {
-                lock (_gate) _pendingSetup.RemoveRange(0, written);
-            }
+            _writeGate.Release();
         }
     }
 
@@ -593,17 +655,27 @@ internal sealed class SessionFacts : IDisposable
         await Task.WhenAll(snapshot).ConfigureAwait(false);
     }
 
-    /// <summary>同步成员那条路的后台写：先等闸门（无闸门时立即），失败只记诊断。</summary>
+    /// <summary>同步成员那条路的后台写：先等写门（<see cref="_writeGate"/>），失败只记诊断。</summary>
     /// <remarks>
-    /// <b>吞掉异常</b>：<see cref="SetSessionName"/> 早就返回了，没有地方能再抛给它；能做的只有把"哪一类写失败"
-    /// 记进诊断（不含正文）。任务本身因此不会 fault——<see cref="AwaitPendingWritesAsync"/> 的
-    /// <see cref="Task.WhenAll"/> 也就不会被一条失败的改名炸掉整次 flush。
+    /// <para><b>吞掉异常</b>：<see cref="AppendSync"/> / <see cref="SetSessionName"/> 早就返回了，没有地方能再抛给它；
+    /// 能做的只有把"哪一类写失败"记进诊断（不含正文）。任务本身因此不会 fault——<see cref="AwaitPendingWritesAsync"/> 的
+    /// <see cref="Task.WhenAll"/> 也就不会被一条失败的排队写炸掉整次 flush。</para>
+    /// <para><b>写门</b>（P5.5，spec §4.15）：与 <see cref="AppendAsync"/> 的直接写、<see cref="WriteSetupFirstAsync"/>
+    /// 的整批共用同一把 <see cref="_writeGate"/>，同一时刻只有一个 <see cref="ISessionStore.AppendAsync"/> 在跑。</para>
     /// </remarks>
     private async Task WriteQueuedAsync(ISessionStore store, SessionEntry entry)
     {
         try
         {
-            await store.AppendAsync(entry, CancellationToken.None).ConfigureAwait(false);
+            await _writeGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                await store.AppendAsync(entry, CancellationToken.None).ConfigureAwait(false);
+            }
+            finally
+            {
+                _writeGate.Release();
+            }
         }
         catch (Exception ex) when (!(ex is OperationCanceledException))
         {

@@ -10,6 +10,7 @@ using PiUnityAgent.Ai.Types;
 using PiUnityAgent.Runtime.Entries;
 using PiUnityAgent.Runtime.Facts;
 using PiUnityAgent.Runtime.Host;
+using PiUnityAgent.Runtime.Host.Assembly;
 using Xunit;
 
 namespace PiUnityAgent.Runtime.Tests;
@@ -595,6 +596,113 @@ public class FactSerializationTests
         files.Calls.Clear();
         await store.AppendAsync(new CustomEntry { Id = "e004", CustomType = "yaolao.flags" }, CancellationToken.None);
         Assert.DoesNotContain("flush", files.Calls);
+    }
+
+    // ═══ T49 / T50（P5.5）：SessionFacts.AppendSync + store 写门 ═══
+
+    [Fact]
+    public async Task AppendSync_is_visible_in_the_index_before_the_file_exists()
+    {
+        var files = new MemoryFileStore();
+        var store = new JsonlSessionStore(files, "World_w1/sessions/k.jsonl");
+        var facts = SessionFacts.Create(store, "w1", "k", files);
+
+        var first = facts.AppendSync(new ModelChangeEntry { Provider = "p", ModelId = "m1" });
+        Assert.False(store.Exists);                                  // 懒创建：不建空文件
+        Assert.Matches("^[0-9a-f]{8}$", first.Id);
+        Assert.Null(first.ParentId);
+        Assert.Contains(facts.Index.Path, e => e.Id == first.Id);
+
+        var user = await facts.AppendAsync(
+            new MessageEntry { Message = new UserMessage { Content = MessageContent.From("hi"), Timestamp = 1 } },
+            CancellationToken.None);
+        Assert.True(store.Exists);
+
+        var second = facts.AppendSync(new ThinkingLevelChangeEntry { ThinkingLevel = "high" });
+        Assert.Equal(user.Id, second.ParentId);                      // parent = 当时的 leaf
+        Assert.Equal(second.Id, facts.Index.LeafId);                 // leaf 推进
+        await facts.FlushAsync(CancellationToken.None);
+
+        var all = await store.ReadAllAsync(CancellationToken.None);
+        Assert.Contains(all, e => e is ThinkingLevelChangeEntry t && t.ThinkingLevel == "high");
+        Assert.Contains(all, e => e is ModelChangeEntry m && m.ModelId == "m1");
+    }
+
+    [Fact]
+    public async Task AppendSync_and_AppendAsync_never_overlap_in_the_store()
+    {
+        var inner = new JsonlSessionStore(new MemoryFileStore(), "World_w1/sessions/k.jsonl");
+        var tracking = new ConcurrencyTrackingStore(inner);
+        var facts = SessionFacts.Create(tracking, "w1", "k", null);
+
+        // 先建 header（首条对话），之后 AppendSync 走排队写路径
+        await facts.AppendAsync(
+            new MessageEntry { Message = new UserMessage { Content = MessageContent.From("hi"), Timestamp = 1 } },
+            CancellationToken.None);
+
+        var appends = Task.Run(async () =>
+        {
+            for (var i = 0; i < 100; i++)
+                await facts.AppendAsync(
+                    new MessageEntry { Message = new UserMessage { Content = MessageContent.From("x" + i), Timestamp = i } },
+                    CancellationToken.None);
+        });
+        var syncs = Task.Run(() =>
+        {
+            for (var i = 0; i < 100; i++)
+                facts.AppendSync(new ThinkingLevelChangeEntry { ThinkingLevel = "high" });
+        });
+
+        await Task.WhenAll(appends, syncs);
+        await facts.FlushAsync(CancellationToken.None);
+
+        Assert.Equal(1, tracking.MaxConcurrency);                    // 同一时刻只有一个 store.AppendAsync 在跑
+    }
+
+    /// <summary>并发探针：包一层真实 store，记录同一时刻有几个 <see cref="ISessionStore.AppendAsync"/> 在飞。</summary>
+    /// <remarks>本文件的私有嵌套类。先记并发、再故意让出 1ms（放慢写以放大交错窗口），最后转发给内层。</remarks>
+    private sealed class ConcurrencyTrackingStore : ISessionStore
+    {
+        private readonly ISessionStore _inner;
+        private int _inFlight;
+        private int _maxConcurrency;
+
+        public ConcurrencyTrackingStore(ISessionStore inner) => _inner = inner;
+
+        /// <summary>观测到的最大并发 <see cref="ISessionStore.AppendAsync"/> 数（写门生效时应为 1）。</summary>
+        public int MaxConcurrency => Volatile.Read(ref _maxConcurrency);
+
+        public string? Location => _inner.Location;
+
+        public bool Exists => _inner.Exists;
+
+        public async Task AppendAsync(FileEntry entry, CancellationToken ct)
+        {
+            var current = Interlocked.Increment(ref _inFlight);
+
+            // 记录历史最大值：CAS 循环，避免两个线程同时把大值覆盖成小值。
+            int observed;
+            while (current > (observed = Volatile.Read(ref _maxConcurrency)))
+            {
+                if (Interlocked.CompareExchange(ref _maxConcurrency, current, observed) == observed) break;
+            }
+
+            try
+            {
+                await Task.Delay(1).ConfigureAwait(false);
+                await _inner.AppendAsync(entry, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _inFlight);
+            }
+        }
+
+        public Task<IReadOnlyList<FileEntry>> ReadAllAsync(CancellationToken ct) => _inner.ReadAllAsync(ct);
+
+        public Task FlushAsync(CancellationToken ct) => _inner.FlushAsync(ct);
+
+        public Task DeleteAsync(CancellationToken ct) => _inner.DeleteAsync(ct);
     }
 
     /// <summary>记录调用序的 <see cref="IFileStore"/>：只记名字，行为转发给 <see cref="MemoryFileStore"/>。</summary>
