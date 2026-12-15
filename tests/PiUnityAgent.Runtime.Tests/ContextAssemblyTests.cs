@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using System.Linq;
 using PiUnityAgent.Ai.Types;
 using PiUnityAgent.Runtime.Host.Assembly;
+using PiUnityAgent.Runtime.Types;
 using Xunit;
 
 namespace PiUnityAgent.Runtime.Tests;
@@ -102,4 +103,58 @@ public sealed class TokenEstimatorTests
             new UserMessage { Content = MessageContent.From("efgh"), Timestamp = 2 },
             new UserMessage { Content = MessageContent.From("ijkl"), Timestamp = 3 },
         }));
+}
+
+public sealed class ResourceScannerTests
+{
+    [Fact]
+    public void Scan_reads_skills_lore_personas_and_reports_diagnostics()
+    {
+        using var res = new TestResources();
+        res.Write("skills/a/SKILL.md", "---\nname: alpha\ndescription: 甲技能\n---\n秘密正文不该进目录\n");
+        res.Write("skills/b/SKILL.md", "---\nname: beta\ndescription: 乙技能\ndisable-model-invocation: true\n---\n");
+        res.Write("skills/c/SKILL.md", "没有 frontmatter 的 SKILL.md\n");
+        res.Write("lore/x.md", "世界书正文");
+        res.Write("personas/p.md", "人设正文");
+
+        var scan = ResourceScanner.Scan(res.Source("skills", "lore", "personas", "other"));
+
+        Assert.Equal(3, scan.Catalog.Skills.Count);
+        var a = scan.Catalog.Skills.Single(s => s.SourcePath == "skills/a/SKILL.md");
+        Assert.Equal("alpha", a.Name);
+        Assert.Equal("甲技能", a.Description);
+        Assert.True(a.ModelVisible);
+        var b = scan.Catalog.Skills.Single(s => s.SourcePath == "skills/b/SKILL.md");
+        Assert.False(b.ModelVisible);
+        var c = scan.Catalog.Skills.Single(s => s.SourcePath == "skills/c/SKILL.md");
+        Assert.Equal("c", c.Name);                       // 缺 frontmatter → 目录名兜底
+        Assert.Null(c.Description);
+        Assert.True(c.ModelVisible);
+
+        Assert.Equal(new[] { "x" }, scan.Catalog.WorldBooks.Select(w => w.Name));
+        Assert.Equal("lore/x.md", Assert.Single(scan.Catalog.WorldBooks).SourcePath);
+        Assert.Equal(new[] { "世界书正文" }, scan.LoreBlocks);
+        Assert.Equal(new[] { "p" }, scan.Catalog.Personas.Select(p => p.Name));
+        Assert.Equal("personas/p.md", Assert.Single(scan.Catalog.Personas).SourcePath);
+
+        Assert.Contains(scan.Catalog.Diagnostics, d => d.Severity == DiagnosticSeverity.Warning && d.SourcePath == "skills/c/SKILL.md");
+        Assert.Contains(scan.Catalog.Diagnostics, d => d.Severity == DiagnosticSeverity.Info && d.SourcePath == "other");
+        Assert.Empty(scan.Catalog.Prompts);
+        Assert.Empty(scan.Catalog.Commands);
+        Assert.Empty(scan.Catalog.Extensions);
+    }
+
+    [Fact]
+    public void Scan_of_null_source_is_an_empty_catalog()
+    {
+        var scan = ResourceScanner.Scan(null);
+        Assert.Empty(scan.Catalog.Skills);
+        Assert.Empty(scan.Catalog.Personas);
+        Assert.Empty(scan.Catalog.WorldBooks);
+        Assert.Empty(scan.Catalog.Prompts);
+        Assert.Empty(scan.Catalog.Commands);
+        Assert.Empty(scan.Catalog.Extensions);
+        Assert.Empty(scan.Catalog.Diagnostics);
+        Assert.Empty(scan.LoreBlocks);
+    }
 }
