@@ -217,11 +217,16 @@ public sealed class RunLifecycleTests
         await facts.AppendAsync(
             new CompactionEntry { FirstKeptEntryId = "x", Summary = "压缩过的历史", TokensBefore = 10 },
             CancellationToken.None);
+        await facts.AppendAsync(
+            new ContextEditEntry { TargetId = "a1", Replacement = null },
+            CancellationToken.None);
 
         await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
 
-        var diagnostic = Assert.Single(facts.Diagnostics, d => d.Message.Contains(nameof(EntryKind.Compaction)));
+        var diagnostic = Assert.Single(facts.Diagnostics, d => d.Message.Contains(nameof(EntryKind.ContextEdit)));
 
+        Assert.Contains(nameof(EntryKind.ContextEdit), diagnostic.Message);
+        Assert.Contains("P5.8", diagnostic.Message);
         Assert.Equal(DiagnosticSeverity.Warning, diagnostic.Severity);
     }
 

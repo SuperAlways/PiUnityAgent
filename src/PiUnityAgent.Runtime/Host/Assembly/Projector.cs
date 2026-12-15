@@ -7,62 +7,84 @@ using PiUnityAgent.Runtime.Types;
 namespace PiUnityAgent.Runtime.Host.Assembly;
 
 // 20 §6 四步链的落点：②取路径 → ③裁压缩 → ④逐条转（+ 状态旁路）。
-// 本阶段只做"逐条转"与"状态旁路"：裁压缩要 compaction 基线（P5.6），窗口切分也归 P5.6，
-// 所以还没切过的 path 直接就是输入（"窗口 = 整条当前分支"）。
+// P5.6 起 ③ 裁压缩落地：按 path 里最后一条 CompactionEntry 把上下文裁成
+//   [headCompaction] + 保留区间 [FirstKeptEntryId, compaction)（跳过 MessageEntry{Message: SystemMessage}）
+//   + compaction 之后的全部；状态旁路仍扫完整 path（见规则 ②）。
 //
 // 六条不能改错的规则：
-//  ① 产出照 20 §6.4 的十一种表。九种返回 []：六种静默（thinking_level_change / model_change / usage /
-//     label / session_info / custom）+ 三种跳过（compaction / branch_summary / context_edit，还进
-//     SkippedKinds）——本阶段没有 API 能造出它们（压缩 = P5.6，导航 = P5.6，重试 = P5.8），
-//     所以"克制没做"这件事要交给调用方记一条诊断，不能在这里静默吞掉（23 附六：诊断给作者看）。
+//  ① 产出照 20 §6.4 的十一种表：compaction 只在裁切后索引 0 出消息（SystemMessage 快照 + 包裹摘要），
+//     branch_summary 出 1 条包裹摘要；context_edit 仍返回 [] 并进 SkippedKinds（P5.8 才实现）；
+//     另六种（thinking_level_change / model_change / usage / label / session_info / custom）静默返回 []。
+//     跳过的要交给调用方记一条诊断，不能在这里静默吞掉（23 附六：诊断给作者看）。
 //  ② 状态旁路必须扫**完整 path**（20 §6.6 / §6.8 第 3 条）：压缩会吃掉早期的 model_change，而"现在用什么模型"
-//     要回溯到压缩之前。ScanState 的形参刻意叫 path——P5.6 引入 window / contextEntries 之后，
-//     传进去的必须仍是完整 path，而不是裁过的那一份。**这是本节最容易写错的一处。**
+//     要回溯到压缩之前。ScanState 的形参刻意叫 path——传进去的必须是完整 path，而不是裁过的 contextEntries。
+//     **这是本节最容易写错的一处。**
 //  ③ 纯函数：不读 IO、不碰 SessionFacts、不写诊断、不抛（除 path 为 null）。同一个 path 恒等的结果，
 //     所以它可以被每次 run 前重算，也可以在测试里直接调。
-//  ④ SkippedKinds 按"一种 kind 一条"去重（首次出现顺序）：诊断是给作者看的，一次压缩记一条就够，
+//  ④ SkippedKinds 按"一种 kind 一条"去重（首次出现顺序）：诊断是给作者看的，一次跳过记一条就够，
 //     逐条记会把诊断刷屏。
-//  ⑤ content 为 null（手改文件）时补空、message 为 null 时不出消息：投影是每次 run 的必经之路，
-//     一条坏数据不该炸掉整次 run（20 §6.4 的"防手改文件"）。
+//  ⑤ content 为 null（手改文件）时补空、message 为 null 时不出消息、FirstKeptEntryId 找不到时保留区间为空且不抛：
+//     投影是每次 run 的必经之路，一条坏数据不该炸掉整次 run（20 §6.4 的"防手改文件"）。
 //  ⑥ Display / Details / Summarizable 不进消息（20 §6.7 / §6.9）：它们留在 entry 上给 UI 投影读；
 //     Summarizable = false 只影响压缩喂什么，不影响它进上下文。
 
-/// <summary>投影器：把当前分支翻成"模型看得到的消息 + 状态旁路"（<c>20</c> §6.4 / §6.6）。</summary>
+/// <summary>投影器：把当前分支翻成"模型看得到的消息 + 状态旁路"（<c>20</c> §6.3 / §6.4 / §6.6）。</summary>
 /// <remarks>
 /// <para><b>纯函数，不是组件</b>：没有状态、没有构造、没有 <see cref="IDisposable"/>。它的输入是一份快照
 /// （<c>Index.Path</c> 返回的是新列表），输出是一份新列表——主线程读 <c>SessionState.Messages</c> 时不会看到半成品。</para>
 /// <para><b>为什么 <see cref="ProjectionResult"/> 带 <c>SkippedKinds</c> 而不是自己写诊断</b>：诊断的载体是
-/// <see cref="SessionFacts"/>（它才持有诊断列表），而本类型刻意不认识它——一个只吃列表的函数才好测、才能在
-/// P5.6 被裁切逻辑原样复用。</para>
+/// <see cref="SessionFacts"/>（它才持有诊断列表），而本类型刻意不认识它——一个只吃列表的函数才好测、才能原样复用。</para>
 /// </remarks>
 internal static class Projector
 {
+    /// <summary>压缩摘要的包裹前缀（照抄 pi.net <c>Messages.cs:182-196</c>；测试可断）。</summary>
+    internal const string CompactionSummaryPrefix = "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
+
+    /// <summary>压缩摘要的包裹后缀。</summary>
+    internal const string CompactionSummarySuffix = "\n</summary>";
+
+    /// <summary>分支摘要的包裹前缀（照抄 pi.net <c>Messages.cs:182-196</c>；测试可断）。</summary>
+    internal const string BranchSummaryPrefix = "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n";
+
+    /// <summary>分支摘要的包裹后缀。</summary>
+    internal const string BranchSummarySuffix = "</summary>";
+
     /// <summary>"没有内容"的那一条（补空用）：与读侧把 JSON <c>null</c> 读成空 blocks 同口径。</summary>
     private static readonly ContentBlock[] EmptyBlocks = Array.Empty<ContentBlock>();
 
     /// <summary>补空时用的 <see cref="MessageContent"/>（不可变，可以共用同一份）。</summary>
     private static readonly MessageContent EmptyContent = MessageContent.From(EmptyBlocks);
 
-    /// <summary>把一条分支（root→leaf）翻成模型消息 + 状态（<c>20</c> §6.4）。</summary>
+    /// <summary>把一条分支（root→leaf）翻成模型消息 + 状态（<c>20</c> §6.3 / §6.4）。</summary>
     /// <param name="path">当前分支，root→leaf（<see cref="Facts.EntryIndex.Path"/> 给，已跳过 <c>session_info</c>）。</param>
     /// <param name="fallbackThinking">分支上没有任何 <c>thinking_level_change</c> 时用的档位（settings 的默认值）。</param>
-    /// <returns>消息快照 + 状态 + 本阶段刻意跳过的 kind（已去重）。</returns>
+    /// <returns>消息快照 + 状态 + 仍刻意跳过的 kind（已去重）+ 是否带 compaction system 快照。</returns>
     /// <remarks>
-    /// <para><b>顺序即语义</b>：消息按 path 顺序产出；thinking / model 是"最后一条生效"——assistant 记的物理模型
+    /// <para><b>先裁再转</b>（<c>20</c> §6.3）：找 <paramref name="path"/> 里<b>最后一条</b> <c>compaction</c>，
+    /// 上下文裁成「它自己 + 从 <c>FirstKeptEntryId</c> 到它之前的保留区间（跳过 <c>MessageEntry</c> 里的
+    /// <see cref="SystemMessage"/>）+ 它之后的全部」；没有 compaction 就是整条 <paramref name="path"/>。
+    /// <c>FirstKeptEntryId</c> 找不到（手改文件）→ 保留区间为空，不抛。</para>
+    /// <para><b>产出</b>：裁切后索引 0 的 compaction 出 <see cref="CompactionEntry.SystemMessage"/>（非 null 时原样）
+    /// + 1 条包裹摘要的 <see cref="UserMessage"/>；保留区里的其它 compaction 出 <c>[]</c> 且不进
+    /// <see cref="ProjectionResult.SkippedKinds"/>；<c>branch_summary</c> 出 1 条包裹摘要的 <see cref="UserMessage"/>；
+    /// <c>context_edit</c> 仍只进 <see cref="ProjectionResult.SkippedKinds"/>（P5.8 才实现）。</para>
+    /// <para><b>顺序即语义</b>：消息按裁切后的顺序产出；thinking / model 是"最后一条生效"——assistant 记的物理模型
     /// 也会参与赋值，所以后面一条 <c>model_change</c> 能覆盖它（<c>23</c> 附一之四的折叠规则）。</para>
-    /// <para><b>本阶段不产出</b>：<c>compaction</c> / <c>branch_summary</c> / <c>context_edit</c> 三种的正文
-    /// （P5.6 / P5.8），它们只进 <see cref="ProjectionResult.SkippedKinds"/>。</para>
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="path"/> 为 <c>null</c>（"没有分支"是空列表，不是 null）。</exception>
     internal static ProjectionResult Project(IReadOnlyList<SessionEntry> path, ThinkingLevel fallbackThinking)
     {
         if (path is null) throw new ArgumentNullException(nameof(path));
 
-        var messages = new List<Message>(path.Count);
+        var lastCompactionIndex = FindLastCompactionIndex(path);
+        var contextEntries = CropContextEntries(path, lastCompactionIndex, out var headCompaction);
+
+        var messages = new List<Message>(contextEntries.Count);
         var skipped = new List<EntryKind>(0);
 
-        foreach (var entry in path)
+        for (var i = 0; i < contextEntries.Count; i++)
         {
+            var entry = contextEntries[i];
             switch (entry)
             {
                 case MessageEntry message:
@@ -75,15 +97,22 @@ internal static class Projector
                     messages.Add(ProjectCustomMessage(custom));
                     break;
 
-                case CompactionEntry _:
-                    AddSkipped(skipped, EntryKind.Compaction);
+                case CompactionEntry compaction when i == 0:
+                    // 裁切后索引 0 的 compaction（headCompaction）：快照（非 null 时原样）+ 包裹摘要。
+                    if (compaction.SystemMessage is not null) messages.Add(compaction.SystemMessage);
+                    messages.Add(ProjectSummaryMessage(CompactionSummaryPrefix, compaction.Summary, CompactionSummarySuffix, compaction.TimestampUtcTicks));
                     break;
 
-                case BranchSummaryEntry _:
-                    AddSkipped(skipped, EntryKind.BranchSummary);
+                case CompactionEntry _:
+                    // 保留区里的旧 compaction：[]，**不进 SkippedKinds**（它不是"克制没做"）。
+                    break;
+
+                case BranchSummaryEntry branchSummary:
+                    messages.Add(ProjectSummaryMessage(BranchSummaryPrefix, branchSummary.Summary, BranchSummarySuffix, branchSummary.TimestampUtcTicks));
                     break;
 
                 case ContextEditEntry _:
+                    // P5.8 才实现：仍进 SkippedKinds，由调用方记诊断。
                     AddSkipped(skipped, EntryKind.ContextEdit);
                     break;
 
@@ -95,11 +124,94 @@ internal static class Projector
         }
 
         // 状态旁路单独一遍，输入永远是完整 path（规则 ②）：与上面的"逐条转"分开写，
-        // 是为了让 P5.6 裁切 contextEntries 时不可能顺手把它一起裁掉。
+        // 是为了让裁切 contextEntries 时不可能顺手把它一起裁掉。
         ScanState(path, fallbackThinking, out var thinkingLevel, out var model);
 
-        return new ProjectionResult(messages.ToArray(), thinkingLevel, model, skipped.ToArray());
+        return new ProjectionResult(
+            messages.ToArray(),
+            thinkingLevel,
+            model,
+            skipped.ToArray(),
+            headCompaction is not null && headCompaction.SystemMessage is not null);
     }
+
+    /// <summary>找 <paramref name="path"/> 里最后一条 <see cref="CompactionEntry"/> 的索引；没有 → -1。</summary>
+    private static int FindLastCompactionIndex(IReadOnlyList<SessionEntry> path)
+    {
+        for (var i = path.Count - 1; i >= 0; i--)
+        {
+            if (path[i] is CompactionEntry) return i;
+        }
+
+        return -1;
+    }
+
+    /// <summary>按最后一条 compaction 裁出 <c>contextEntries</c>（<c>20</c> §6.3 / spec §4.7）。</summary>
+    /// <param name="path">完整分支（root→leaf）。</param>
+    /// <param name="lastCompactionIndex">最后一条 compaction 的索引；-1 = 没有。</param>
+    /// <param name="headCompaction">裁切后的头部 compaction（索引 0）；没有 compaction → <c>null</c>。</param>
+    /// <remarks>
+    /// <para><b>没有 compaction</b> → 原样返回 <paramref name="path"/>（不复制）。</para>
+    /// <para><b>有 compaction</b> → <c>[headCompaction]</c> + 保留区间 + 之后区间。保留区间从
+    /// <c>FirstKeptEntryId</c> 在 <c>path[0..lastCompactionIndex)</c> 里按 <c>Id</c> 找到的那一条起，到 compaction 之前；
+    /// 里面的 <c>MessageEntry{ Message: SystemMessage }</c> 跳过（system 归 compaction 的快照管）。
+    /// 找不到 id / 空串（手改文件）→ 保留区间为空，不抛。</para>
+    /// <para><b>之后区间</b> <c>(lastCompactionIndex, path.Count)</c> 全部保留。</para>
+    /// </remarks>
+    private static IReadOnlyList<SessionEntry> CropContextEntries(
+        IReadOnlyList<SessionEntry> path,
+        int lastCompactionIndex,
+        out CompactionEntry? headCompaction)
+    {
+        if (lastCompactionIndex < 0)
+        {
+            headCompaction = null;
+            return path;
+        }
+
+        headCompaction = (CompactionEntry)path[lastCompactionIndex];
+        var contextEntries = new List<SessionEntry>(path.Count - lastCompactionIndex + 1) { headCompaction };
+
+        var firstKeptId = headCompaction.FirstKeptEntryId;
+        var firstKeptIndex = -1;
+        if (!string.IsNullOrEmpty(firstKeptId))
+        {
+            for (var i = 0; i < lastCompactionIndex; i++)
+            {
+                if (path[i].Id != firstKeptId) continue;
+
+                firstKeptIndex = i;
+                break;
+            }
+        }
+
+        if (firstKeptIndex >= 0)
+        {
+            for (var i = firstKeptIndex; i < lastCompactionIndex; i++)
+            {
+                if (path[i] is MessageEntry { Message: SystemMessage }) continue;
+
+                contextEntries.Add(path[i]);
+            }
+        }
+
+        for (var i = lastCompactionIndex + 1; i < path.Count; i++)
+            contextEntries.Add(path[i]);
+
+        return contextEntries;
+    }
+
+    /// <summary>把摘要正文包成一条 <see cref="UserMessage"/>（时间取 entry 的）。</summary>
+    /// <param name="prefix">包裹前缀（压缩 / 分支各一套）。</param>
+    /// <param name="summary">摘要正文。</param>
+    /// <param name="suffix">包裹后缀。</param>
+    /// <param name="timestamp">entry 的时间戳（Unix 毫秒）。</param>
+    private static UserMessage ProjectSummaryMessage(string prefix, string summary, string suffix, long timestamp)
+        => new UserMessage
+        {
+            Content = MessageContent.From(prefix + summary + suffix),
+            Timestamp = timestamp,
+        };
 
     /// <summary>状态旁路（<c>20</c> §6.6）：<paramref name="path"/> 必须是<b>完整</b>分支，不是裁过的 <c>contextEntries</c>。</summary>
     /// <param name="path">完整分支（root→leaf）。</param>
@@ -197,19 +309,23 @@ internal static class Projector
         => Enum.TryParse(value, ignoreCase: true, out level);
 }
 
-/// <summary>一次投影的结果：模型看得到的消息 + 状态旁路 + 本阶段刻意跳过的 kind（<c>20</c> §6.1 的形状）。</summary>
+/// <summary>一次投影的结果：模型看得到的消息 + 状态旁路 + 仍刻意跳过的 kind + compaction system 快照标志（<c>20</c> §6.1 的形状）。</summary>
 /// <param name="Messages">要发出去的整份消息（新数组，COW 快照，不是活列表）。</param>
 /// <param name="ThinkingLevel">这次 run 该用的思考档位。</param>
 /// <param name="Model">这次 run 该用的模型；<c>null</c> = 分支上没有模型线索（用 settings 的默认）。</param>
-/// <param name="SkippedKinds">本阶段不产出消息的 kind（已去重、首次出现顺序），由调用方记诊断。</param>
+/// <param name="SkippedKinds">仍不产出消息的 kind（已去重、首次出现顺序），由调用方记诊断。</param>
+/// <param name="HasCompactionSystemSnapshot">裁切后索引 0 的 compaction 带非 null <see cref="CompactionEntry.SystemMessage"/> → <c>true</c>：
+/// <see cref="Messages"/> 里已有那份快照，调用方据此决定不再 prepend 新 system。</param>
 /// <remarks>
 /// <para><b>为什么 <see cref="Model"/> 可空</b>：新建会话、或分支上还没有 assistant / <c>model_change</c> 时，
 /// "该用哪个模型"不是投影能回答的——那是 settings 的事（<c>19</c> A.4b）。给一个假默认会掩盖"用错了默认模型"。</para>
-/// <para><b><see cref="SkippedKinds"/> 是本阶段的门面</b>：P5.6 / P5.8 把三种实现出来之后它会恒空，
-/// 而"恒空"正是可以删掉它的时候——在那之前，它是"克制没做"的唯一证据。</para>
+/// <para><b><see cref="SkippedKinds"/> 现在只剩 <c>ContextEdit</c></b>：P5.6 已实现 compaction / branch_summary 的产出，
+/// 重试归 P5.8。它判的是 kind 本身，不是"首条消息是不是 <see cref="SystemMessage"/>"——Core 的工具声明
+/// <c>SystemMessage</c> 也在投影里且可能是首条。</para>
 /// </remarks>
 internal sealed record ProjectionResult(
     IReadOnlyList<Message> Messages,
     ThinkingLevel ThinkingLevel,
     ModelRef? Model,
-    IReadOnlyList<EntryKind> SkippedKinds);
+    IReadOnlyList<EntryKind> SkippedKinds,
+    bool HasCompactionSystemSnapshot);

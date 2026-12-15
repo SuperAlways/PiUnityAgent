@@ -407,7 +407,9 @@ internal sealed class AgentLoop : IDisposable
                 foreach (var kind in projection.SkippedKinds)
                 {
                     // 不带正文（23 附六 的脱敏口径）：诊断包是给作者看的，而 entry 正文可能是玩家对话。
-                    facts.ReportDiagnostic("投影跳过 " + kind + "：本阶段没有该 kind 的正文（spec §4.5）");
+                    facts.ReportDiagnostic(kind == EntryKind.ContextEdit
+                        ? "投影跳过 ContextEdit：P5.8 才实现（spec §4.7）"
+                        : "投影跳过 " + kind + "：本阶段没有该 kind 的正文");
                 }
 
                 // system 一律给一条，空串也给（31 发现 2 / 20 §11.3）：provider 侧"没有 system"与"system 是空串"
