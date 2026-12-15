@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -21,7 +22,12 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 /// <remarks>
 /// <para><b>合并（<c>D-045</c>）</b>：候选 = <c>builtin</c> 在前、<c>user</c> 在后；同名<b>后者覆盖前者且原位替换</b>——
 /// 注册序不变（builtin 的顺序；被 user 覆盖的那一格换成 user 的实例），只有 user 才有的名字按 <c>options.Tools</c>
-/// 的顺序追加。每条记 <see cref="ToolSource"/>（<c>builtin → Builtin</c> / <c>user → Custom</c>），<c>SourceName</c> 恒 <c>null</c>。</para>
+/// 的顺序追加。每条记 <see cref="ToolSource"/>（<c>builtin → Builtin</c> / <c>user → Custom</c>）与
+/// <see cref="Entry.SourceName"/>（构造期的 builtin / user 注册项为 <c>null</c>；动态注册可携带扩展名）。</para>
+/// <para><b>动态注册（COW + undo）</b>：<see cref="AddTool"/> / <see cref="AddGuard"/> 供扩展注册面在运行期增量注册。
+/// 每次成功调用都在既有 <see cref="_gate"/> 内建新数组 / 新字典并换引用（旧快照一个字节都不改），返回的 undo 闭包
+/// 把调用前的快照原样换回（含 <c>Status.ActiveToolNames</c>）——重复调用幂等。读侧一律
+/// <see cref="Volatile.Read{T}(ref T)"/> 取当前快照，不拿锁。锁内只做数组 / 字典构建与换引用，不 await、不发布事件。</para>
 /// <para><b>初始 active = 全部注册项</b>（<c>18</c> §三之一「注册即激活」），构造结尾把全部名字写进
 /// <see cref="SessionState.Status"/> 的 <c>ActiveToolNames</c>——装配链为此把 <see cref="SessionState"/>
 /// 的构造点从 <see cref="AgentLoop"/> 挪到了工厂的 <c>session</c> 步。</para>
@@ -38,27 +44,32 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 /// </remarks>
 internal sealed class ToolRegistry : IDisposable
 {
-    /// <summary>合并后的注册项（注册序、名字唯一）。构造后只读。</summary>
-    private readonly Entry[] _entries;
+    /// <summary>合并后的注册项（注册序、名字唯一）。COW 快照：构造与 <see cref="AddTool"/> 换引用。</summary>
+    private Entry[] _entries;
 
     private readonly SessionFacts _facts;
     private readonly SessionState _state;
     private readonly EventDispatcher _events;
-    private readonly IReadOnlyList<IToolGuard> _guards;
+
+    /// <summary>Guard 链（注册顺序 = 调用顺序）。COW 快照：构造与 <see cref="AddGuard"/> 换引用。</summary>
+    private IToolGuard[] _guards;
+
     private readonly string _sessionKey;
 
-    /// <summary>保护 <see cref="_active"/> / <see cref="_activeAgentTools"/> 的换引用与
+    /// <summary>保护 <see cref="_entries"/> / <see cref="_adapters"/> / <see cref="_allAgentTools"/> /
+    /// <see cref="_active"/> / <see cref="_activeAgentTools"/> / <see cref="_guards"/> 的换引用与
     /// <c>Status.ActiveToolNames</c> 的同步写入（主线程写、loop 线程读）。</summary>
     private readonly object _gate = new object();
 
     /// <summary>当前 active 的 <see cref="ITool"/> 快照（注册序）。只换引用、不原地改。</summary>
     private ITool[] _active;
 
-    /// <summary>适配器缓存：<b>按 <see cref="ITool"/> 引用相等</b>（同一次注册只 <c>ToAgentTool</c> 一次）。构造后只读。</summary>
-    private readonly Dictionary<ITool, AgentTool> _adapters;
+    /// <summary>适配器缓存：<b>按 <see cref="ITool"/> 引用相等</b>（同一次注册只 <c>ToAgentTool</c> 一次）。
+    /// COW 快照：<see cref="AddTool"/> 建新字典后换引用（旧字典留给 undo）。</summary>
+    private Dictionary<ITool, AgentTool> _adapters;
 
-    /// <summary>全注册表的适配器快照（注册序）。构造后只读。</summary>
-    private readonly AgentTool[] _allAgentTools;
+    /// <summary>全注册表的适配器快照（注册序）。COW 快照：构造与 <see cref="AddTool"/> 换引用。</summary>
+    private AgentTool[] _allAgentTools;
 
     /// <summary>当前 active 的适配器快照（注册序）；<see cref="SetActiveTools"/> 换引用。</summary>
     private AgentTool[] _activeAgentTools;
@@ -100,7 +111,7 @@ internal sealed class ToolRegistry : IDisposable
         _facts = facts;
         _state = state;
         _events = events;
-        _guards = guards;
+        _guards = guards.ToArray();
         _sessionKey = sessionKey;
 
         // 同一张表按顺序吃两个列表：同名查回原槽位换成后一条（保持注册序），新名字追加。
@@ -145,7 +156,8 @@ internal sealed class ToolRegistry : IDisposable
     internal IReadOnlyList<AgentTool> ActiveAgentTools => Volatile.Read(ref _activeAgentTools);
 
     /// <summary>全注册表的适配器快照（注册序）：<see cref="RunToolAsync"/> 与嵌套调用的解析范围 = 全注册表。</summary>
-    internal IReadOnlyList<AgentTool> AllAgentTools => _allAgentTools;
+    /// <remarks>只在构造 / <see cref="AddTool"/> / undo 时换引用（旧快照不变）；读侧用 <see cref="Volatile.Read{T}(ref T)"/>，不抛（已销毁也照常读）。</remarks>
+    internal IReadOnlyList<AgentTool> AllAgentTools => Volatile.Read(ref _allAgentTools);
 
     /// <summary>这个工具是不是累加型副作用（<see cref="SideEffectKind.Accumulative"/>）：扫<b>全注册表</b>，不只看 active。</summary>
     /// <param name="toolName">工具名；<c>null</c> / 空串 / 未注册 → <c>false</c>。</param>
@@ -158,13 +170,158 @@ internal sealed class ToolRegistry : IDisposable
     {
         if (toolName is null) return false;
 
-        foreach (var entry in _entries)
+        var entries = Volatile.Read(ref _entries);
+        foreach (var entry in entries)
         {
             if (string.Equals(entry.Tool.Name, toolName, StringComparison.Ordinal))
                 return entry.Tool.SideEffect == SideEffectKind.Accumulative;
         }
 
         return false;
+    }
+
+    /// <summary>动态注册（或同名原位替换）一个工具，返回恢复调用前快照的 undo 闭包。</summary>
+    /// <param name="tool">工具实例；按引用复用适配器缓存。</param>
+    /// <param name="source">工具来源（扩展 = <see cref="ToolSource.Extension"/>）。</param>
+    /// <param name="sourceName">来源名（扩展名；builtin / user 可传 <c>null</c>）。</param>
+    /// <param name="defaultActive">是否把 <paramref name="tool"/> 的名字并入 active 名字集合（<c>false</c> = 保持原集合）。</param>
+    /// <returns>undo：把调用前的 <c>_entries</c> / <c>_adapters</c> / <c>_allAgentTools</c> / <c>_active</c> /
+    /// <c>_activeAgentTools</c> 与 <c>Status.ActiveToolNames</c> 原样换回（幂等）。</returns>
+    /// <remarks>
+    /// <para><b>COW + undo</b>：锁内建新数组 / 新字典再 <see cref="Volatile.Write{T}(ref T, T)"/> 换引用（旧快照一个字节都不改），
+    /// 读侧只 <see cref="Volatile.Read{T}(ref T)"/>；返回的 undo 闭包同样在 <see cref="_gate"/> 内把旧引用换回，
+    /// 不校验已销毁（扩展注销可在会话销毁后收尾）。</para>
+    /// <para><b>同名原位替换</b>（保持注册序；<see cref="Entry.Source"/> / <see cref="Entry.SourceName"/> 换成新的），
+    /// 新名追加到末尾；适配器按 <see cref="ITool"/> 引用复用（旧 <c>_adapters</c> 里已有则复用，否则
+    /// <c>ToAgentTool</c> 新建）。</para>
+    /// <para><b>active 重投影</b>：active 名字集合 = 原 active 名字集合（<c>defaultActive</c> 时再并上 <c>tool.Name</c>），
+    /// 按新 <c>_entries</c> 的注册序重排生成 <c>_active</c> / <c>_activeAgentTools</c> 与 <c>Status.ActiveToolNames</c>——
+    /// 同名替换后 active 指向新实例（原 active 名字仍保留）。</para>
+    /// </remarks>
+    /// <exception cref="ObjectDisposedException">已 <see cref="Dispose"/>。</exception>
+    /// <exception cref="ArgumentNullException"><paramref name="tool"/> 为 <c>null</c>。</exception>
+    /// <exception cref="ArgumentException"><paramref name="tool"/> 的 <see cref="ITool.Name"/> 为 <c>null</c> 或空串。</exception>
+    internal Action AddTool(ITool tool, ToolSource source, string? sourceName, bool defaultActive)
+    {
+        ThrowIfDisposed();
+        if (tool is null) throw new ArgumentNullException(nameof(tool));
+        if (string.IsNullOrEmpty(tool.Name)) throw new ArgumentException("工具名不能为空", nameof(tool));
+
+        lock (_gate)
+        {
+            var oldEntries = Volatile.Read(ref _entries);
+            var oldAdapters = Volatile.Read(ref _adapters);
+            var oldAllAgentTools = Volatile.Read(ref _allAgentTools);
+            var oldActive = Volatile.Read(ref _active);
+            var oldActiveAgentTools = Volatile.Read(ref _activeAgentTools);
+            var oldActiveNames = _state.Status.ActiveToolNames;
+
+            var name = tool.Name;
+            var entry = new Entry(tool, source, sourceName);
+
+            // 同名原位替换（保持注册序），新名追加。
+            var slot = -1;
+            for (var i = 0; i < oldEntries.Length; i++)
+            {
+                if (string.Equals(oldEntries[i].Tool.Name, name, StringComparison.Ordinal))
+                {
+                    slot = i;
+                    break;
+                }
+            }
+
+            var newEntries = new Entry[slot >= 0 ? oldEntries.Length : oldEntries.Length + 1];
+            Array.Copy(oldEntries, newEntries, oldEntries.Length);
+            if (slot >= 0) newEntries[slot] = entry;
+            else newEntries[oldEntries.Length] = entry;
+
+            // 适配器按 ITool 引用复用：只给新注册项建新字典（旧字典留给 undo / 旧快照）。
+            var newAdapters = new Dictionary<ITool, AgentTool>(newEntries.Length, ReferenceComparer.Instance);
+            var newAllAgentTools = new AgentTool[newEntries.Length];
+            for (var i = 0; i < newEntries.Length; i++)
+            {
+                var entryTool = newEntries[i].Tool;
+                if (!newAdapters.TryGetValue(entryTool, out var adapter))
+                {
+                    if (!oldAdapters.TryGetValue(entryTool, out adapter))
+                        adapter = ToolAdapter.ToAgentTool(entryTool, ExecuteFromCoreAsync);
+                    newAdapters[entryTool] = adapter;
+                }
+
+                newAllAgentTools[i] = adapter;
+            }
+
+            // active 名字集合 = 原集合（defaultActive 时并上 {name}），按新注册序重投影。
+            var activeNames = new HashSet<string>(StringComparer.Ordinal);
+            for (var i = 0; i < oldActive.Length; i++) activeNames.Add(oldActive[i].Name);
+            if (defaultActive) activeNames.Add(name);
+
+            var activeTools = new List<ITool>(newEntries.Length);
+            var activeAdapters = new List<AgentTool>(newEntries.Length);
+            var activeToolNames = new List<string>(newEntries.Length);
+            for (var i = 0; i < newEntries.Length; i++)
+            {
+                var entryTool = newEntries[i].Tool;
+                if (!activeNames.Contains(entryTool.Name)) continue;
+
+                activeTools.Add(entryTool);
+                activeAdapters.Add(newAllAgentTools[i]);
+                activeToolNames.Add(entryTool.Name);
+            }
+
+            var newActive = activeTools.ToArray();
+            var newActiveAgentTools = activeAdapters.ToArray();
+            var newActiveNames = activeToolNames.ToArray();
+
+            Volatile.Write(ref _entries, newEntries);
+            Volatile.Write(ref _adapters, newAdapters);
+            Volatile.Write(ref _allAgentTools, newAllAgentTools);
+            Volatile.Write(ref _active, newActive);
+            Volatile.Write(ref _activeAgentTools, newActiveAgentTools);
+            _state.SetActiveToolNames(newActiveNames);
+
+            return () =>
+            {
+                lock (_gate)
+                {
+                    Volatile.Write(ref _entries, oldEntries);
+                    Volatile.Write(ref _adapters, oldAdapters);
+                    Volatile.Write(ref _allAgentTools, oldAllAgentTools);
+                    Volatile.Write(ref _active, oldActive);
+                    Volatile.Write(ref _activeAgentTools, oldActiveAgentTools);
+                    _state.SetActiveToolNames(oldActiveNames);
+                }
+            };
+        }
+    }
+
+    /// <summary>动态追加一个 Guard 到链尾（= 构造期 <c>guards</c> 之后），返回恢复旧数组的 undo 闭包。</summary>
+    /// <param name="guard">护栏；调用序 = 注册序。</param>
+    /// <returns>undo：把 <c>_guards</c> 换回调用前的数组（幂等）。</returns>
+    /// <remarks>COW 数组换引用（<see cref="_gate"/> 内）；<see cref="CheckGuardAsync"/> 读局部快照，旧数组一个字节都不改。</remarks>
+    /// <exception cref="ObjectDisposedException">已 <see cref="Dispose"/>。</exception>
+    /// <exception cref="ArgumentNullException"><paramref name="guard"/> 为 <c>null</c>。</exception>
+    internal Action AddGuard(IToolGuard guard)
+    {
+        ThrowIfDisposed();
+        if (guard is null) throw new ArgumentNullException(nameof(guard));
+
+        lock (_gate)
+        {
+            var oldGuards = Volatile.Read(ref _guards);
+            var newGuards = new IToolGuard[oldGuards.Length + 1];
+            Array.Copy(oldGuards, newGuards, oldGuards.Length);
+            newGuards[oldGuards.Length] = guard;
+            Volatile.Write(ref _guards, newGuards);
+
+            return () =>
+            {
+                lock (_gate)
+                {
+                    Volatile.Write(ref _guards, oldGuards);
+                }
+            };
+        }
     }
 
     /// <summary>改这一轮的工具集（传工具名）；返回实际生效的集合（未注册的名字被忽略并产一条 diagnostic）。</summary>
@@ -210,9 +367,11 @@ internal sealed class ToolRegistry : IDisposable
             _facts.ReportDiagnostic("未注册的工具名已忽略：" + string.Join(", ", ignored));
 
         // 生效集按注册序输出（不是入参顺序）：requested 只当 membership 用。
+        var entries = Volatile.Read(ref _entries);
+        var adapters = Volatile.Read(ref _adapters);
         var effective = new List<string>(requested.Count);
         var active = new List<ITool>(requested.Count);
-        foreach (var entry in _entries)
+        foreach (var entry in entries)
         {
             var name = entry.Tool.Name;
             if (!requested.Contains(name)) continue;
@@ -224,7 +383,7 @@ internal sealed class ToolRegistry : IDisposable
         var effectiveNames = effective.ToArray();
         var activeTools = active.ToArray();
         var activeAdapters = new AgentTool[activeTools.Length];
-        for (var i = 0; i < activeTools.Length; i++) activeAdapters[i] = _adapters[activeTools[i]];
+        for (var i = 0; i < activeTools.Length; i++) activeAdapters[i] = adapters[activeTools[i]];
 
         lock (_gate)
         {
@@ -242,7 +401,8 @@ internal sealed class ToolRegistry : IDisposable
     /// <remarks>
     /// <para><b>11 个字段一个不少</b>：<see cref="ITool"/> 上没有的 <c>Label</c> / <c>SourceName</c> /
     /// <c>RunsOnMainThread</c> / <c>PromptSnippet</c> / <c>PromptGuidelines</c> 在这里定格
-    /// （<c>Label = Name</c>、<c>SourceName = null</c>、<c>RunsOnMainThread = false</c>、两个提示位 <c>null</c>）；
+    /// （<c>Label = Name</c>、<c>SourceName = entry.SourceName</c>、<c>RunsOnMainThread = false</c>、两个提示位 <c>null</c>）；
+    /// <c>SourceName</c> 取注册项的来源名（构造期 builtin / user 为 <c>null</c>，动态注册的扩展工具为扩展名）；
     /// <c>ParameterSchema</c> 直接给 <see cref="ITool.Parameters"/>（同一引用，schema 不复制）。</para>
     /// <para><b>已销毁 / 已取消都抛</b>：先 <c>ct.ThrowIfCancellationRequested()</c> 再 <c>ThrowIfDisposed()</c>
     /// （与 <see cref="SetActiveTools"/> 的"参数类错误在前"同一口径：取消是调用方的即时意图）。</para>
@@ -256,14 +416,15 @@ internal sealed class ToolRegistry : IDisposable
         ct.ThrowIfCancellationRequested();
         ThrowIfDisposed();
 
+        var entries = Volatile.Read(ref _entries);
         var active = Volatile.Read(ref _active);
         var activeNames = new HashSet<string>(StringComparer.Ordinal);
         foreach (var tool in active) activeNames.Add(tool.Name);
 
-        var catalog = new ToolInfo[_entries.Length];
-        for (var i = 0; i < _entries.Length; i++)
+        var catalog = new ToolInfo[entries.Length];
+        for (var i = 0; i < entries.Length; i++)
         {
-            var entry = _entries[i];
+            var entry = entries[i];
             var tool = entry.Tool;
             catalog[i] = new ToolInfo(
                 Name: tool.Name,
@@ -271,7 +432,7 @@ internal sealed class ToolRegistry : IDisposable
                 Description: tool.Description,
                 ParameterSchema: tool.Parameters,
                 Source: entry.Source,
-                SourceName: null,
+                SourceName: entry.SourceName,
                 RunsOnMainThread: false,
                 ExecutionMode: tool.ExecutionMode,
                 IsActive: activeNames.Contains(tool.Name),
@@ -298,16 +459,17 @@ internal sealed class ToolRegistry : IDisposable
     /// </remarks>
     internal async Task<BeforeToolCallResult?> CheckGuardAsync(BeforeToolCallContext c, CancellationToken ct)
     {
-        if (_guards.Count == 0) return null;
+        var guards = Volatile.Read(ref _guards);
+        if (guards.Length == 0) return null;
 
         var invocation = new ToolInvocation(
             c.ToolCall.Id, ToolAdapter.InputIdOf(c.ToolCall.Id), c.ToolCall.Name, c.Args);
         var recorder = _currentNested.Value ?? GetOrAddPending(invocation.ToolCallId);
         var ctx = new ToolContext(_facts, _state, _sessionKey, invocation, recorder, this);
 
-        for (var i = 0; i < _guards.Count; i++)
+        for (var i = 0; i < guards.Length; i++)
         {
-            var decision = await _guards[i].CheckAsync(invocation, ctx, ct).ConfigureAwait(false);
+            var decision = await guards[i].CheckAsync(invocation, ctx, ct).ConfigureAwait(false);
             if (decision is null) continue;     // null = 放行
 
             if (decision.RequireUserConfirmation)
@@ -670,7 +832,8 @@ internal sealed class ToolRegistry : IDisposable
     /// <summary>注册表里是否有这个工具名（注册序线性扫；工具数是个位数～几十，不开字典）。</summary>
     private bool Contains(string name)
     {
-        foreach (var entry in _entries)
+        var entries = Volatile.Read(ref _entries);
+        foreach (var entry in entries)
         {
             if (string.Equals(entry.Tool.Name, name, StringComparison.Ordinal)) return true;
         }
@@ -698,9 +861,9 @@ internal sealed class ToolRegistry : IDisposable
             }
 
             if (slot >= 0)
-                merged[slot] = new Entry(tool, source);    // 同名：原位替换（保持注册序；来源跟着后一条）
+                merged[slot] = new Entry(tool, source, null);    // 同名：原位替换（保持注册序；来源跟着后一条；构造期无来源名）
             else
-                merged.Add(new Entry(tool, source));       // 新名：按候选顺序追加
+                merged.Add(new Entry(tool, source, null));       // 新名：按候选顺序追加
         }
     }
 
@@ -714,17 +877,21 @@ internal sealed class ToolRegistry : IDisposable
         public int GetHashCode(ITool obj) => RuntimeHelpers.GetHashCode(obj);
     }
 
-    /// <summary>一个注册项：工具实例 + 它从哪来（<see cref="ToolSource"/>）。</summary>
+    /// <summary>一个注册项：工具实例 + 它从哪来（<see cref="ToolSource"/>）+ 来源名。</summary>
     private readonly struct Entry
     {
-        internal Entry(ITool tool, ToolSource source)
+        internal Entry(ITool tool, ToolSource source, string? sourceName)
         {
             Tool = tool;
             Source = source;
+            SourceName = sourceName;
         }
 
         internal ITool Tool { get; }
 
         internal ToolSource Source { get; }
+
+        /// <summary>来源名（扩展名，如 <c>modA</c>）；构造期的 builtin / user 注册项为 <c>null</c>。</summary>
+        internal string? SourceName { get; }
     }
 }
