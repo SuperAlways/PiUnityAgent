@@ -1,0 +1,259 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using PiUnityAgent.Ai.Providers;
+using PiUnityAgent.Ai.Providers.Auth;
+using PiUnityAgent.Ai.Types;
+using PiUnityAgent.Runtime.Contracts;
+using PiUnityAgent.Runtime.Host;
+using PiUnityAgent.Runtime.Types;
+
+namespace PiUnityAgent.Runtime.Host.Assembly;
+
+/// <summary>模型面的生产实现：<see cref="IModelPort"/> + <see cref="IModelCatalog"/> + <see cref="ICredentialStore"/>（spec §4.3–§4.5）。</summary>
+/// <remarks>
+/// <para><b>一个类、三个窄口</b>：模型解析、目录查询与凭据管理读的是同一份 <c>Ai.Providers.Models</c> 门面；
+/// 拆成三个对象就要三处各自持有同一份状态。Task 3 往同一个类里再加 <see cref="IModelCatalogAdmin"/> 与
+/// <see cref="ILlmGateway"/>。</para>
+/// <para><b>凭据只经 <see cref="CredentialStore"/></b>：<see cref="SetApiKeyAsync"/> 走 <c>ModifyAsync</c>、
+/// <see cref="ClearApiKeyAsync"/> 走 <c>DeleteAsync</c>，明文永远不穿过 Runtime 的读面（D-085）。</para>
+/// <para><b>锁纪律</b>：<see cref="_gate"/> 只护内存字典（自定义 provider / 模型表与探测记录），
+/// 不跨 <c>await</c>、不包 <c>Ai</c> 门面调用之外的 IO。</para>
+/// </remarks>
+internal sealed class ModelRuntime : IModelPort, IModelCatalog, ICredentialStore
+{
+    private readonly IPiUnityHost _host;
+    private readonly CredentialStore _credentials;
+    private readonly Ai.Providers.Models _models;
+
+    /// <summary>护住下面四个内存表的门（Task 3 的写入口与本 task 的读口共用）。</summary>
+    private readonly object _gate = new object();
+
+    /// <summary>自定义 provider 注册表（Task 3 填；本 task 只读）。</summary>
+    private readonly Dictionary<string, CustomProvider> _customProviders = new Dictionary<string, CustomProvider>(StringComparer.Ordinal);
+
+    /// <summary>自定义 provider 的 id 集合（Task 3 填；本 task 的 <see cref="Providers"/> 用它定 <c>IsCustom</c>）。</summary>
+    private readonly HashSet<string> _customProviderIds = new HashSet<string>(StringComparer.Ordinal);
+
+    /// <summary>自定义模型元数据表（Task 3 填；本 task 的 <see cref="Resolve(ModelRef)"/> 先查它）。</summary>
+    private readonly Dictionary<(string Provider, string ModelId), ModelInfo> _customModels =
+        new Dictionary<(string Provider, string ModelId), ModelInfo>();
+
+    /// <summary>每个 provider 最近一次 <see cref="TestAsync"/> 的结果；Set/Clear 成功后清掉。</summary>
+    private readonly Dictionary<string, ProbeResult> _lastProbes = new Dictionary<string, ProbeResult>(StringComparer.Ordinal);
+
+    internal ModelRuntime(IPiUnityHost host, CredentialStore? credentials = null,
+                          bool registerBuiltIns = true, IAuthContext? authContext = null)
+    {
+        _host = host ?? throw new ArgumentNullException(nameof(host));
+        _credentials = credentials ?? new InMemoryCredentialStore();
+        _models = new Ai.Providers.Models(new CreateModelsOptions
+        {
+            Credentials = _credentials,
+            AuthContext = authContext,
+        });
+
+        Stream = (model, transcript, options) =>
+        {
+            var simple = options as SimpleStreamOptions ?? new SimpleStreamOptions
+            {
+                CancellationToken = options?.CancellationToken ?? default,
+                SessionId = options?.SessionId,
+                ApiKey = options?.ApiKey,
+                MaxTokens = options?.MaxTokens,
+                Temperature = options?.Temperature,
+            };
+            simple = simple with { Fetch = _host.Transport.SendAsync };
+            return _models.StreamSimple(model, new Context { Messages = transcript.Messages }, simple);
+        };
+
+        if (!registerBuiltIns) return;
+
+        _models.SetProvider(OpenAiProvider.Create());
+        _models.SetProvider(AnthropicProvider.Create());
+        _models.SetProvider(DeepseekProvider.Create());
+        _models.SetProvider(GoogleProvider.Create());
+        _models.SetProvider(GroqProvider.Create());
+        _models.SetProvider(FireworksProvider.Create());
+        _models.SetProvider(MinimaxProvider.Create());
+        _models.SetProvider(MoonshotProvider.Create());
+        _models.SetProvider(OpenRouterProvider.Create());
+        _models.SetProvider(QwenTokenPlanProvider.Create());
+        _models.SetProvider(VercelAiGatewayProvider.Create());
+        _models.SetProvider(XaiProvider.Create());
+        _models.SetProvider(XiaomiProvider.Create());
+        _models.SetProvider(ZaiProvider.Create());
+    }
+
+    /// <summary>内部 <c>Ai</c> 门面；测试用来 <c>SetProvider</c>（换 faux / 记录用 provider）。</summary>
+    internal Ai.Providers.Models Models => _models;
+
+    /// <inheritdoc />
+    /// <remarks>先按目录查（自定义表由 Task 3 填，本 task 为空），再走 <c>Ai</c> 的目录；凭据不成立返回 <c>null</c>。</remarks>
+    public ModelInfo? Resolve(ModelRef model)
+    {
+        lock (_gate)
+        {
+            if (_customModels.TryGetValue((model.Provider, model.ModelId), out var custom)) return custom;
+        }
+
+        var found = _models.GetModel(model.Provider, model.ModelId);
+        return found is null ? null : ModelMapping.ToModelInfo(found);
+    }
+
+    /// <inheritdoc />
+    public Model? Resolve(ModelRef? preferred)
+    {
+        if (preferred is null) return null;
+
+        var target = preferred.Value;
+        var model = _models.GetModel(target.Provider, target.ModelId);
+        if (model is null) return null;
+        return _models.CheckAuthAsync(target.Provider).GetAwaiter().GetResult() is null ? null : model;
+    }
+
+    /// <inheritdoc />
+    /// <remarks>每次把宿主传输（<c>Transport.SendAsync</c>）塞进交给 <c>Models.StreamSimple</c> 的那份
+    /// <see cref="SimpleStreamOptions"/>；选项若是 <see cref="StreamOptions"/> 基础形状，先新建
+    /// <see cref="SimpleStreamOptions"/> 并拷 <c>CancellationToken</c> / <c>SessionId</c> / <c>ApiKey</c> /
+    /// <c>MaxTokens</c> / <c>Temperature</c>，再 <c>with { Fetch = _host.Transport.SendAsync }</c>。</remarks>
+    public StreamFn Stream { get; }
+
+    /// <inheritdoc />
+    public IReadOnlyList<ProviderInfo> Providers
+    {
+        get
+        {
+            lock (_gate)
+            {
+                var list = new List<ProviderInfo>();
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var provider in _models.GetProviders())
+                {
+                    seen.Add(provider.Id);
+                    list.Add(new ProviderInfo(
+                        provider.Id,
+                        provider.Name,
+                        provider.BaseUrl,
+                        _customProviderIds.Contains(provider.Id)));
+                }
+
+                foreach (var custom in _customProviders.Values)
+                {
+                    if (!seen.Add(custom.Name)) continue;
+                    list.Add(new ProviderInfo(custom.Name, custom.DisplayName, custom.BaseUrl, IsCustom: true));
+                }
+
+                return list;
+            }
+        }
+    }
+
+    /// <inheritdoc />
+    /// <remarks><b>不过滤凭据</b>：目录查询列的是"有哪些模型"，不是"现在能用哪些"。</remarks>
+    public Task<IReadOnlyList<ModelInfo>> GetModelsAsync(string providerId, CancellationToken ct)
+    {
+        if (providerId is null) throw new ArgumentNullException(nameof(providerId));
+        ct.ThrowIfCancellationRequested();
+
+        IReadOnlyList<ModelInfo> models = _models.GetModels(providerId).Select(ModelMapping.ToModelInfo).ToList();
+        return Task.FromResult(models);
+    }
+
+    /// <inheritdoc />
+    /// <remarks><b>过滤凭据</b>：委托给 <c>Models.GetAvailableAsync</c>（无凭据的 provider 整家跳过）。</remarks>
+    public async Task<IReadOnlyList<ModelInfo>> GetAvailableAsync(CancellationToken ct)
+    {
+        var available = await _models.GetAvailableAsync(null, new AuthOperationOptions { CancellationToken = ct })
+            .ConfigureAwait(false);
+        return available.Select(ModelMapping.ToModelInfo).ToList();
+    }
+
+    /// <inheritdoc />
+    public async Task<CredentialStatus> GetStatusAsync(string providerId, CancellationToken ct)
+    {
+        var check = await _models.CheckAuthAsync(providerId, new AuthOperationOptions { CancellationToken = ct })
+            .ConfigureAwait(false);
+
+        ProbeResult? lastProbe;
+        lock (_gate) _lastProbes.TryGetValue(providerId, out lastProbe);
+
+        var kind = check is null
+            ? AuthKind.None
+            : check.Type == AuthType.OAuth ? AuthKind.OAuth : AuthKind.ApiKey;
+        return new CredentialStatus(check is not null, kind, lastProbe);
+    }
+
+    /// <inheritdoc />
+    public async Task SetApiKeyAsync(string providerId, string apiKey, CancellationToken ct)
+    {
+        await _credentials.ModifyAsync(
+            providerId,
+            _ => Task.FromResult<Credential?>(new ApiKeyCredential(apiKey)),
+            new AuthOperationOptions { CancellationToken = ct }).ConfigureAwait(false);
+
+        lock (_gate) _lastProbes.Remove(providerId);
+    }
+
+    /// <inheritdoc />
+    public async Task ClearApiKeyAsync(string providerId, CancellationToken ct)
+    {
+        await _credentials.DeleteAsync(providerId, new AuthOperationOptions { CancellationToken = ct })
+            .ConfigureAwait(false);
+
+        lock (_gate) _lastProbes.Remove(providerId);
+    }
+
+    /// <inheritdoc />
+    /// <remarks><b>会花钱</b>：真发一次 <c>MaxTokens = 1</c> 的请求；<paramref name="modelId"/> 为 <c>null</c> 取该厂商第一个模型。
+    /// 失败一律编码进 <see cref="ProbeResult"/>（<c>Ok = false</c>），不抛。</remarks>
+    public async Task<ProbeResult> TestAsync(string providerId, string? modelId, CancellationToken ct)
+    {
+        var model = modelId is null
+            ? _models.GetModels(providerId).FirstOrDefault()
+            : _models.GetModel(providerId, modelId);
+
+        ProbeResult result;
+        if (model is null)
+        {
+            result = new ProbeResult(false, null, "unknown provider/model");
+        }
+        else
+        {
+            try
+            {
+                var assistant = await _models.CompleteSimpleAsync(
+                    model,
+                    new Context
+                    {
+                        Messages = new[]
+                        {
+                            new UserMessage
+                            {
+                                Content = MessageContent.From("ping"),
+                                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                            },
+                        },
+                    },
+                    new SimpleStreamOptions
+                    {
+                        MaxTokens = 1,
+                        CancellationToken = ct,
+                        Fetch = _host.Transport.SendAsync,
+                    }).ConfigureAwait(false);
+
+                var ok = assistant.StopReason != StopReason.Error;
+                result = new ProbeResult(ok, null, ok ? null : assistant.ErrorMessage);
+            }
+            catch (Exception ex)
+            {
+                result = new ProbeResult(false, null, ex.Message);
+            }
+        }
+
+        lock (_gate) _lastProbes[providerId] = result;
+        return result;
+    }
+}
