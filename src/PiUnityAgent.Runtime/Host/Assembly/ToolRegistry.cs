@@ -65,7 +65,8 @@ internal sealed class ToolRegistry : IDisposable
     private ITool[] _active;
 
     /// <summary>适配器缓存：<b>按 <see cref="ITool"/> 引用相等</b>（同一次注册只 <c>ToAgentTool</c> 一次）。
-    /// COW 快照：<see cref="AddTool"/> 建新字典后换引用（旧字典留给 undo）。</summary>
+    /// COW 快照：<see cref="AddTool"/> 以旧表全部条目为种子建新字典后换引用（旧字典留给 undo；
+    /// 被替换工具的键仍保留在缓存里，供旧快照与重新注册复用）。</summary>
     private Dictionary<ITool, AgentTool> _adapters;
 
     /// <summary>全注册表的适配器快照（注册序）。COW 快照：构造与 <see cref="AddTool"/> 换引用。</summary>
@@ -192,8 +193,10 @@ internal sealed class ToolRegistry : IDisposable
     /// 读侧只 <see cref="Volatile.Read{T}(ref T)"/>；返回的 undo 闭包同样在 <see cref="_gate"/> 内把旧引用换回，
     /// 不校验已销毁（扩展注销可在会话销毁后收尾）。</para>
     /// <para><b>同名原位替换</b>（保持注册序；<see cref="Entry.Source"/> / <see cref="Entry.SourceName"/> 换成新的），
-    /// 新名追加到末尾；适配器按 <see cref="ITool"/> 引用复用（旧 <c>_adapters</c> 里已有则复用，否则
-    /// <c>ToAgentTool</c> 新建）。</para>
+    /// 新名追加到末尾；适配器按 <see cref="ITool"/> 引用复用——新字典先以旧 <c>_adapters</c> <b>全部条目为种子</b>，
+    /// 只为缺键的工具调 <c>ToAgentTool</c>（<c>keys(旧表) ⊆ keys(新表)</c>：被原位替换掉的旧工具键也不丢，
+    /// <see cref="SetActiveTools"/> 锁外先后读 <c>_entries</c> / <c>_adapters</c> 两份快照时不会缺键，
+    /// 旧工具日后重新注册也复用同一适配器）。</para>
     /// <para><b>active 重投影</b>：active 名字集合 = 原 active 名字集合（<c>defaultActive</c> 时再并上 <c>tool.Name</c>），
     /// 按新 <c>_entries</c> 的注册序重排生成 <c>_active</c> / <c>_activeAgentTools</c> 与 <c>Status.ActiveToolNames</c>——
     /// 同名替换后 active 指向新实例（原 active 名字仍保留）。</para>
@@ -235,16 +238,18 @@ internal sealed class ToolRegistry : IDisposable
             if (slot >= 0) newEntries[slot] = entry;
             else newEntries[oldEntries.Length] = entry;
 
-            // 适配器按 ITool 引用复用：只给新注册项建新字典（旧字典留给 undo / 旧快照）。
-            var newAdapters = new Dictionary<ITool, AgentTool>(newEntries.Length, ReferenceComparer.Instance);
+            // 适配器按 ITool 引用复用：新字典以旧表全部条目为种子（被原位替换掉的旧工具键也保留——旧快照里的工具
+            // 在 SetActiveTools 锁外两份快照交错时不会缺键；旧工具重新注册也复用同一适配器），再为当前 entries 补缺。
+            // 旧字典引用留给 undo / 旧快照（COW：不改旧字典）。
+            var newAdapters = new Dictionary<ITool, AgentTool>(oldAdapters.Count + newEntries.Length, ReferenceComparer.Instance);
+            foreach (var pair in oldAdapters) newAdapters.Add(pair.Key, pair.Value);
             var newAllAgentTools = new AgentTool[newEntries.Length];
             for (var i = 0; i < newEntries.Length; i++)
             {
                 var entryTool = newEntries[i].Tool;
                 if (!newAdapters.TryGetValue(entryTool, out var adapter))
                 {
-                    if (!oldAdapters.TryGetValue(entryTool, out adapter))
-                        adapter = ToolAdapter.ToAgentTool(entryTool, ExecuteFromCoreAsync);
+                    adapter = ToolAdapter.ToAgentTool(entryTool, ExecuteFromCoreAsync);
                     newAdapters[entryTool] = adapter;
                 }
 

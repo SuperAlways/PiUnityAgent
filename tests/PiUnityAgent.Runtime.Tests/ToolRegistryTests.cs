@@ -187,6 +187,23 @@ public sealed class DynamicRegistrationTests
     }
 
     [Fact]
+    public void Re_registering_a_replaced_tool_reuses_its_cached_adapter()
+    {
+        var (registry, _, _) = New();
+        var first = new NamedTool("t1");
+        var replacement = new NamedTool("t1");
+        registry.AddTool(first, ToolSource.Extension, "modA", defaultActive: true);
+        var firstAdapter = registry.AllAgentTools[0];
+
+        registry.AddTool(replacement, ToolSource.Extension, "modB", defaultActive: false);
+        Assert.NotSame(firstAdapter, registry.AllAgentTools[0]);
+
+        // 被替换工具的适配器键仍在新字典里 → 重新注册复用同一适配器（不重建）
+        registry.AddTool(first, ToolSource.Extension, "modA", defaultActive: false);
+        Assert.Same(firstAdapter, registry.AllAgentTools[0]);
+    }
+
+    [Fact]
     public async Task AddGuard_appends_after_constructor_guards_in_registration_order_and_undo_restores()
     {
         var facts = SessionFacts.Create(null, "w1", "k", null);
