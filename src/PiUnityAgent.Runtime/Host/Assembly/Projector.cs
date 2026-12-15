@@ -115,7 +115,7 @@ internal static class Projector
     /// <para><b>assistant 也参与赋值</b>：它记的是这次响应的物理模型（虚拟模型路由之后真正用上的那个）；
     /// 后面再出现 <c>model_change</c> 会覆盖它，所以"最后一条 <c>model_change</c> 优先"是并集的结果，不是特判。</para>
     /// </remarks>
-    private static void ScanState(
+    internal static void ScanState(
         IReadOnlyList<SessionEntry> path,
         ThinkingLevel fallback,
         out ThinkingLevel thinking,
