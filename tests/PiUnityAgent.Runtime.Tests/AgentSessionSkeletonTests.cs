@@ -129,7 +129,7 @@ public sealed class AgentSessionSkeletonTests
         var state = new SessionState("k", events);
         var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>(), facts, state, events, Array.Empty<IToolGuard>(), "k");
         var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), AgentSessionOptions.Minimal("k"), host, events, models: null, state);
-        var ext = new ExtensionHost(facts, ctx, tools, events);
+        var ext = new ExtensionRegistry(facts, state, ctx, tools, events, loop);
         var session = new AgentSession("k", facts, ctx, tools, loop, ext, events, new AgentSessionOptions("k", "", Array.Empty<ITool>()), TestModelRuntime.Create());
 
         await session.DisposeAsync();
@@ -162,7 +162,7 @@ public sealed class AgentSessionSkeletonTests
         var state = new SessionState("k", events);
         var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>(), facts, state, events, Array.Empty<IToolGuard>(), "k");
         var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), AgentSessionOptions.Minimal("k"), new TestHost(), events, models: null, state);
-        var ext = new ExtensionHost(facts, ctx, tools, events);
+        var ext = new ExtensionRegistry(facts, state, ctx, tools, events, loop);
         var session = new AgentSession("k", facts, ctx, tools, loop, ext, events, new AgentSessionOptions("k", "", Array.Empty<ITool>()), TestModelRuntime.Create());
 
         // 先把 header 写出去：没落过盘的会话 FlushAsync 直接返回（"flush 不建文件"），那就测不到这条路。
@@ -246,7 +246,7 @@ public sealed class AgentSessionSkeletonTests
         var state = new SessionState("k", events);
         var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>(), facts, state, events, Array.Empty<IToolGuard>(), "k");
         var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), AgentSessionOptions.Minimal("k"), host, events, models: null, state);
-        var ext = new ExtensionHost(facts, ctx, tools, events);
+        var ext = new ExtensionRegistry(facts, state, ctx, tools, events, loop);
         var opts = new AgentSessionOptions("k", "", Array.Empty<ITool>());
         return (new AgentSession("k", facts, ctx, tools, loop, ext, events, opts, TestModelRuntime.Create()), opts);
     }

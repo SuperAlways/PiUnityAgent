@@ -30,10 +30,9 @@ namespace PiUnityAgent.Runtime.Host;
 /// 与 <see cref="AgentSession.DisposeAsync"/> 的口径一致。成功后所有权移交给 <see cref="AgentSession"/>
 /// （由它的 <c>DisposeAsync</c> 负责这六件），工厂不再碰。<c>events</c> 也进 <c>created</c>：它虽然是
 /// <c>IDisposable</c> 且没有非托管资源，"造到一半失败就不还"仍是漏——失败路径上谁来还只该有一处判据（<c>created</c>）。</para>
-/// <para><b><c>extensions</c> 这一步不造假的 <c>IExtensionHost</c></b>：<see cref="ExtensionHost"/> 还没实现那 19 个成员（P5.7），
-/// 所以 <see cref="AgentSessionOptions.Extensions"/> 非空直接抛 <see cref="NotSupportedException"/>，空列表只
-/// <see cref="ExtensionHost.Seal"/>。造一个实现 <c>IExtensionHost</c> 的假类必须持有 <c>IExtension</c> 列表，
-/// 等于把扩展注册搬进框架（Ruling 4 / <c>F2</c> 的口径）。</para>
+/// <para><b><c>extensions</c> 这一步造 <see cref="ExtensionRegistry"/> 并挂目录贡献</b>（P5.7）：<see cref="AgentSessionOptions.Extensions"/>
+/// 非空仍直接抛 <see cref="NotSupportedException"/>（<c>RegisterAsync</c> 循环与删除该 throw 归 Task 10）；空列表只挂目录贡献。
+/// 造一个假 <c>IExtensionHost</c> 必须持有 <c>IExtension</c> 列表，等于把扩展注册搬进框架（Ruling 4 / <c>F2</c> 的口径）。</para>
 /// </remarks>
 internal static class AgentSessionFactory
 {
@@ -127,18 +126,18 @@ internal static class AgentSessionFactory
             var loop = new AgentLoop(facts, context, tools, guards, options, host, events, runtime, state);
             created.Add(loop);
 
-            // "extensions" —— 18 §二 第 ⑤ 步：注册扩展。
-            // 宿主必须在 tools / context 之后造（要往上挂东西）、在收口之前（收口时要算初始工具表）。
+            // "extensions" —— 18 §二 第 ⑤ 步：扩展注册表 + 目录贡献（P5.7）。
+            // 必须在 tools / context 之后造（要往上挂东西）、在收口之前（收口时要算初始工具表）；
+            // 目录贡献回调指回注册表：下一次 GetCatalogAsync 起三栏（提示词 / 命令 / 扩展）与冲突诊断由它合成。
             trace?.Step("extensions");
-            var extensions = new ExtensionHost(facts, context, tools, events);
+            var extensions = new ExtensionRegistry(facts, state, context, tools, events, loop, runtime);
             created.Add(extensions);
+            context.AttachExtensionCatalog(extensions.BuildCatalogContribution);
 
-            // 本阶段没有可传给 IExtension.InitializeAsync 的 IExtensionHost（19 个成员归 P5.7）：
-            // 有扩展就明确拒绝——造一个假 host 必须持有 IExtension 列表，等于把扩展注册搬进框架（Ruling 4）。
+            // 扩展注册（RegisterAsync 循环）归 Task 10：本步仍对非空 Extensions 明确拒绝
+            // （造一个假 host 必须持有 IExtension 列表，等于把扩展注册搬进框架，Ruling 4）。
             if (options.Extensions is { Count: > 0 })
                 throw new NotSupportedException("P5.7: 扩展注册在 P5.7 落地");
-
-            extensions.Seal();
 
             // "agent" —— 18 §二 第 ⑥ 步：收口。mod 唯一能看到的对象。
             trace?.Step("agent");

@@ -69,7 +69,7 @@ public sealed class AgentSession : IAgentSession
     private readonly ContextAssembler _context;
     private readonly ToolRegistry _tools;
     private readonly AgentLoop _loop;
-    private readonly ExtensionHost _extensions;
+    private readonly ExtensionRegistry _extensions;
     private readonly ModelRuntime _models;
 
     // 装配序列第 2 步的件（P5.3，紧跟 store）：与传给 loop / extensions 的是同一个实例。本类只做两件事——
@@ -87,7 +87,7 @@ public sealed class AgentSession : IAgentSession
         ContextAssembler context,
         ToolRegistry tools,
         AgentLoop loop,
-        ExtensionHost extensions,
+        ExtensionRegistry extensions,
         EventDispatcher dispatcher,
         AgentSessionOptions options,
         ModelRuntime models)

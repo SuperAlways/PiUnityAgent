@@ -1,59 +1,168 @@
 using System;
+using System.Collections.Generic;
+using System.Text.Json.Nodes;
+using System.Threading;
+using System.Threading.Tasks;
+using PiUnityAgent.Ai.Types;
+using PiUnityAgent.Core.Agent;
+using PiUnityAgent.Runtime.Contracts;
+using PiUnityAgent.Runtime.Events;
+using PiUnityAgent.Runtime.Types;
 
 namespace PiUnityAgent.Runtime.Host.Assembly;
 
-// 六步里的第 ⑥ 步（18 §二）：扩展注册期的落点——聚合件，不是 IExtensionHost。
+// 六步里的第 ⑥ 步（18 §二）：扩展注册期的窗口——每次 RegisterAsync 造一个，InitializeAsync 返回即关（35 §7.2 短命契约）。
 // IExtensionHost 是框架「给扩展」的窄视图（D-199：IExtension 是 mod 实现的，IExtensionHost 是框架提供的），
-// 19 个成员按 39 L297 归 P5.7；本类只是第 ⑥ 步的聚合入口，本阶段只有 Seal() 的幂等置位。
+// 19 个成员一个不多一个不少；真正的状态与全部行为在 ExtensionRegistry。
 
-/// <summary>扩展的注册期宿主（<c>18</c> §二 第 ⑥ 步：<c>new ExtensionHost(...)</c> + <c>host.Seal()</c>）。</summary>
+/// <summary>扩展的注册期窗口（<c>35</c> §7.2 短命契约）：实现 <see cref="IExtensionHost"/> 的 19 个成员并转调 <see cref="ExtensionRegistry"/>。</summary>
 /// <remarks>
-/// <para><b>P5.1 的空壳</b>：只有构造函数与 Dispose；行为归 P5.x。</para>
-/// <para><b>本类不是 <c>IExtensionHost</c></b>：后者是框架<b>给扩展</b>的窄视图（D-199 / D-157，19 个成员按
-/// <c>39</c> L297 归 P5.7）。本类是"扩展初始化期间能挂到哪些聚合上"的入口，<b>本阶段不实现那个接口</b>——
-/// 由谁实现（<c>AgentSession</c> 本体还是适配器）留给 P5.7 按 <c>35</c> §7.2 的短命契约裁决。</para>
-/// <para><b><see cref="Seal"/> 的语义只做到"幂等置位"这一步</b>（<c>35</c> §7.2 的短命契约）：封口之后 8 个
-/// <c>Register*</c> 抛 <c>ObjectDisposedException</c>，<c>On</c> / 6 个 <c>OnXxx</c> / 3 个原语 / <c>Status</c> 不抛——
-/// 那两半的<b>抛与不抛</b>归 P5.7，本阶段只有"<see cref="IsSealed"/> 变 true 且重复调不抛"。</para>
+/// <para><b>短命契约的两半</b>（<c>35</c> §7.2）：<c>InitializeAsync</c> 返回（或失败）后 <see cref="Close"/> 关窗；
+/// 关窗后 8 个 <c>Register*</c> 先查注册表是否已销毁、再查窗口是否已关 → 抛
+/// <see cref="ObjectDisposedException"/>（点名 <see cref="IExtensionHost"/>）。<c>On</c> / 6 个 <c>OnXxx</c> /
+/// 3 个原语 / <see cref="Status"/> <b>不判窗口关闭</b>——它们不注册工具表 / 上下文表，只由注册表各自的
+/// <see cref="ExtensionRegistry.ThrowIfDisposed"/> 约束。</para>
+/// <para><b>不是 <see cref="IDisposable"/></b>：窗口的关闭由注册表在 <c>RegisterAsync</c> 里调 <see cref="Close"/>
+/// （幂等），扩展作者拿不到也不该自己关；<see cref="ExtensionRecord"/> 归属同一个注册表。</para>
 /// </remarks>
-internal sealed class ExtensionHost : IDisposable
+internal sealed class ExtensionHost : IExtensionHost
 {
-    private SessionFacts? _facts;
-    private ContextAssembler? _context;
-    private ToolRegistry? _tools;
-    private EventDispatcher? _dispatcher;
-    private bool _disposed;
+    private readonly ExtensionRegistry _registry;
+    private readonly ExtensionRecord _record;
 
-    /// <summary>只存引用、不解引用（前三个依赖是"扩展能挂到哪些聚合上"的入口）。</summary>
-    /// <remarks>第 ④ 个 <paramref name="dispatcher"/>（P5.3）：与传给 <c>AgentLoop</c> / <c>AgentSession</c> 的是
-    /// <b>同一个实例</b>——扩展注册事件走这条路，不另造分发器。<b>不判 null</b>、本阶段不解引用。</remarks>
-    internal ExtensionHost(SessionFacts facts, ContextAssembler context, ToolRegistry tools, EventDispatcher dispatcher)
+    /// <summary>窗口自己的小锁：只护 <c>_closed</c>（独立于注册表的 <c>_lock</c>，不嵌套）。</summary>
+    private readonly object _gate = new object();
+
+    private bool _closed;
+
+    /// <summary>为一个已建的记录造窗口（由 <see cref="ExtensionRegistry.RegisterAsync"/> 调）。</summary>
+    internal ExtensionHost(ExtensionRegistry registry, ExtensionRecord record)
     {
-        _facts = facts;
-        _context = context;
-        _tools = tools;
-        _dispatcher = dispatcher;
+        _registry = registry;
+        _record = record;
     }
 
-    /// <summary>封口过了吗（<c>35</c> §7.2）；一旦为 <c>true</c> 不再回落。</summary>
-    internal bool IsSealed { get; private set; }
-
-    /// <summary>封口：幂等置位（重复调用不抛）。19 个成员的行为归 P5.7，本阶段这里不抛也不注册。</summary>
-    internal void Seal()
+    /// <summary>关窗（幂等）：此后 8 个 <c>Register*</c> 抛 <see cref="ObjectDisposedException"/>。</summary>
+    internal void Close()
     {
-        if (IsSealed) return;
-        IsSealed = true;
+        lock (_gate) _closed = true;
     }
 
-    /// <summary>幂等（重复调用不抛）：把字段置 <c>null</c> 并置 <c>_disposed</c>。<b>不改 <see cref="IsSealed"/></b>（Dispose ≠ Seal）。</summary>
-    public void Dispose()
+    /// <summary>开窗检查：先查注册表是否已销毁（<see cref="ExtensionRegistry.ThrowIfDisposed"/>），再查窗口是否已关。</summary>
+    private void EnsureOpen()
     {
-        if (_disposed) return;
-        _disposed = true;
-
-        _facts = null;
-        _context = null;
-        _tools = null;
-        _dispatcher = null;
+        _registry.ThrowIfDisposed();
+        bool closed;
+        lock (_gate) closed = _closed;
+        if (closed) throw new ObjectDisposedException(nameof(IExtensionHost));
     }
+
+    // —— 注册面 · 8 个（关窗 / 销毁都抛）——
+
+    /// <inheritdoc />
+    public void RegisterTool(ITool tool, bool defaultActive = true)
+    {
+        EnsureOpen();
+        _registry.RegisterTool(_record, tool, defaultActive);
+    }
+
+    /// <inheritdoc />
+    public void RegisterToolGuard(IToolGuard guard)
+    {
+        EnsureOpen();
+        _registry.RegisterToolGuard(_record, guard);
+    }
+
+    /// <inheritdoc />
+    public void RegisterPromptTemplate(IPromptTemplate template)
+    {
+        EnsureOpen();
+        _registry.RegisterPromptTemplate(_record, template);
+    }
+
+    /// <inheritdoc />
+    public void RegisterCommand(CommandDefinition command)
+    {
+        EnsureOpen();
+        _registry.RegisterCommand(_record, command);
+    }
+
+    /// <inheritdoc />
+    public void RegisterContextSection(IContextSection section)
+    {
+        EnsureOpen();
+        _registry.RegisterContextSection(_record, section);
+    }
+
+    /// <inheritdoc />
+    public void RegisterCompactionStrategy(ICompactionStrategy strategy)
+    {
+        EnsureOpen();
+        _registry.RegisterCompactionStrategy(_record, strategy);
+    }
+
+    /// <inheritdoc />
+    public void RegisterModelRouter(VirtualModelDefinition definition)
+    {
+        EnsureOpen();
+        _registry.RegisterModelRouter(_record, definition);
+    }
+
+    /// <inheritdoc />
+    public void RegisterExactToolRepeatPolicy(IExactToolRepeatPolicy policy)
+    {
+        EnsureOpen();
+        _registry.RegisterExactToolRepeatPolicy(_record, policy);
+    }
+
+    // —— 订阅 · 1 个（不判窗口关闭，只由注册表判销毁）——
+
+    /// <inheritdoc />
+    public IDisposable On(AgentSessionEventKind kind, Action<AgentSessionEvent> handler)
+        => _registry.Subscribe(_record, kind, handler);
+
+    // —— 拦截 · 6 个（不判窗口关闭）——
+
+    /// <inheritdoc />
+    public IDisposable OnBeforeToolCall(Func<BeforeToolCallContext, CancellationToken, ValueTask<BeforeToolCallResult?>> handler)
+        => _registry.RegisterBeforeToolCall(_record, handler);
+
+    /// <inheritdoc />
+    public IDisposable OnAfterToolCall(Func<AfterToolCallContext, CancellationToken, ValueTask<AfterToolCallResult?>> handler)
+        => _registry.RegisterAfterToolCall(_record, handler);
+
+    /// <inheritdoc />
+    public IDisposable OnThinkingLevelSelect(Func<PrepareRequestContext, CancellationToken, ValueTask<ModelThinkingLevel?>> handler)
+        => _registry.RegisterThinkingLevelSelect(_record, handler);
+
+    /// <inheritdoc />
+    public IDisposable OnBeforeCompact(Func<CompactProposal, CancellationToken, ValueTask<CompactDecision>> handler)
+        => _registry.RegisterBeforeCompact(_record, handler);
+
+    /// <inheritdoc />
+    public IDisposable OnBeforeNavigate(Func<NavigateProposal, CancellationToken, ValueTask<NavigateDecision>> handler)
+        => _registry.RegisterBeforeNavigate(_record, handler);
+
+    /// <inheritdoc />
+    public IDisposable OnCacheWarmingDecision(Func<CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult> handler)
+        => _registry.RegisterCacheWarmingDecision(_record, handler);
+
+    // —— 原语 · 3 个（不判窗口关闭）——
+
+    /// <inheritdoc />
+    public void AppendEntry(string customType, JsonNode data)
+        => _registry.AppendEntry(customType, data);
+
+    /// <inheritdoc />
+    public IReadOnlyList<CustomEntrySnapshot> GetCustomEntries(string customType, int max = 50)
+        => _registry.GetCustomEntries(customType, max);
+
+    /// <inheritdoc />
+    public Task InjectMessageAsync(InjectedMessage msg, CancellationToken ct = default)
+        => _registry.InjectMessageAsync(msg, ct);
+
+    // —— 只读 · 1 个（不判窗口关闭）——
+
+    /// <inheritdoc />
+    public AgentStatus Status => _registry.Status;
 }
