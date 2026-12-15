@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using PiUnityAgent.Ai.Providers;
 using PiUnityAgent.Ai.Types;
+using PiUnityAgent.Core.Tools;
 using PiUnityAgent.Runtime.Contracts;
 using PiUnityAgent.Runtime.Entries;
 using PiUnityAgent.Runtime.Events;
@@ -18,8 +19,11 @@ namespace PiUnityAgent.Runtime.Tests;
 
 /// <summary><see cref="ModelController"/>：模型控制五成员 + 三槽 + 边界应用（spec §4.6 / §4.7）。</summary>
 /// <remarks>
-/// <para><b>只测控制器本身</b>：不经过 <c>AgentLoop</c> 的 <c>_gate</c>（那是 Task 11 的接线），
+/// <para><b>T14–T23 只测控制器本身</b>：不经过 <c>AgentLoop</c> 的 <c>_gate</c>（那是 Task 11 的接线），
 /// 所以「空闲 / run 中」由测试直接选 <c>Set*Now</c> / <c>Set*Queued</c> 来表达。</para>
+/// <para><b>T16 / T24–T27 是 Task 11 的接线集成测试</b>：真装 <see cref="AgentLoop"/>，用 gated 工具把 run 卡在中段
+/// （此时 <c>_gate</c> 在 run 手里 → <c>SetModel</c> 走 Queued），再在 <c>PrepareNextTurn</c> 的轮次边界观察应用结果。
+/// 端口用 <see cref="RecordingModelPort"/> 包文件内私有的 <see cref="MultiModelPort"/>（可解析 a / b / c 三个模型）。</para>
 /// <para><b>端口用文件内私有的 <see cref="StubModelPort"/></b>：按 ModelId 查字典，<c>Fail</c> 翻转「解析不出」；
 /// 凭据那条用生产 <see cref="ModelRuntime"/> + <see cref="NoEnvAuthContext"/>（不依赖本机环境变量）。</para>
 /// </remarks>
@@ -580,5 +584,301 @@ public sealed class ModelControlTests
         Assert.Equal(555, kept.MaxTokens);
         Assert.Equal(0.25, kept.Temperature);
         Assert.Null(kept.SamplingParams);
+    }
+
+    // ———— Task 11：AgentLoop 模型接线（④ 解析链 / 控制槽 / StreamFn 参数 / PrepareNextTurn）————
+
+    /// <summary>文件内私有的模型端口：可解析 <c>a</c> / <c>b</c> / <c>c</c>，流走 <see cref="FauxProvider"/>。</summary>
+    private sealed class MultiModelPort : IModelPort
+    {
+        private readonly FauxProvider _faux;
+        private readonly Dictionary<string, Model> _models = new Dictionary<string, Model>(StringComparer.Ordinal);
+
+        internal MultiModelPort(FauxProvider faux, params string[] ids)
+        {
+            _faux = faux;
+            foreach (var id in ids)
+            {
+                _models[id] = new Model
+                {
+                    Id = id,
+                    Name = "Model " + id,
+                    Api = "faux",
+                    Provider = "p",
+                    BaseUrl = "http://localhost:0",
+                    ContextWindow = 128_000,
+                    MaxTokens = 4096,
+                    Reasoning = false,
+                };
+            }
+        }
+
+        public Model? Resolve(ModelRef? preferred)
+        {
+            if (preferred is not ModelRef wanted) return null;
+            if (wanted.Provider != "p") return null;
+            return _models.TryGetValue(wanted.ModelId, out var model) ? model : null;
+        }
+
+        public StreamFn Stream => _faux.Provider.Stream;
+    }
+
+    /// <summary>会卡住的工具：<see cref="ExecuteAsync"/> 完成 <c>started</c> 后等 <c>release</c>（把 run 固定在「持门」状态）。</summary>
+    private sealed class GateTool : ITool
+    {
+        private readonly TaskCompletionSource<bool> _started;
+        private readonly Task _release;
+
+        internal GateTool(string name, TaskCompletionSource<bool> started, Task release)
+        {
+            Name = name;
+            _started = started;
+            _release = release;
+        }
+
+        public string Name { get; }
+        public string Description => string.Empty;
+        public JsonObject Parameters { get; } = new JsonObject { ["type"] = "object" };
+        public SideEffectKind SideEffect => SideEffectKind.Idempotent;
+        public ToolExecutionMode ExecutionMode => ToolExecutionMode.Sequential;
+
+        public JsonNode? PrepareArguments(JsonObject raw) => null;
+
+        public async Task<AgentToolResult> ExecuteAsync(ToolInvocation invocation, IToolContext ctx, CancellationToken ct)
+        {
+            _started.TrySetResult(true);
+            await _release.ConfigureAwait(false);
+            return new AgentToolResult
+            {
+                Content = new ContentBlock[] { new TextContent { Text = "gate-done" } },
+            };
+        }
+    }
+
+    /// <summary>装一个带 <see cref="GateTool"/> 的 loop：第一轮模型调 <c>gate</c> → 卡住 → 测试在持门期间投递控制。</summary>
+    /// <remarks><c>OpenToPlayer = ParamMask.All</c>：T25 / T26 的生成参数才不会被 mask 过滤掉。</remarks>
+    private static (AgentLoop Loop, SessionFacts Facts, EventDispatcher Events, SessionState State,
+                    RecordingModelPort Port, FauxProvider Faux, TaskCompletionSource<bool> Started, TaskCompletionSource<bool> Release)
+        CreateGatedLoop(RestorePolicy restore = RestorePolicy.Fallback)
+    {
+        var faux = new FauxProvider();
+        var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = new GateTool("gate", started, release.Task);
+        var inner = new MultiModelPort(faux, "a", "b", "c");
+        var port = new RecordingModelPort(inner);
+        var facts = SessionFacts.Create(null, "w1", "k", null);
+        var events = new EventDispatcher("k");
+        var state = new SessionState("k", events);
+        var tools = new ToolRegistry(Array.Empty<ITool>(), new ITool[] { gate }, facts, state, events, Array.Empty<IToolGuard>(), "k");
+        var options = new AgentSessionOptions("k", "sys", Array.Empty<ITool>())
+        {
+            Model = new ModelOptions
+            {
+                Default = new ModelRef("p", "a"),
+                OpenToPlayer = ParamMask.All,
+                Restore = restore,
+            },
+        };
+        var loop = new AgentLoop(facts, new ContextAssembler(facts, null), tools, Array.Empty<IToolGuard>(),
+            options, new TestHost(), events, port, state);
+        return (loop, facts, events, state, port, faux, started, release);
+    }
+
+    /// <summary>「调 gate 工具 → 最终文本」的两轮响应。</summary>
+    private static FauxResponseStep[] GateThen(string finalText)
+        => new[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage(Faux.ToolCall("gate", new JsonObject(), "call-gate"), StopReason.ToolUse)),
+            new FauxResponseStep.Response(Faux.AssistantMessage(finalText)),
+        };
+
+    /// <summary>把事件队列排空（<c>Drain</c> 单次上限 64；订阅者已挂在 <c>events</c> 上）。</summary>
+    private static void DrainAll(EventDispatcher events)
+    {
+        while (events.Drain(64) > 0)
+        {
+        }
+    }
+
+    // —— T16 ——
+
+    [Fact]
+    public async Task SetModel_queued_mid_run_applies_at_the_next_request()
+    {
+        var (loop, facts, events, state, port, faux, started, release) = CreateGatedLoop();
+        faux.SetResponses(GateThen("done"));
+        var seen = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(seen.Add, null);
+
+        var run = loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // run 持门 → 不能立刻生效 → 进槽
+        var outcome = loop.SetModel(new ModelRef("p", "b"));
+        Assert.Equal(ModelChangeStatus.Queued, outcome.Status);
+        Assert.Equal(new ModelRef("p", "a"), outcome.From);
+        Assert.Equal(new ModelRef("p", "b"), outcome.To);
+        Assert.Null(outcome.RejectReason);
+
+        release.TrySetResult(true);
+        var result = await run.WaitAsync(TimeSpan.FromSeconds(10));
+        DrainAll(events);
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        Assert.Equal("done", result.FinalText);
+
+        // 第一个请求用 a，边界（PrepareNextTurn）应用后第二个请求用 b
+        Assert.Equal(2, port.Calls.Count);
+        Assert.Equal("a", port.Calls[0].Model.Id);
+        Assert.Equal("b", port.Calls[1].Model.Id);
+
+        // 恰一条 model_change，且是 b
+        var modelEntry = Assert.Single(facts.Index.Path.OfType<ModelChangeEntry>());
+        Assert.Equal("p", modelEntry.Provider);
+        Assert.Equal("b", modelEntry.ModelId);
+
+        // 恰一条 ModelChanged（From = a / To = b），且应用先于第二轮 TurnStart
+        var changedEvent = Assert.Single(seen, e => e.Kind == AgentSessionEventKind.ModelChanged);
+        var payload = Assert.IsType<ModelChangedPayload>(changedEvent.Payload);
+        Assert.Equal(new ModelRef("p", "a"), payload.From);
+        Assert.Equal(new ModelRef("p", "b"), payload.To);
+
+        var turnStarts = seen.Where(e => e.Kind == AgentSessionEventKind.TurnStarted).ToArray();
+        Assert.Equal(2, turnStarts.Length);
+        Assert.Equal(new ModelRef("p", "a"), Assert.IsType<TurnStartedPayload>(turnStarts[0].Payload).Model);
+        Assert.Equal(new ModelRef("p", "b"), Assert.IsType<TurnStartedPayload>(turnStarts[1].Payload).Model);
+        Assert.True(changedEvent.Seq < turnStarts[1].Seq);
+
+        Assert.Equal("b", state.Status.ModelName);
+        Assert.Equal("p", state.Status.ProviderName);
+    }
+
+    // —— T24 ——
+
+    [Fact]
+    public async Task Command_slot_applies_before_steer_on_the_turn_boundary()
+    {
+        var (loop, facts, events, state, port, faux, started, release) = CreateGatedLoop();
+        faux.SetResponses(GateThen("done"));
+        var seen = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(seen.Add, null);
+
+        var run = loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // 卡住期间：命令槽（换模型）+ 队列槽（steer）同时投递
+        Assert.Equal(ModelChangeStatus.Queued, loop.SetModel(new ModelRef("p", "b")).Status);
+        Assert.Equal(EnqueueDisposition.Queued, loop.Enqueue(new UserTrigger("steer-msg"), QueueSlot.Steer));
+
+        release.TrySetResult(true);
+        var result = await run.WaitAsync(TimeSpan.FromSeconds(10));
+        DrainAll(events);
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        Assert.Equal(2, port.Calls.Count);
+        Assert.Equal("b", port.Calls[1].Model.Id);
+
+        // 第二个请求的 transcript 里有 steer 消息（它在边界之后、下一次请求之前并入上下文）
+        Assert.Contains(
+            port.Transcripts[1].OfType<UserMessage>(),
+            m => m.Content is MessageContent.Text text && text.Value == "steer-msg");
+
+        // 命令槽在第二轮 TurnStart 之前应用（PrepareNextTurn 先于 TurnStart）
+        var changedEvent = Assert.Single(seen, e => e.Kind == AgentSessionEventKind.ModelChanged);
+        Assert.Equal(new ModelRef("p", "b"), Assert.IsType<ModelChangedPayload>(changedEvent.Payload).To);
+        var turnStarts = seen.Where(e => e.Kind == AgentSessionEventKind.TurnStarted).ToArray();
+        Assert.Equal(2, turnStarts.Length);
+        Assert.Equal(new ModelRef("p", "b"), Assert.IsType<TurnStartedPayload>(turnStarts[1].Payload).Model);
+        Assert.True(changedEvent.Seq < turnStarts[1].Seq);
+
+        // 会话索引：model_change（边界应用写的）与 steer 消息都落了 entry
+        var path = facts.Index.Path;
+        Assert.Contains(path, e => e is ModelChangeEntry m && m.ModelId == "b");
+        Assert.Contains(path.OfType<MessageEntry>(), e => e.Message is UserMessage u
+            && u.Content is MessageContent.Text t && t.Value == "steer-msg");
+        Assert.Equal("b", state.Status.ModelName);
+    }
+
+    // —— T25 ——
+
+    [Fact]
+    public async Task GenerationParams_land_in_StreamOptions()
+    {
+        var (loop, _, _, _, port, faux, _, _) = CreateGatedLoop();
+        faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("ok")) });
+
+        var effective = loop.SetGenerationParams(
+            new GenerationParams(MaxOutputTokens: 100, Temperature: 0.9f, TopP: 0.8f, Stop: new[] { "END" }));
+        Assert.Equal(100, effective.MaxOutputTokens);
+        Assert.Equal(0.9f, effective.Temperature);
+        Assert.Equal(0.8f, effective.TopP);
+        Assert.Equal(new[] { "END" }, effective.Stop);
+
+        var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        var options = Assert.IsType<SimpleStreamOptions>(Assert.Single(port.Calls).Options);
+        Assert.Equal(100, options.MaxTokens);
+        Assert.Equal((double)0.9f, options.Temperature);
+        var sampling = Assert.IsType<JsonObject>(options.SamplingParams);
+        Assert.Equal((double)0.8f, sampling["top_p"]!.GetValue<double>());
+        var stop = Assert.IsType<JsonArray>(sampling["stop"]);
+        Assert.Equal("END", Assert.Single(stop)!.GetValue<string>());
+    }
+
+    // —— T26 ——
+
+    [Fact]
+    public async Task GenerationParams_queued_mid_run_apply_at_the_next_request()
+    {
+        var (loop, _, _, _, port, faux, started, release) = CreateGatedLoop();
+        faux.SetResponses(GateThen("done"));
+
+        var run = loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var queued = loop.SetGenerationParams(new GenerationParams(MaxOutputTokens: 321));
+        Assert.Equal(321, queued.MaxOutputTokens);
+
+        release.TrySetResult(true);
+        var result = await run.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        Assert.Equal(2, port.Calls.Count);
+        Assert.Null(Assert.IsType<SimpleStreamOptions>(port.Calls[0].Options).MaxTokens);
+        Assert.Equal(321, Assert.IsType<SimpleStreamOptions>(port.Calls[1].Options).MaxTokens);
+    }
+
+    // —— T27 ——
+
+    [Fact]
+    public async Task RestorePolicy_strict_throws_and_fallback_uses_default()
+    {
+        // Strict：分支里的 gone/x 解析不出 → 抛（不是 RunResult.Failed）
+        {
+            var (loop, facts, _, _, port, faux, _, _) = CreateGatedLoop(RestorePolicy.Strict);
+            await facts.AppendAsync(new ModelChangeEntry { Provider = "gone", ModelId = "x" }, CancellationToken.None);
+            faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("never")) });
+
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => loop.RunAsync(new UserTrigger("hi"), CancellationToken.None));
+
+            Assert.Equal("原模型不可用（RestorePolicy.Strict）", error.Message);
+            Assert.Empty(port.Calls);
+        }
+
+        // Fallback：分支里的 gone/x 解析不出 → 退回 options.Model.Default（p/a）并跑完
+        {
+            var (loop, facts, _, _, port, faux, _, _) = CreateGatedLoop(RestorePolicy.Fallback);
+            await facts.AppendAsync(new ModelChangeEntry { Provider = "gone", ModelId = "x" }, CancellationToken.None);
+            faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("ok")) });
+
+            var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+
+            Assert.Equal(RunStatus.Completed, result.Status);
+            Assert.Equal("ok", result.FinalText);
+            Assert.Equal("a", Assert.Single(port.Calls).Model.Id);
+        }
     }
 }

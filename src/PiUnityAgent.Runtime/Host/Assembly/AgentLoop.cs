@@ -67,6 +67,7 @@ internal sealed class AgentLoop : IDisposable
     private IPiUnityHost? _host;
     private EventDispatcher? _dispatcher;
     private IModelPort? _models;
+    private ModelController? _model;
     private volatile bool _closing;
 
     /// <summary>销毁状态：<c>0</c> = 未拆，<c>1</c> = 已拆（<see cref="Interlocked.Exchange"/> 原子置位，终审 Finding D）。</summary>
@@ -128,6 +129,10 @@ internal sealed class AgentLoop : IDisposable
         // SessionState 由装配链在 "session" 步造好（P5.5）：与 ToolRegistry 共用同一份，这里只接引用。
         State = state;
         Queue = new TriggerQueue();
+
+        // 模型控制五成员 + 三槽（spec §4.6 / §4.7）：控制器自有锁，本类只在 _gate 内调它的 *Now 路径。
+        // 构造当场扫一次分支（初值 = 分支最后一条 model_change / assistant 的物理模型），早于任何 run。
+        _model = new ModelController(facts, state, events, options, models);
     }
 
     /// <summary>本会话的运行态：<c>Messages</c> / <c>Status</c> / <c>Partial</c>（spec §4.4）。</summary>
@@ -139,6 +144,93 @@ internal sealed class AgentLoop : IDisposable
     /// ⑦ 的两个钩子里（<see cref="TakeQueuedMessages"/>）；收尾 <c>Clear</c> 出来的剩余项进 <see cref="RunResult.PendingAtEnd"/>
     /// （⑧，<c>23</c> 附四）。关闭后拒收入队由 <see cref="BeginClosing"/> 置 <see cref="TriggerQueue.Accepting"/> = <c>false</c>。</remarks>
     internal TriggerQueue Queue { get; }
+
+    /// <summary>模型控制器（spec §4.6 / §4.7）：五个控制成员与三槽的落点。<c>Dispose</c> 后访问抛 <see cref="ObjectDisposedException"/>。</summary>
+    /// <remarks>字段在 ctor 里建、在 <see cref="Dispose"/> 里置空；run 路径不读这个属性，而是在 <see cref="RunCoreAsync"/> 顶部捕获局部引用。</remarks>
+    internal ModelController Model => _model ?? throw new ObjectDisposedException(nameof(AgentLoop));
+
+    /// <summary>换模型：空闲立刻生效（<c>AppliedNow</c>），run 在跑则排队（<c>Queued</c>）等下一个请求边界（spec §4.7）。</summary>
+    /// <param name="model">目标模型。</param>
+    /// <returns>应用结果（<c>AppliedNow</c> / <c>Queued</c> / <c>Rejected</c>）。</returns>
+    /// <remarks>
+    /// <para><b>判空闲 = <see cref="_gate"/>.Wait(0) 成功</b>（spec §4.7）：run 的整个 <see cref="RunCoreAsync"/> 持门，
+    /// 「拿到门」与「没有 run」是同一件事的原子快照。拿到门后同步调 <c>SetModelNow</c>（无 await）再放门。</para>
+    /// <para><b>先捕获局部 <c>modelController</c></b>：并发 <see cref="Dispose"/> 会把 <see cref="_model"/> 置空，
+    /// 捕获后手里的控制器照样能用（不会在判空与调用之间 NRE）。</para>
+    /// </remarks>
+    /// <exception cref="ObjectDisposedException">loop 已 <see cref="Dispose"/>。</exception>
+    internal ModelChangeOutcome SetModel(ModelRef model)
+    {
+        var modelController = Model;
+        if (_gate.Wait(0))
+        {
+            try
+            {
+                return modelController.SetModelNow(model);
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+
+        return modelController.SetModelQueued(model);
+    }
+
+    /// <summary>设思考档位：空闲立刻生效，run 在跑则排队（spec §4.7）。返回实际生效的档位（clamp 后）。</summary>
+    /// <param name="level">请求的档位。</param>
+    /// <exception cref="ObjectDisposedException">loop 已 <see cref="Dispose"/>。</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="level"/> 不是六档之一。</exception>
+    internal ThinkingLevel SetThinkingLevel(ThinkingLevel level)
+    {
+        var modelController = Model;
+        if (_gate.Wait(0))
+        {
+            try
+            {
+                return modelController.SetThinkingLevelNow(level);
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+
+        return modelController.SetThinkingLevelQueued(level);
+    }
+
+    /// <summary>设生成参数（按 <c>OpenToPlayer</c> 掩码合并）：空闲立刻生效，run 在跑则排队（spec §4.7）。</summary>
+    /// <param name="p">玩家请求的值；<c>null</c> 字段 = 不改。</param>
+    /// <returns>合并后的生效值。</returns>
+    /// <exception cref="ObjectDisposedException">loop 已 <see cref="Dispose"/>。</exception>
+    /// <exception cref="ArgumentNullException"><paramref name="p"/> 为 <c>null</c>。</exception>
+    internal GenerationParams SetGenerationParams(GenerationParams p)
+    {
+        var modelController = Model;
+        if (_gate.Wait(0))
+        {
+            try
+            {
+                return modelController.SetGenerationParamsNow(p);
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+
+        return modelController.SetGenerationParamsQueued(p);
+    }
+
+    /// <summary>限定可切换的模型集合（纯内存、不判空闲，spec §4.7；存副本、空 = 不限）。</summary>
+    /// <param name="scope">模型引用集合。</param>
+    /// <returns>内部存的那份拷贝。</returns>
+    /// <exception cref="ObjectDisposedException">loop 已 <see cref="Dispose"/>。</exception>
+    internal IReadOnlyList<ModelRef> SetModelScope(IReadOnlyList<ModelRef> scope) => Model.SetModelScope(scope);
+
+    /// <summary>全部思考档位（恒六档 <c>Minimal → Max</c>；纯内存、不判空闲，spec §4.6 ⑤）。</summary>
+    /// <exception cref="ObjectDisposedException">loop 已 <see cref="Dispose"/>。</exception>
+    internal IReadOnlyList<ThinkingLevel> GetAvailableThinkingLevels() => Model.GetAvailableThinkingLevels();
 
     /// <summary>入队一条要排的输入（steer / followUp），并同步 <c>Status.PendingMessageCount</c> 与空闲信号（spec §4.3 / §4.4 #29）。</summary>
     /// <param name="trigger">要排队的触发源。</param>
@@ -289,6 +381,8 @@ internal sealed class AgentLoop : IDisposable
             var options = _options!;
             var dispatcher = _dispatcher!;
             var tools = _tools!;
+            var models = _models;
+            var modelController = _model!;
 
             // ③ 本次 run 的活跃句柄（§4.2 ③ / §4.7）：AbortAsync 快照它、Cancel 它的 CTS、等它收口。
             //    不能拿调用方的 ct 当 signal（§4.11）：ct 只取消等待，传下去等于给调用方一个它不该有的 abort 权。
@@ -298,17 +392,17 @@ internal sealed class AgentLoop : IDisposable
 
             try
             {
-                // ④ 取模型（§7.5 的 fail-closed）：没有端口、或端口解析不出，就都不跑——编一个内置默认模型比抛更糟，
-                //    它会让"没配模型"看起来能跑。
-                //    ★ §7.5 的第三条「options.Model.Default == null 也抛」不在这里硬判：null 的含义是"用默认"（§4.10），
-                //      而"默认是哪个"只有端口实现答得出来（P5.5 的 ModelCatalog 读 settings）。硬判会把 P5.5 的
-                //      "没指定就用全局默认"这条路永久堵死；而 P5.4 的生产路径**没有端口**，第一条已经让它一路抛。
-                var model = _models?.Resolve(options.Model?.Default)
-                    ?? throw new InvalidOperationException(
-                        "没有可用的模型：IModelPort 为 null 或解析不出（spec §7.5 的 fail-closed）");
+                // ④ 之前：把上一次 run 结束前没赶上的排队控制落掉（spec §4.7 / §4.8-1）。**必须在投影之前**——
+                //    边界应用会写 model_change / thinking_level_change entry，投影要扫到它们。写 entry 走
+                //    await AppendAsync(None)（不接调用方的 token，spec §4.8-5）。
+                await modelController.ApplyPendingAsync().ConfigureAwait(false);
 
                 // ⑤ 投影：当前分支 → 模型看得到的消息 + 状态旁路（§4.5）。纯函数，不认识 store，诊断由这里落账。
                 var projection = Projector.Project(facts.Index.Path, options.ThinkingLevel);
+
+                // ④ 解析链（§7.5 的 fail-closed + §4.8-1）：分支模型 → options.Model.Default → 按 RestorePolicy 回退。
+                //    异常从这里直接出 RunAsync（不变成 RunResult.Failed）；「没有模型」不编内置默认——那会让"没配模型"看起来能跑。
+                var model = ResolveStartupModel(models, projection.Model, options);
 
                 foreach (var kind in projection.SkippedKinds)
                 {
@@ -348,10 +442,11 @@ internal sealed class AgentLoop : IDisposable
                     Tools = activeTools,   // DeclareToolChanges 据此写前导 ToolsAdded 系统消息
                 };
 
-                // Status 的模型三件套 + 档位（§4.4 #12 / #13 / #21 / #14）。档位取投影的旁路——P5.4 没有
-                // thinking_level_change 的生产者，两者相同；但写法按最终形状写，P5.6 接了压缩才不会漏。
+                // Status 的模型三件套 + 档位（§4.4 #12 / #13 / #21 / #14）。档位取控制器的有效值（§4.8-2：与分支同步，
+                // 初值 = 投影旁路；模型切换会按新模型 clamp 它）。SyncResolved 回写控制器的 _current（§4.6：不记账、不发事件）。
                 State.SetModel(model.Id, model.Provider, model.ContextWindow);
-                State.SetThinkingLevel(projection.ThinkingLevel);
+                modelController.SyncResolved(model);
+                State.SetThinkingLevel(modelController.EffectiveThinking);
 
                 // ⑥ RunStarted{Trigger, Slot=Direct} → PhaseChanged(Idle→Thinking)（§4.6 的第一行）。先发事件再迁移：
                 //    订阅者在 RunStarted 回调里读到的还是"开始之前"的 Idle，紧接着的 PhaseChanged 才宣告 Thinking。
@@ -370,6 +465,31 @@ internal sealed class AgentLoop : IDisposable
                 // context.Tools（不挂 PrepareRequest——首轮声明必须来自 ⑤ 的快照）。基准 = ⑤ 装进 context 的那个引用。
                 var lastTools = activeTools;
 
+                // 「本轮实际用的模型」（§4.8-8）：TurnStartedPayload.Model 与 ⑧ 的 SetLastUsedModel 都取它；
+                // PrepareNextTurn 应用了排队的模型切换就同步更新（应用点在 TurnStart 之前，首轮与后续轮都对得上）。
+                var currentModel = model;
+
+                // 轮次边界（spec §4.7 / §4.8-4）：每轮新 turn 顶部（steering 轮询与 TurnStart 之前）应用控制槽
+                // （model → thinking → params），并把工具集快照刷新带进上下文。无变化返回 null（Core 保留原 config）。
+                // 不挂 PrepareRequest（Q7：Core 在首个 PrepareRequest 之前就发 TurnStart，那样 TurnStartedPayload.Model 会过时）。
+                async Task<CoreAgent.AgentLoopTurnUpdate?> PrepareNextTurnAsync(CoreAgent.AgentTurnContext turn)
+                {
+                    var outcome = await modelController.ApplyPendingAsync().ConfigureAwait(false);
+                    if (outcome.Model is not null) currentModel = outcome.Model;
+
+                    var snapshot = tools.ActiveAgentTools;
+                    var toolsChanged = !ReferenceEquals(snapshot, lastTools);
+                    if (!outcome.Changed && !toolsChanged) return null;
+
+                    lastTools = snapshot;
+                    return new CoreAgent.AgentLoopTurnUpdate
+                    {
+                        Model = outcome.Model,   // null = 没换模型（Core 保留 config.Model；只改参数时 model / thinking 不被清掉）
+                        ThinkingLevel = ModelMapping.ToModelThinkingLevel(modelController.EffectiveThinking),
+                        Context = turn.Context with { Tools = snapshot },
+                    };
+                }
+
                 var config = new CoreAgent.AgentLoopConfig
                 {
                     Model = model,
@@ -384,20 +504,12 @@ internal sealed class AgentLoop : IDisposable
                     ToolExecution = ToolExecutionMode.Sequential,   // 17 §二之四：先定死（并发批归后续阶段）
                     // 写保护链（spec §4.11 / §4.8-4）：tools 是顶部捕获的局部引用，不是字段。
                     BeforeToolCall = (ctx, signal) => tools.CheckGuardAsync(ctx, signal),
-                    // 轮次边界只做工具集快照刷新（Task 11 会在同一委托里加控制槽应用与 Model/ThinkingLevel）。
-                    PrepareNextTurn = turn =>
-                    {
-                        var snapshot = tools.ActiveAgentTools;
-                        if (ReferenceEquals(snapshot, lastTools)) return Task.FromResult<CoreAgent.AgentLoopTurnUpdate?>(null);
-
-                        lastTools = snapshot;
-                        return Task.FromResult<CoreAgent.AgentLoopTurnUpdate?>(
-                            new CoreAgent.AgentLoopTurnUpdate { Context = turn.Context with { Tools = snapshot } });
-                    },
+                    // 轮次边界：控制槽应用 + 工具集快照刷新（上面那个局部函数）。
+                    PrepareNextTurn = PrepareNextTurnAsync,
                     StreamOptions = new SimpleStreamOptions
                     {
-                        SessionId = facts.SessionId,          // Ai 的服务端续接要它
-                        Reasoning = projection.ThinkingLevel,  // 映射后的档位（§4.2 的表）
+                        SessionId = facts.SessionId,                      // Ai 的服务端续接要它
+                        Reasoning = modelController.EffectiveThinking,    // 映射后的有效档位（§4.2 的表 / §4.8-2）
                     },
                 };
 
@@ -425,7 +537,8 @@ internal sealed class AgentLoop : IDisposable
                                 {
                                     TurnIndex = State.Status.TurnIndex,
                                     // ModelRef 是 (Provider, ModelId) 的值记录，不是 Model 对象本身（§4.6）。
-                                    Model = new ModelRef(model.Provider, model.Id),
+                                    // currentModel = 本轮实际用的模型（PrepareNextTurn 在 TurnStart 之前同步更新，§4.8-8）。
+                                    Model = new ModelRef(currentModel.Provider, currentModel.Id),
                                 });
                             break;
 
@@ -561,10 +674,30 @@ internal sealed class AgentLoop : IDisposable
                     }
                 }
 
+                // StreamFn 包装（spec §4.8-7）：生成参数不进 entry / 事件，也不在 Core 的 AgentRequestUpdate 里——
+                // 在每次发请求前叠到 SimpleStreamOptions 上（ApplyParamsTo 只覆盖已设置的字段，原对象不被改）。
+                // 不是 SimpleStreamOptions 的选项也要保住公共字段（ApiKey / MaxTokens / Temperature / SessionId /
+                // CancellationToken / Fetch），否则包一层会把它们悄悄丢掉。端口用顶部捕获的局部 models，不再读字段。
+                StreamFn streamFn = (m, transcript, streamOptions) =>
+                {
+                    var simple = streamOptions as SimpleStreamOptions
+                        ?? new SimpleStreamOptions
+                        {
+                            ApiKey = streamOptions?.ApiKey,
+                            MaxTokens = streamOptions?.MaxTokens,
+                            Temperature = streamOptions?.Temperature,
+                            SessionId = streamOptions?.SessionId,
+                            CancellationToken = streamOptions?.CancellationToken ?? default,
+                            Fetch = streamOptions?.Fetch,
+                        };
+                    simple = modelController.ApplyParamsTo(simple);
+                    return models!.Stream(m, transcript, simple);
+                };
+
                 try
                 {
                     await CoreAgent.AgentLoop
-                        .RunAsync(prompts, context, config, EmitAsync, runToken, _models!.Stream)
+                        .RunAsync(prompts, context, config, EmitAsync, runToken, streamFn)
                         .ConfigureAwait(false);
                 }
                 catch (Exception error)
@@ -594,7 +727,8 @@ internal sealed class AgentLoop : IDisposable
                 // Failed 取 assistant 的 ErrorMessage，没有就取异常消息；Aborted 不覆盖上一次的 LastError（abort 不是错误）。
                 if (status == RunStatus.Failed) State.SetError(lastAssistant?.ErrorMessage ?? failure?.Message);
 
-                State.SetLastUsedModel(model.Id);
+                // 「本轮实际用的模型」：PrepareNextTurn 换了模型时 currentModel 已同步（§4.8-8）。
+                State.SetLastUsedModel(currentModel.Id);
 
                 var result = new RunResult(status, FinalText(lastAssistant), usage, InEnqueueOrder(left));
                 dispatcher.Publish(AgentSessionEventKind.RunEnded, result);
@@ -620,6 +754,43 @@ internal sealed class AgentLoop : IDisposable
             // ④–⑦ 里任何一处抛——包括 emit 的落盘失败——都从这里走：门漏一次，这个会话此后再也跑不动。
             _gate.Release();
         }
+    }
+
+    /// <summary>④ 的解析链（spec §4.8-1）：分支模型 → <c>options.Model.Default</c> → 按 <see cref="RestorePolicy"/> 回退。</summary>
+    /// <param name="models">模型端口；<c>null</c> = 没有模型来源（fail-closed：抛）。</param>
+    /// <param name="branchModel">投影给出的分支模型（<c>null</c> = 分支上没有模型线索）。</param>
+    /// <param name="options">会话装配选项（<c>Model.Default</c> 与 <c>Model.Restore</c>）。</param>
+    /// <returns>解析出的模型（恒非 <c>null</c>）。</returns>
+    /// <exception cref="InvalidOperationException">没有端口、解析不出，或原模型不可用且 <see cref="RestorePolicy.Strict"/>。</exception>
+    /// <remarks>
+    /// <para><b><c>preferred == null</c> 也交给端口</b>：<see cref="IModelPort.Resolve"/> 的契约是「<c>null</c> = 用默认」（§4.10）——
+    /// 「全局默认是哪个」只有端口实现答得出来（P5.5 的 ModelCatalog 读 settings）。在这里硬判 <c>null</c> 会把
+    /// <c>Default == null</c> 时返回默认模型的那类端口（P5.4 起的 faux 端口）堵死。</para>
+    /// <para><b>分支模型不可用（<c>RestorePolicy</c>）</b>：<c>Strict</c> → 抛「原模型不可用」（说书人这类要求文风连续的场景
+    /// 不悄悄换模型）；<c>Fallback</c>（含未指定）→ 再试 <c>options.Model?.Default</c>（<c>null</c> 同样交给端口答全局默认），
+    /// 仍解析不出 → 通用 fail-closed 消息。「插一条系统提示」不做（spec §2.2 的 P5.5 裁决）。</para>
+    /// <para><b>异常要出 <c>RunAsync</c></b>：调用点在 <c>Core.AgentLoop.RunAsync</c> 的 try 之外，不会被吞成 <c>RunResult.Failed</c>。</para>
+    /// </remarks>
+    private static Model ResolveStartupModel(IModelPort? models, ModelRef? branchModel, AgentSessionOptions options)
+    {
+        const string general = "没有可用的模型：IModelPort 为 null 或解析不出（spec §7.5 的 fail-closed）";
+        if (models is null) throw new InvalidOperationException(general);
+
+        var preferred = branchModel ?? options.Model?.Default;
+        var resolved = models.Resolve(preferred);
+        if (resolved is not null) return resolved;
+
+        if (branchModel is not null && preferred == branchModel)
+        {
+            // 分支里的模型不可用（如恢复的会话换了一家没有该模型的 provider）。
+            if (options.Model?.Restore == RestorePolicy.Strict)
+                throw new InvalidOperationException("原模型不可用（RestorePolicy.Strict）");
+
+            var fallback = models.Resolve(options.Model?.Default);
+            if (fallback is not null) return fallback;
+        }
+
+        throw new InvalidOperationException(general);
     }
 
     /// <summary>③ 的收尾：摘 <c>_activeRun</c> → Dispose CTS → 完成收口信号 → 叫醒空闲等待者。</summary>
@@ -839,6 +1010,7 @@ internal sealed class AgentLoop : IDisposable
         _host = null;
         _dispatcher = null;
         _models = null;
+        _model = null;
     }
 
     /// <summary>一次 run 的活跃句柄（spec §4.2 ③ / §4.7）：取消源 + 收口信号。</summary>
