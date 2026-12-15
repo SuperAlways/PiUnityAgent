@@ -118,6 +118,19 @@ public sealed class ToolAdapterTests
         Assert.Equal(200 + 1, ToolAdapter.Summarize(new string('b', 201)).Length);
         Assert.Equal(new string('b', 200) + "…", ToolAdapter.Summarize(new string('b', 201)));
     }
+
+    [Fact]
+    public void ToAgentTool_translates_null_PrepareArguments_into_raw_passthrough()
+    {
+        var tool = new StubTool("echo");     // Prepare 不设 → ITool.PrepareArguments 返回 null（契约：不加工）
+        var agentTool = ToolAdapter.ToAgentTool(tool, (_, _, _) => Task.FromResult(new AgentToolResult()));
+        var raw = new JsonObject { ["x"] = 1 };
+
+        var prepared = agentTool.PrepareArguments!(raw);
+
+        Assert.NotNull(prepared);
+        Assert.Same(raw, prepared);          // 不是 null，也不是拷贝：原样返回同一个对象
+    }
 }
 
 // 工具运行时下半（P5.5 Task 9 起）：Guard 链 / RunToolAsync / ToolContext / 嵌套调用。
@@ -266,6 +279,27 @@ public sealed class ToolRuntimeTests
         Assert.Empty(facts.Index.Path);
         Assert.Null(state.Status.CurrentTool);
         Assert.Equal(AgentPhase.Idle, state.Status.Phase);
+    }
+
+    [Fact]
+    public async Task RunToolAsync_preserves_arguments_when_PrepareArguments_returns_null()
+    {
+        // DelegateTool 按契约实现 PrepareArguments => null（「不加工」）：完整管线必须把原参数交给工具。
+        ToolInvocation? seen = null;
+        var echo = new DelegateTool("echo", (inv, _) =>
+        {
+            seen = inv;
+            return Task.FromResult(Ok("echoed"));
+        });
+        var (registry, _, state, _) = ToolRegistryFixtures.Create(tools: new ITool[] { echo });
+
+        var result = await registry.RunToolAsync("echo", new JsonObject { ["x"] = 7 }, CancellationToken.None);
+
+        Assert.False(result.IsError);
+        Assert.Equal("echoed", ToolAdapter.TextOf(result.Content));
+        Assert.NotNull(seen);
+        Assert.Equal(7, seen!.Arguments!["x"]!.GetValue<int>());
+        Assert.Empty(state.Messages);
     }
 
     [Fact]

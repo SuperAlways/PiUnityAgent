@@ -30,7 +30,10 @@ internal static class ToolAdapter
             Description = tool.Description,
             Parameters = tool.Parameters,
             Label = tool.Name,
-            PrepareArguments = raw => tool.PrepareArguments(raw),
+            // ITool 的「返回 null = 不加工」在这里翻译成「原样返回 raw」：Core 的 PrepareToolCall 会把
+            // AgentTool.PrepareArguments 的 null 归一成 new JsonObject()（ToolExecution.cs:299-302），
+            // 不翻译就等于把调用参数清空。
+            PrepareArguments = raw => tool.PrepareArguments(raw) ?? raw,
             ExecutionMode = tool.ExecutionMode,
             Execute = async (toolCallId, args, ct, _) =>
             {
