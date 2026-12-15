@@ -31,7 +31,7 @@ internal sealed class ModelRuntime : IModelPort, IModelCatalog, ICredentialStore
     private readonly CredentialStore _credentials;
     private readonly Ai.Providers.Models _models;
 
-    /// <summary>护住下面四个内存表的门（Task 3 的写入口与本 task 的读口共用）。</summary>
+    /// <summary>护住下面五个内存表的门（Task 3 的写入口、虚拟模型注册表与本 task 的读口共用）。</summary>
     private readonly object _gate = new object();
 
     /// <summary>自定义 provider 注册表（Task 3 填；本 task 只读）。</summary>
@@ -43,6 +43,9 @@ internal sealed class ModelRuntime : IModelPort, IModelCatalog, ICredentialStore
     /// <summary>自定义模型元数据表（Task 3 填；本 task 的 <see cref="Resolve(ModelRef)"/> 先查它）。</summary>
     private readonly Dictionary<(string Provider, string ModelId), ModelInfo> _customModels =
         new Dictionary<(string Provider, string ModelId), ModelInfo>();
+
+    /// <summary>虚拟模型注册表（按注册序；同 <c>(Provider, Id)</c> 原位替换）。由 <see cref="_gate"/> 保护。</summary>
+    private readonly List<VirtualModelDefinition> _virtualModels = new List<VirtualModelDefinition>();
 
     /// <summary>每个 provider 最近一次 <see cref="TestAsync"/> 的结果；Set/Clear 成功后清掉。</summary>
     private readonly Dictionary<string, ProbeResult> _lastProbes = new Dictionary<string, ProbeResult>(StringComparer.Ordinal);
@@ -94,19 +97,34 @@ internal sealed class ModelRuntime : IModelPort, IModelCatalog, ICredentialStore
     internal Ai.Providers.Models Models => _models;
 
     /// <inheritdoc />
-    /// <remarks>先按目录查（自定义表由 Task 3 填，本 task 为空），再走 <c>Ai</c> 的目录；凭据不成立返回 <c>null</c>。</remarks>
+    /// <remarks>
+    /// <para>顺序：<see cref="_customModels"/> → 虚拟模型注册表（按 <c>(Provider, ModelId)</c>）→ <c>Ai</c> 的目录；
+    /// 都不中返回 <c>null</c>。虚拟模型只做目录 + 解析；<see cref="IModelPort.Resolve(ModelRef?)"/> 不认虚拟（<c>Route</c> 归 P5.9）。</para>
+    /// </remarks>
     public ModelInfo? Resolve(ModelRef model)
     {
+        VirtualModelDefinition? virtualModel = null;
         lock (_gate)
         {
             if (_customModels.TryGetValue((model.Provider, model.ModelId), out var custom)) return custom;
+
+            foreach (var def in _virtualModels)
+            {
+                if (!string.Equals(def.Provider, model.Provider, StringComparison.Ordinal)
+                    || !string.Equals(def.Id, model.ModelId, StringComparison.Ordinal)) continue;
+                virtualModel = def;
+                break;
+            }
         }
+
+        if (virtualModel is not null) return ToVirtualModelInfo(virtualModel);
 
         var found = _models.GetModel(model.Provider, model.ModelId);
         return found is null ? null : ModelMapping.ToModelInfo(found);
     }
 
     /// <inheritdoc />
+    /// <remarks>只认物理模型：虚拟 ref 恒返回 <c>null</c>（虚拟模型只做目录 + 解析，<c>Route</c> 归 P5.9）。</remarks>
     public Model? Resolve(ModelRef? preferred)
     {
         if (preferred is null) return null;
@@ -155,23 +173,95 @@ internal sealed class ModelRuntime : IModelPort, IModelCatalog, ICredentialStore
     }
 
     /// <inheritdoc />
-    /// <remarks><b>不过滤凭据</b>：目录查询列的是"有哪些模型"，不是"现在能用哪些"。</remarks>
+    /// <remarks><b>不过滤凭据</b>：目录查询列的是"有哪些模型"，不是"现在能用哪些"。
+    /// 物理列表之后并入挂在 <paramref name="providerId"/> 下的虚拟条目（注册序）。</remarks>
     public Task<IReadOnlyList<ModelInfo>> GetModelsAsync(string providerId, CancellationToken ct)
     {
         if (providerId is null) throw new ArgumentNullException(nameof(providerId));
         ct.ThrowIfCancellationRequested();
 
-        IReadOnlyList<ModelInfo> models = _models.GetModels(providerId).Select(ModelMapping.ToModelInfo).ToList();
-        return Task.FromResult(models);
+        VirtualModelDefinition[] virtuals;
+        lock (_gate) virtuals = _virtualModels.ToArray();
+
+        var models = _models.GetModels(providerId).Select(ModelMapping.ToModelInfo).ToList();
+        foreach (var def in virtuals)
+        {
+            if (string.Equals(def.Provider, providerId, StringComparison.Ordinal))
+                models.Add(ToVirtualModelInfo(def));
+        }
+
+        return Task.FromResult<IReadOnlyList<ModelInfo>>(models);
     }
 
     /// <inheritdoc />
-    /// <remarks><b>过滤凭据</b>：委托给 <c>Models.GetAvailableAsync</c>（无凭据的 provider 整家跳过）。</remarks>
+    /// <remarks><b>过滤凭据</b>：委托给 <c>Models.GetAvailableAsync</c>（无凭据的 provider 整家跳过）。
+    /// 之后并入<b>全部</b>虚拟条目（注册序；虚拟模型不另做凭据过滤）。</remarks>
     public async Task<IReadOnlyList<ModelInfo>> GetAvailableAsync(CancellationToken ct)
     {
         var available = await _models.GetAvailableAsync(null, new AuthOperationOptions { CancellationToken = ct })
             .ConfigureAwait(false);
-        return available.Select(ModelMapping.ToModelInfo).ToList();
+
+        VirtualModelDefinition[] virtuals;
+        lock (_gate) virtuals = _virtualModels.ToArray();
+
+        var list = available.Select(ModelMapping.ToModelInfo).ToList();
+        foreach (var def in virtuals) list.Add(ToVirtualModelInfo(def));
+        return list;
+    }
+
+    /// <summary>注册（或原位替换）一个虚拟模型定义。</summary>
+    /// <remarks>
+    /// <para>虚拟模型只做目录 + 解析；<see cref="IModelPort.Resolve(ModelRef?)"/> 不认虚拟（<c>Route</c> 归 P5.9）。</para>
+    /// <para><paramref name="definition"/> 为 <c>null</c> → <see cref="ArgumentNullException"/>；<c>Provider</c> / <c>Id</c>
+    /// 为空或 <c>Route</c> 为 <c>null</c> → <see cref="ArgumentException"/>；与物理模型撞名 → 返回 <c>false</c>（不注册）；
+    /// 同 <c>(Provider, Id)</c> 已在表里 → 原位替换（保持注册序）；否则追加；成功返回 <c>true</c>。</para>
+    /// </remarks>
+    internal bool AddVirtualModel(VirtualModelDefinition definition)
+    {
+        if (definition is null) throw new ArgumentNullException(nameof(definition));
+        if (string.IsNullOrEmpty(definition.Provider))
+            throw new ArgumentException("虚拟模型的 Provider 不能为空。", nameof(definition));
+        if (string.IsNullOrEmpty(definition.Id))
+            throw new ArgumentException("虚拟模型的 Id 不能为空。", nameof(definition));
+        if (definition.Route is null)
+            throw new ArgumentException("虚拟模型的 Route 不能为 null。", nameof(definition));
+
+        lock (_gate)
+        {
+            if (_models.GetModel(definition.Provider, definition.Id) is not null) return false;
+
+            for (var i = 0; i < _virtualModels.Count; i++)
+            {
+                var existing = _virtualModels[i];
+                if (!string.Equals(existing.Provider, definition.Provider, StringComparison.Ordinal)
+                    || !string.Equals(existing.Id, definition.Id, StringComparison.Ordinal)) continue;
+                _virtualModels[i] = definition;
+                return true;
+            }
+
+            _virtualModels.Add(definition);
+            return true;
+        }
+    }
+
+    /// <summary>按引用移除已注册的虚拟模型定义；不在表里返回 <c>false</c>。</summary>
+    /// <remarks><paramref name="definition"/> 为 <c>null</c> → <see cref="ArgumentNullException"/>；按
+    /// <see cref="object.ReferenceEquals"/> 匹配（内容相同的另一份定义不算），找到并移除返回 <c>true</c>。</remarks>
+    internal bool RemoveVirtualModel(VirtualModelDefinition definition)
+    {
+        if (definition is null) throw new ArgumentNullException(nameof(definition));
+
+        lock (_gate)
+        {
+            for (var i = 0; i < _virtualModels.Count; i++)
+            {
+                if (!ReferenceEquals(_virtualModels[i], definition)) continue;
+                _virtualModels.RemoveAt(i);
+                return true;
+            }
+
+            return false;
+        }
     }
 
     /// <inheritdoc />
@@ -408,6 +498,19 @@ internal sealed class ModelRuntime : IModelPort, IModelCatalog, ICredentialStore
             };
         }
     }
+
+    /// <summary>虚拟模型定义 → 目录元数据（逐字段；<c>Route</c> 不进 <see cref="ModelInfo"/>）。</summary>
+    private static ModelInfo ToVirtualModelInfo(VirtualModelDefinition definition)
+        => new ModelInfo(
+            new ModelRef(definition.Provider, definition.Id),
+            string.IsNullOrEmpty(definition.Name) ? definition.Id : definition.Name,
+            definition.ContextWindow ?? 0,
+            definition.MaxOutputTokens ?? 0,
+            definition.ThinkingLevels is { Count: > 0 },
+            definition.ThinkingLevels ?? Array.Empty<ThinkingLevel>(),
+            SupportsTools: true,
+            IsVirtual: true,
+            Pricing: null);
 
     /// <summary>按该家当前的 <see cref="_customModels"/> 重建 <c>Ai</c> provider 并塞回门面。</summary>
     /// <remarks>调用方须持 <see cref="_gate"/>；非自定义 provider 直接返回。模型按 ModelId 排序以保证

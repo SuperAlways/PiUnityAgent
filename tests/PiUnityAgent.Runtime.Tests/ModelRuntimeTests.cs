@@ -365,3 +365,93 @@ internal sealed class RecordingProvider : IProvider
         return _inner.StreamSimple(model, context, options);
     }
 }
+
+public sealed class VirtualModelCatalogTests
+{
+    private static VirtualModelDefinition Def(
+        string provider = "faux", string id = "auto", string name = "自动",
+        int? contextWindow = 1000, int? maxOutput = 200,
+        IReadOnlyList<ThinkingLevel>? levels = null)
+        => new()
+        {
+            Provider = provider,
+            Id = id,
+            Name = name,
+            ContextWindow = contextWindow,
+            MaxOutputTokens = maxOutput,
+            ThinkingLevels = levels ?? new[] { ThinkingLevel.Low, ThinkingLevel.High },
+            Route = (_, _) => Task.FromResult(new ModelRoute(new ModelRef(provider, id + "-physical"), ThinkingLevel.Low)),
+        };
+
+    [Fact]
+    public async Task Virtual_model_is_visible_in_catalog_available_and_resolve_but_not_to_the_physical_port()
+    {
+        var rt = TestModelRuntime.Create();
+        var def = Def();
+
+        Assert.True(rt.AddVirtualModel(def));
+
+        var models = await rt.GetModelsAsync("faux", CancellationToken.None);
+        var info = Assert.Single(models, m => m.Ref == new ModelRef("faux", "auto"));
+        Assert.Equal("自动", info.DisplayName);
+        Assert.Equal(1000, info.ContextWindow);
+        Assert.Equal(200, info.MaxOutputTokens);
+        Assert.True(info.SupportsThinking);
+        Assert.Equal(new[] { ThinkingLevel.Low, ThinkingLevel.High }, info.ThinkingLevels);
+        Assert.True(info.SupportsTools);
+        Assert.True(info.IsVirtual);
+        Assert.Null(info.Pricing);
+
+        var available = await rt.GetAvailableAsync(CancellationToken.None);
+        Assert.Contains(available, m => m.Ref == new ModelRef("faux", "auto") && m.IsVirtual);
+
+        // ModelRef 是 readonly record struct（值类型无身份）：brief 原文的 Assert.Same 会触发 xUnit2005 且恒失败，改 Assert.Equal。
+        Assert.Equal(info.Ref, rt.Resolve(new ModelRef("faux", "auto"))!.Ref);
+        Assert.Null(rt.Resolve((ModelRef?)new ModelRef("faux", "auto")));     // IModelPort：虚拟没有物理 Model
+        Assert.Null(rt.Resolve(new ModelRef("faux", "nope")));
+    }
+
+    [Fact]
+    public async Task Same_key_replaces_in_place_and_physical_collision_is_refused()
+    {
+        var faux = new FauxProvider();
+        var rt = TestModelRuntime.ForFaux(faux);
+        var first = Def(id: "auto", name: "旧");
+        var second = Def(id: "auto", name: "新");
+        Assert.True(rt.AddVirtualModel(first));
+        Assert.True(rt.AddVirtualModel(second));
+        var infos = (await rt.GetModelsAsync("faux", CancellationToken.None)).Where(m => m.IsVirtual).ToArray();
+        Assert.Single(infos);
+        Assert.Equal("新", infos[0].DisplayName);
+
+        var collision = Def(id: Faux.DefaultModelId, name: "撞名");
+        Assert.False(rt.AddVirtualModel(collision));
+        var physical = (await rt.GetModelsAsync("faux", CancellationToken.None))
+            .Single(m => m.Ref == new ModelRef(Faux.DefaultProvider, Faux.DefaultModelId));
+        Assert.False(physical.IsVirtual);
+        Assert.DoesNotContain(await rt.GetModelsAsync("faux", CancellationToken.None), m => m.DisplayName == "撞名");
+    }
+
+    [Fact]
+    public async Task RemoveVirtualModel_matches_by_reference_and_validation_throws()
+    {
+        var rt = TestModelRuntime.Create();
+        var def = Def();
+        var clone = Def();
+        Assert.True(rt.AddVirtualModel(def));
+        Assert.False(rt.RemoveVirtualModel(clone));
+        Assert.True(rt.RemoveVirtualModel(def));
+        Assert.False(rt.RemoveVirtualModel(def));
+        Assert.Empty(await rt.GetModelsAsync("faux", CancellationToken.None));
+        Assert.Empty(await rt.GetAvailableAsync(CancellationToken.None));
+
+        Assert.Throws<ArgumentNullException>(() => rt.AddVirtualModel(null!));
+        Assert.Throws<ArgumentException>(() => rt.AddVirtualModel(Def(provider: "")));
+        Assert.Throws<ArgumentException>(() => rt.AddVirtualModel(Def(id: "")));
+        Assert.Throws<ArgumentException>(() => rt.AddVirtualModel(new VirtualModelDefinition
+        {
+            Provider = "faux", Id = "x", Name = "x", Route = null!,
+        }));
+        Assert.Throws<ArgumentNullException>(() => rt.RemoveVirtualModel(null!));
+    }
+}
