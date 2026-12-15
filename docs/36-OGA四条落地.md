@@ -1,6 +1,6 @@
 # 36 · OGA 四条落地：R16 / R17 / R18a / R18b（2026-12-13）
 
-> **状态**：**v1.0（2026-12-13）**。本文是 `oga/90` 判定表的**落点定档**——判定（要不要引入）早已做完，本文只答"落在哪、什么形状、怎么删"。
+> **状态**：**v1.1（2026-12-15，P5.6 收口落点注）**。**v1.1 改动**：§5.2 / §5.5 记 R18a 落点——**P5.6 闸门（`ToolResultGate`）/ P5.7 扩展链 + `tool_result_invalid`**（D-309 / D-319）；§6.1 记 **`IArtifactStore` 实现归 P5.6**（`ArtifactStore`；`read(artifact://)` 分支归 P6.1）（D-320）。本文是 `oga/90` 判定表的**落点定档**——判定（要不要引入）早已做完，本文只答"落在哪、什么形状、怎么删"。
 > **上游**：`oga/90-判定表.md`（15 条判定，已有 6 / 部分 2 / 缺 4 / 改造 1 / 不引入 2）、`oga/10-四个设计详解.md`（四条的设计）、`jianghu/90`（需求池 R16–R18）。
 > **下游**：`35-扩展形状.md`（拦截顺序与注册面）、`24`（接口形状）、`20`（`customType` 登记）、`28`（配额与 `read`）、`29`（历史预算的洞）。
 > **本文不改 `Core`、不改 `Ai`、不新增 entry 类型、不改 55 个成员。** 四条全部靠 `Core` 已有的钩子 + 已有的 `AppendEntry` / `InjectMessageAsync` / `Details` 承载。
@@ -406,6 +406,8 @@ Core.AfterToolCall（R2 接线的单个 delegate）
 
 **为什么闸门在最后**：mod 的改写是"业务加工"，框架的截断是"预算闸门"。闸门必须在最后——否则 mod 把 `Content` 换成一个更大的东西，闸门就形同虚设。
 
+> **P5.6 落点注（2026-12-15，D-319）**：**P5.6 = 闸门本体 `ToolResultGate`；P5.7 = 扩展链 + `tool_result_invalid`**。P5.6 在 `AgentLoopConfig.AfterToolCall` 先挂**单一 delegate**（`ToolResultGate.Apply`：16 KB = 16384 bytes，按 `TextContent` 块边界切、单块按 UTF-8 字符边界截、保留块 + 指路块 + `Details.code = tool_result_limit_exceeded` + 截断版落 entry）；P5.7 把同一 delegate 换成「扩展 `OnAfterToolCall` 链 → `ToolResultGate.Apply`」——**闸门代码不动**。只挂模型发起的顶层工具调用（`ToolRegistry.RunToolAsync` / 嵌套调用不进上下文、不挂闸门）。
+
 **为什么不是"工具自己截断"**：`28` 的 `read` / `grep` 已经在自己截断了，但那是**工具语义**（保护工具自己的内存 / IO / 渲染），不是**预算语义**。而且 `28` 的 `read` 截断线是 50KB ≈ 12.5K token，**本身就超预算**。
 
 ### 5.3 两个截断线不是同一个东西（最容易搞错的一处）
@@ -456,6 +458,8 @@ Core.AfterToolCall（R2 接线的单个 delegate）
 **OGA 的另外 4 个（`tool_execution_denied` / `tool_not_found` / `tool_arguments_invalid` / `tool_run_inactive`）落不了**——`Core` 在预检阶段就构造好结果，R2 无权写 `Details`（§2.1）。它们只有文本理由（已落盘在 `toolResult` entry 的 `Content` 里，**可读、不可统计**）。
 
 **`tool_policy_changed` 不需要**（没有 `policyRevision`，锚点三）。
+
+> **P5.6 落点注（2026-12-15）**：`tool_result_limit_exceeded` 已随 `ToolResultGate` 在 P5.6 落地（`Details.code` 写 `ToolFailureCode.tool_result_limit_exceeded`，`IsError` 不变，原有 `Details` 字段深拷贝保留）；**`tool_result_invalid`（`Content` 块类型检查）归 P5.7**——与扩展链一起落，三码的第三个。
 
 **`Details.code` 的所有权归框架**：mod 要自定义分类用 `Details.modCode` 或自己的键。理由：`code` 是跨 mod 的统计口径，允许多人写就没有口径。
 
@@ -519,6 +523,8 @@ public sealed record ArtifactMeta(
 | 4 | **线程安全** | `AfterToolCall` 在并发 thunk 里跑（§2.3） |
 
 **不给注册面**（框架内置实现）：它是框架闸门的配套，mod 不需要替换（`29` §九「不为想象建抽象层」）。
+
+> **P5.6 落点注（2026-12-15，D-320）**：**`IArtifactStore` 的 3 成员实现归 P5.6**——`Host/Assembly/ArtifactStore.cs`（内容 SHA-256 前 16 位小写 hex 做 id；只存文本；配额 1 MB / 32 MB / 200；淘汰按 `(LastReadAtUtcTicks, CreatedAtUtcTicks, 插入序号)` 升序删到 80% 水位并连盘上文件一起删；**meta 仅内存**——重启后 `TryGetMeta` 对旧 id 返 null，`ReadAsync` 仍可读）。目录 = `facts.Store?.Location` 去 `.jsonl` + `.artifacts/`（`Location == null` → 内存 store）。**`read(artifact://<id>)` 分支仍归 P6.1**（`39` §三之三 结转）。
 
 ### 6.2 目录
 

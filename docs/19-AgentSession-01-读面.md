@@ -1,6 +1,6 @@
 # 19 · AgentSession 对外面：38 项读 + 角色接口划分（2026-11-29）
 
-> **状态**：**v5.40**。**v5.40 改动（P5.3 Task 1）**：**§四 `AgentStatus` 加第 32 个存值 `DroppedEventCount`**（`int`，`21` §7.3「丢事件必须可观测」一直要求，P5.0 按 `24-b` 冻结时漏了，**D-285**）；**B.6.10 的 `HealthIssue` 加第 7 个值 `EventBacklog`**（**追加在末尾**，不动已有顺序；同一决策）。
+> **状态**：**v5.41**。**v5.41 改动（P5.6 收口，2026-12-15）**：A.3 与 B.6.3 补实现期记实——`ContextPreview` 4 字段定稿（D-306）；`GetContextUsageAsync.Tokens` 与 `Status.ContextTokens` 的**口径差**（spec §7.12）；`GetResourceCatalogAsync` 按 `IResourceSource.Roots` 扫描（D-308）。**v5.40 改动（P5.3 Task 1）**：**§四 `AgentStatus` 加第 32 个存值 `DroppedEventCount`**（`int`，`21` §7.3「丢事件必须可观测」一直要求，P5.0 按 `24-b` 冻结时漏了，**D-285**）；**B.6.10 的 `HealthIssue` 加第 7 个值 `EventBacklog`**（**追加在末尾**，不动已有顺序；同一决策）。
 > **v5.39 改动（P5.2 开工前）**：B.6.1 的 `SessionInfoEntry` **把「`ParentId` 恒 null」改成「可空，实现写当前 leaf，`Path` 跳过」**——恒 null 会让它是末条时 `leafId` 落在它身上、`Path` 只剩自己，**改名后重开游戏历史全丢**（**D-282**）。
 > **v5.38 改动**：B.6.1 的 `SessionInfoEntry` 补时代注——D-268⑦ 推翻「不带 `ParentId`」，改为继承 + 投影跳过。
 > **v5.37**。读面逐条重审完成；附录 A 角色接口（5 使用面 + 6 实现面 + 76 完整映射）；**附录 B 逐面定稿 A~I 全部完成（9 面收口）**。**对外成员 `Read 23 + Control 23 + Admin 9 = 55`**。
@@ -539,6 +539,8 @@ public interface IAgentSessionRead
     ILlmGateway   LlmGateway { get; }
 }
 ```
+
+> **P5.6 记实（2026-12-15）**：三条查询在 P5.6 落地，口径如下——① **`GetResourceCatalogAsync`**：按 `IResourceSource.Roots` 扫描（`ResourceScanner` 用 `System.IO` 直读 `Directory`；只认 `skills` / `lore` / `personas` 三前缀，其它前缀产 `Info` 诊断并忽略；`Prompts` / `Commands` / `Extensions` 三栏留空归 P5.7；`IResourceSource == null` → 七列表全空）；`GetCatalogAsync` 缓存，恒返回同一 `ResourceCatalog` 引用（D-308）。② **`GetContextUsageAsync`**：返回 `ContextUsage(Tokens, ContextWindow, Percent, Sections)`——`Tokens` 是「**现在投影**」的混合估算（`int?`，空上下文 → null），`Sections` 三分类（system / tools / messages）；**与 `Status.ContextTokens` 口径不同**：`Status.ContextTokens` 是「上一轮实际 usage」（`TurnEnd` 写；压缩 / 导航后置 null），所以两者**可能不一致**（高频进 Status、明细按需）。③ **`BuildContextPreviewAsync`**：`ContextPreview` 4 字段见 B.6.3（D-306）；不持 `_gate` 的快照读，并发 run 中读到某一瞬间的投影（允许）。
 
 **`GetCurrentPartialAsync` 是 v5 新补的**：解决“打开界面时正好在流式，已生成的部分看不到”——pi 靠 `state.streamingMessage`，我们靠这条查询（只读副本，不是活引用）。
 
@@ -1622,6 +1624,11 @@ public sealed record TokenUsage(int Input, int Output, int CacheRead, int CacheW
 | 1 | `ContextTokens` 用 **`int?`** | 语义清晰；C# 不是 C，不用魔法值 `-1` |
 | 2 | **`usage` entry 必须存 `Cost`** | 否则 `SessionStats` 算不出钱。要同步到 `20` 的 entry 表 |
 | 3 | 分段明细**本期做，但只三分类**（system / tools / messages） | pi 的八分类（`tokensByKind`）过度设计 |
+
+> **P5.6 记实（2026-12-15，D-306 / spec §7.12）**：
+> - **`ContextPreview` 4 字段**（`TODO` #39 关）：`public sealed record ContextPreview(string SystemPrompt, IReadOnlyList<Message> Messages, IReadOnlyList<ToolInfo> Tools, IReadOnlyList<SectionUsage> Sections);`。`SystemPrompt` = 生效的 system 文本（有 compaction 快照取快照、否则现拼四段）；`Messages` = 投影消息**不含 system**（`[SystemMessage(SystemPrompt), ..Messages]` 才是请求 messages，工具声明 `SystemMessage{ToolsAdded}` 除外）；`Tools` = active 工具目录项；`Sections` = 三分类分段（system / tools / messages）。
+> - **`GetContextUsageAsync.Tokens` 与 `Status.ContextTokens` 口径差**：前者是「**现在投影**」的混合估算（最后一次 assistant 实测 usage + 之后每条消息估算，`int?`，空上下文 → null）；后者是「**上一轮实际 usage**」（`TurnEnd` 用 `assistant.Usage` 的 `CalculateContextTokens` 写，压缩 / 导航完成 → null）。两者**可能不一致**：高频的数进 Status，明细按需查 `GetContextUsageAsync`；`Status.ContextWindow` / `ContextPercent` 随模型与响应更新（`SetModel` 重算 Percent）。
+> - **`GetResourceCatalogAsync` 的扫描记实**：按 `IResourceSource.Roots` 逐根扫描（`ResourceScanner` 直接 `System.IO` 读物理目录）；只认 `skills` / `lore` / `personas` 三前缀；`skills` 读 `SKILL.md` frontmatter（pi 格式），`lore` 的 `*.md` 正文进 system 的 `[lore]` 段，`personas` 只登记目录项；`Prompts` / `Commands` / `Extensions` 三栏留空（P5.7）；缓存单一引用，`ReloadAsync` 换引用归 P5.7。
 
 **E 面净结果**：3 → **4**（Status 3 字段 + 3 查询，去重后），无砍；两个"改"一个为性能（每帧重建）、一个为正确性（统计被放弃分支）。
 
