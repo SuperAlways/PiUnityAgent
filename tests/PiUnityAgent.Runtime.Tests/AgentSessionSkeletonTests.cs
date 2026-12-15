@@ -99,9 +99,10 @@ public sealed class AgentSessionSkeletonTests
         var host = new TestHost();
         var facts = SessionFacts.Create(null, "w1", "k", files: null);
         var ctx = new ContextAssembler(facts, null);
-        var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>());
         var events = new EventDispatcher("k");
-        var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), AgentSessionOptions.Minimal("k"), host, events, models: null);
+        var state = new SessionState("k", events);
+        var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>(), facts, state, events, Array.Empty<IToolGuard>(), "k");
+        var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), AgentSessionOptions.Minimal("k"), host, events, models: null, state);
         var ext = new ExtensionHost(facts, ctx, tools, events);
         var session = new AgentSession("k", facts, ctx, tools, loop, ext, events, new AgentSessionOptions("k", "", Array.Empty<ITool>()));
 
@@ -131,9 +132,10 @@ public sealed class AgentSessionSkeletonTests
         var facts = SessionFacts.Create(
             new ThrowingFlushStore(new JsonlSessionStore(files, "World_w1/sessions/k.jsonl")), "w1", "k", files);
         var ctx = new ContextAssembler(facts, null);
-        var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>());
         var events = new EventDispatcher("k");
-        var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), AgentSessionOptions.Minimal("k"), new TestHost(), events, models: null);
+        var state = new SessionState("k", events);
+        var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>(), facts, state, events, Array.Empty<IToolGuard>(), "k");
+        var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), AgentSessionOptions.Minimal("k"), new TestHost(), events, models: null, state);
         var ext = new ExtensionHost(facts, ctx, tools, events);
         var session = new AgentSession("k", facts, ctx, tools, loop, ext, events, new AgentSessionOptions("k", "", Array.Empty<ITool>()));
 
@@ -214,9 +216,10 @@ public sealed class AgentSessionSkeletonTests
         var host = new TestHost();
         var facts = SessionFacts.Create(null, "w1", "k", files: null);
         var ctx = new ContextAssembler(facts, null);
-        var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>());
         var events = new EventDispatcher("k");
-        var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), AgentSessionOptions.Minimal("k"), host, events, models: null);
+        var state = new SessionState("k", events);
+        var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>(), facts, state, events, Array.Empty<IToolGuard>(), "k");
+        var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), AgentSessionOptions.Minimal("k"), host, events, models: null, state);
         var ext = new ExtensionHost(facts, ctx, tools, events);
         var opts = new AgentSessionOptions("k", "", Array.Empty<ITool>());
         return (new AgentSession("k", facts, ctx, tools, loop, ext, events, opts), opts);

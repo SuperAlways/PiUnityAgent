@@ -22,9 +22,11 @@ public sealed class AssemblyPartsTests
         var host = new TestHost();
         var facts = SessionFacts.Create(null, "w1", "k", files: null);
         var ctx = new ContextAssembler(facts, null);
-        var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>());
-        var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), AgentSessionOptions.Minimal("k"), host, new EventDispatcher("k"), models: null);
-        var ext = new ExtensionHost(facts, ctx, tools, new EventDispatcher("k"));
+        var events = new EventDispatcher("k");
+        var state = new SessionState("k", events);
+        var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>(), facts, state, events, Array.Empty<IToolGuard>(), "k");
+        var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), AgentSessionOptions.Minimal("k"), host, events, models: null, state);
+        var ext = new ExtensionHost(facts, ctx, tools, events);
         // 断言要有信息：刚 new 出来的对象永远非 null，断不出任何东西。真正值得钉的是这两个初始状态——
         // 构造函数只存引用、不封口（Seal 归装配的第 ⑥ 步），SessionFacts 只存 store、不解引用（第 ① 步传的是 null）。
         Assert.False(ext.IsSealed);
@@ -37,9 +39,11 @@ public sealed class AssemblyPartsTests
         var host = new TestHost();
         var facts = SessionFacts.Create(null, "w1", "k", files: null);
         var ctx = new ContextAssembler(facts, null);
-        var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>());
-        var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), AgentSessionOptions.Minimal("k"), host, new EventDispatcher("k"), models: null);
-        var ext = new ExtensionHost(facts, ctx, tools, new EventDispatcher("k"));
+        var events = new EventDispatcher("k");
+        var state = new SessionState("k", events);
+        var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>(), facts, state, events, Array.Empty<IToolGuard>(), "k");
+        var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), AgentSessionOptions.Minimal("k"), host, events, models: null, state);
+        var ext = new ExtensionHost(facts, ctx, tools, events);
 
         ext.Dispose(); ext.Dispose();
         loop.Dispose(); loop.Dispose();
@@ -53,7 +57,13 @@ public sealed class AssemblyPartsTests
     {
         var host = new TestHost();
         var facts = SessionFacts.Create(null, "w1", "k", files: null);
-        var ext = new ExtensionHost(facts, new ContextAssembler(facts, null), new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>()), new EventDispatcher("k"));
+        var events = new EventDispatcher("k");
+        var state = new SessionState("k", events);
+        var ext = new ExtensionHost(
+            facts,
+            new ContextAssembler(facts, null),
+            new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>(), facts, state, events, Array.Empty<IToolGuard>(), "k"),
+            events);
         ext.Seal(); ext.Seal();
         Assert.True(ext.IsSealed);
     }

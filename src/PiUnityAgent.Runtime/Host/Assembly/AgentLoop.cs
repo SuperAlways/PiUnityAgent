@@ -92,11 +92,14 @@ internal sealed class AgentLoop : IDisposable
     /// <param name="events">事件分发器：<see cref="SessionState"/> 的 <c>PhaseChanged</c> 由它发；与 <see cref="ExtensionHost"/> /
     /// <see cref="Host.AgentSession"/> 拿的是<b>同一个实例</b>。</param>
     /// <param name="models">模型端口；<c>null</c> = 没有（P5.4 的生产路径，<c>RunAsync</c> 会抛）。</param>
+    /// <param name="state">会话运行态；装配链在 <c>session</c> 步造好，与 <see cref="ToolRegistry"/> 共用同一份（P5.5 起）。</param>
     /// <remarks>
     /// <para><b>参数从 <c>ModelOptions?</c> 换成整份 <see cref="AgentSessionOptions"/></b>（spec §7.12）：本段要的不止模型，
     /// 还有 <c>SystemPrompt</c> 与 <c>ThinkingLevel</c>——再开两个参数只会让装配链多两处"传什么"。</para>
-    /// <para><b>只有 <paramref name="options"/> 判空</b>：这一位以前是 <c>ModelOptions?</c>，"传 null"是合法写法；
-    /// 现在它必填，残留的 <c>null</c> 必须在构造当场炸，不能等到第一次 run 的 ⑤ 才 <c>NullReferenceException</c>。</para>
+    /// <para><b><paramref name="options"/> 与 <paramref name="state"/> 判空</b>：<paramref name="options"/> 这一位以前是
+    /// <c>ModelOptions?</c>，"传 null"是合法写法；现在它必填，残留的 <c>null</c> 必须在构造当场炸，不能等到第一次 run 的 ⑤ 才
+    /// <c>NullReferenceException</c>。<paramref name="state"/> 同理——它从 P5.5 起由工厂注入（第 ④ 步的
+    /// <see cref="ToolRegistry"/> 已经拿它写了 <c>ActiveToolNames</c>），loop 不再自己 <c>new</c>，否则两边各有一份状态。</para>
     /// </remarks>
     internal AgentLoop(
         SessionFacts facts,
@@ -106,9 +109,11 @@ internal sealed class AgentLoop : IDisposable
         AgentSessionOptions options,
         IPiUnityHost host,
         EventDispatcher events,
-        IModelPort? models)
+        IModelPort? models,
+        SessionState state)
     {
         if (options is null) throw new ArgumentNullException(nameof(options));
+        if (state is null) throw new ArgumentNullException(nameof(state));
 
         _facts = facts;
         _context = context;
@@ -119,8 +124,8 @@ internal sealed class AgentLoop : IDisposable
         _dispatcher = events;
         _models = models;
 
-        // SessionState 的 SessionKey 是业务键（D-256）：SessionFacts 不对外给 key，这里从 options 取（两者装配时同源）。
-        State = new SessionState(options.SessionKey, events);
+        // SessionState 由装配链在 "session" 步造好（P5.5）：与 ToolRegistry 共用同一份，这里只接引用。
+        State = state;
         Queue = new TriggerQueue();
     }
 

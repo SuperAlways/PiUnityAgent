@@ -52,15 +52,18 @@ public sealed class RunLifecycleTests
     public async Task Run_without_a_model_port_throws_InvalidOperationException()
     {
         var facts = SessionFacts.Create(null, "w", "k", null);
+        var events = new EventDispatcher("k");
+        var state = new SessionState("k", events);
         var loop = new AgentLoop(
             facts,
             new ContextAssembler(facts, null),
-            new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>()),
+            new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>(), facts, state, events, Array.Empty<IToolGuard>(), "k"),
             Array.Empty<IToolGuard>(),
             new AgentSessionOptions("k", "sys", Array.Empty<ITool>()),
             new TestHost(),
-            new EventDispatcher("k"),
-            models: null);
+            events,
+            models: null,
+            state);
 
         await Assert.ThrowsAsync<InvalidOperationException>(
             () => loop.RunAsync(new UserTrigger("hi"), CancellationToken.None));
@@ -1213,15 +1216,17 @@ public sealed class RunLifecycleTests
     private static AgentLoop CreateLoop(EventDispatcher events, IModelPort models, ISessionStore? store = null)
     {
         var facts = SessionFacts.Create(store, "w", "k", null);
+        var state = new SessionState("k", events);
         return new AgentLoop(
             facts,
             new ContextAssembler(facts, null),
-            new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>()),
+            new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>(), facts, state, events, Array.Empty<IToolGuard>(), "k"),
             Array.Empty<IToolGuard>(),
             new AgentSessionOptions("k", "sys", Array.Empty<ITool>()),
             new TestHost(),
             events,
-            models);
+            models,
+            state);
     }
 
     /// <summary>断言 <paramref name="expected"/> 按顺序出现在 <paramref name="events"/> 里（有序子集，中间允许有别的条目）。</summary>

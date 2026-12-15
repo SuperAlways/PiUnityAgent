@@ -88,6 +88,10 @@ internal static class AgentSessionFactory
             var facts = SessionFacts.Create(store, worldId, key, host.Files);
             created.Add(facts);
 
+            // ★ SessionState 的构造点从 AgentLoop ctor 提前到这里（不记 trace，九步名不变）：第 ④ 步的
+            // ToolRegistry 要写 Status.ActiveToolNames、第 ⑤ 步的 loop 要拿同一份 Status / Messages。与 events 同源用业务键 key。
+            var state = new SessionState(key, events);
+
             // 恢复：文件在就先整份读出来（ReadAllAsync 的第 0 个元素是 header，LoadFrom 自己取它的 Id）。
             // Exists 只在这里问一次（裁决 9 只禁 SessionFacts 内部调它）——懒创建之后"文件在不在"由
             // SessionFacts 的 _headerWritten 自己记，不再问盘。
@@ -99,22 +103,24 @@ internal static class AgentSessionFactory
             var context = new ContextAssembler(facts, options.Resources);
             created.Add(context);
 
-            // "tools" —— 18 §二 第 ④ 步：内置 6 个是 P5.5 的产物，本阶段传空；用户工具原样存、不合并（D-045 归 P5.5）。
+            // "tools" —— 18 §二 第 ④ 步：内置 6 个是 P5.5 的产物，本阶段传空；合并规则（D-045：同名原位覆盖）在 ToolRegistry 里。
+            // guards 是第 ④' 步的列表（只是列表、没有可 Dispose 的东西，不进 created），但 ToolRegistry 的 ctor 要它，
+            // 所以在这里先算；"guards" 的 trace 仍记在它自己的位置上（名字与顺序不变）。
             trace?.Step("tools");
-            var tools = new ToolRegistry(Array.Empty<ITool>(), options.Tools);
+            var guards = options.Guards ?? Array.Empty<IToolGuard>();
+            var tools = new ToolRegistry(Array.Empty<ITool>(), options.Tools, facts, state, events, guards, key);
             created.Add(tools);
 
             // "guards" —— 18 §二 第 ④' 步：必须在 tools 之后、loop 之前（它挂在工具执行点上）。
             // 它只是列表，没有可 Dispose 的东西，所以不进 created。
             trace?.Step("guards");
-            var guards = options.Guards ?? Array.Empty<IToolGuard>();
 
             // "loop" —— 18 §二：Loop 依赖前四个（facts / context / tools / guards）+ 环境接口。
             // 第 5 个参数是整份 options（loop 要 SystemPrompt 与 ThinkingLevel，不只是模型）；第 8 个是 IModelPort——
             // 由调用方注入（生产路径传 null 让 RunAsync 在 ④ fail-closed，spec §7.5 / §4.10；测试传 FauxModelPort；
-            // P5.5 的 ModelCatalog 从这里接进去）。
+            // P5.5 的 ModelCatalog 从这里接进去）；第 9 个是 SessionState——与 ToolRegistry 共用同一份（不再自己 new）。
             trace?.Step("loop");
-            var loop = new AgentLoop(facts, context, tools, guards, options, host, events, models);
+            var loop = new AgentLoop(facts, context, tools, guards, options, host, events, models, state);
             created.Add(loop);
 
             // "extensions" —— 18 §二 第 ⑤ 步：注册扩展。

@@ -26,17 +26,19 @@ internal static class TestLoop
 
         var facts = SessionFacts.Create(store, "w", "k", null);
         var events = new EventDispatcher("k");
+        var state = new SessionState("k", events);
         var options = new AgentSessionOptions("k", systemPrompt, Array.Empty<ITool>());
 
         var loop = new AgentLoop(
             facts,
             new ContextAssembler(facts, null),
-            new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>()),
+            new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>(), facts, state, events, Array.Empty<IToolGuard>(), "k"),
             Array.Empty<IToolGuard>(),
             options,
             new TestHost(),
             events,
-            models ?? faux);
+            models ?? faux,
+            state);
 
         return (loop, faux, events, facts);
     }
