@@ -1,8 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Text;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
+using PiUnityAgent.Ai.Api;
 using PiUnityAgent.Ai.Providers;
 using PiUnityAgent.Ai.Providers.Auth;
 using PiUnityAgent.Ai.Types;
@@ -12,17 +16,16 @@ using PiUnityAgent.Runtime.Types;
 
 namespace PiUnityAgent.Runtime.Host.Assembly;
 
-/// <summary>模型面的生产实现：<see cref="IModelPort"/> + <see cref="IModelCatalog"/> + <see cref="ICredentialStore"/>（spec §4.3–§4.5）。</summary>
+/// <summary>模型面的生产实现：<see cref="IModelPort"/> + 四个窄口 <see cref="IModelCatalog"/> / <see cref="ICredentialStore"/> / <see cref="IModelCatalogAdmin"/> / <see cref="ILlmGateway"/>（spec §4.3–§4.5）。</summary>
 /// <remarks>
-/// <para><b>一个类、三个窄口</b>：模型解析、目录查询与凭据管理读的是同一份 <c>Ai.Providers.Models</c> 门面；
-/// 拆成三个对象就要三处各自持有同一份状态。Task 3 往同一个类里再加 <see cref="IModelCatalogAdmin"/> 与
-/// <see cref="ILlmGateway"/>。</para>
+/// <para><b>一个类、四个窄口</b>：模型解析、目录查询、凭据管理、自定义目录与原始请求读的是同一份
+/// <c>Ai.Providers.Models</c> 门面；拆成多个对象就要多处各自持有同一份状态。</para>
 /// <para><b>凭据只经 <see cref="CredentialStore"/></b>：<see cref="SetApiKeyAsync"/> 走 <c>ModifyAsync</c>、
 /// <see cref="ClearApiKeyAsync"/> 走 <c>DeleteAsync</c>，明文永远不穿过 Runtime 的读面（D-085）。</para>
 /// <para><b>锁纪律</b>：<see cref="_gate"/> 只护内存字典（自定义 provider / 模型表与探测记录），
 /// 不跨 <c>await</c>、不包 <c>Ai</c> 门面调用之外的 IO。</para>
 /// </remarks>
-internal sealed class ModelRuntime : IModelPort, IModelCatalog, ICredentialStore
+internal sealed class ModelRuntime : IModelPort, IModelCatalog, ICredentialStore, IModelCatalogAdmin, ILlmGateway
 {
     private readonly IPiUnityHost _host;
     private readonly CredentialStore _credentials;
@@ -255,5 +258,227 @@ internal sealed class ModelRuntime : IModelPort, IModelCatalog, ICredentialStore
 
         lock (_gate) _lastProbes[providerId] = result;
         return result;
+    }
+
+    /// <inheritdoc />
+    /// <remarks>校验后记进 <see cref="_customProviders"/> / <see cref="_customProviderIds"/>，再按该家已有的
+    /// 自定义模型（初次为空）重建 provider；同名重复注册即覆盖配置。</remarks>
+    public void UpsertCustomProvider(CustomProvider provider)
+    {
+        if (provider is null) throw new ArgumentNullException(nameof(provider));
+        if (string.IsNullOrWhiteSpace(provider.Name))
+            throw new ArgumentException("自定义 provider 的 Name 不能为空。", nameof(provider));
+        if (string.IsNullOrWhiteSpace(provider.BaseUrl))
+            throw new ArgumentException("自定义 provider 的 BaseUrl 不能为空。", nameof(provider));
+
+        lock (_gate)
+        {
+            _customProviders[provider.Name] = provider;
+            _customProviderIds.Add(provider.Name);
+            RebuildProvider(provider.Name);
+        }
+    }
+
+    /// <inheritdoc />
+    /// <remarks>元数据原样存进 <see cref="_customModels"/>（<see cref="Resolve(ModelRef)"/> 先查它）；
+    /// 该家已是自定义 provider 时立刻重建，否则等 <see cref="UpsertCustomProvider"/> 落地时一并带出。</remarks>
+    public void UpsertCustomModel(string providerId, ModelInfo model)
+    {
+        if (providerId is null) throw new ArgumentNullException(nameof(providerId));
+        if (model is null) throw new ArgumentNullException(nameof(model));
+        if (!string.Equals(model.Ref.Provider, providerId, StringComparison.Ordinal))
+            throw new ArgumentException("模型的 Provider 必须与 providerId 一致。", nameof(model));
+
+        lock (_gate)
+        {
+            _customModels[(providerId, model.Ref.ModelId)] = model;
+            if (_customProviders.ContainsKey(providerId)) RebuildProvider(providerId);
+        }
+    }
+
+    /// <inheritdoc />
+    /// <remarks><paramref name="modelId"/> 为 <c>null</c> 时删整家（自定义表 + <c>Models.DeleteProvider</c>，
+    /// 内置 provider 不受影响）；否则只删该模型并重建该家。返回值 = 删之前是否存在。</remarks>
+    public bool RemoveCustom(string providerId, string? modelId)
+    {
+        if (providerId is null) throw new ArgumentNullException(nameof(providerId));
+
+        lock (_gate)
+        {
+            if (modelId is null)
+            {
+                var existed = _customProviderIds.Remove(providerId);
+                if (_customProviders.Remove(providerId)) existed = true;
+
+                var staleKeys = _customModels.Keys
+                    .Where(key => string.Equals(key.Provider, providerId, StringComparison.Ordinal))
+                    .ToList();
+                foreach (var key in staleKeys) _customModels.Remove(key);
+
+                if (existed) _models.DeleteProvider(providerId);
+                return existed;
+            }
+
+            var removed = _customModels.Remove((providerId, modelId));
+            if (removed) RebuildProvider(providerId);
+            return removed;
+        }
+    }
+
+    /// <inheritdoc />
+    /// <remarks>失败一律收进 <c>ModelsRefreshResult.Errors</c>（<c>Ai.Providers.Models.RefreshAsync</c> 的设计），
+    /// 本方法不抛；未知 provider 是空操作。</remarks>
+    public async Task RefreshModelsAsync(string? providerId, CancellationToken ct)
+    {
+        await _models.RefreshAsync(new ModelsRefreshOptions
+        {
+            Providers = providerId is null ? null : new[] { providerId },
+            CancellationToken = ct,
+        }).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// <para><b>顺序</b>：解析模型 → 校验 <c>api</c> 是三种受支持值之一（否则 <see cref="NotSupportedException"/>，
+    /// 先于取凭据）→ <c>GetAuthAsync</c>（<c>null</c> → <see cref="InvalidOperationException"/>）→
+    /// 用 <c>auth.Auth.BaseUrl ?? modelObj.BaseUrl</c> 拼 URL → 经宿主传输发出。</para>
+    /// <para><b>不碰网络</b>：请求只走 <see cref="_host"/> 的 <c>Transport.SendAsync</c>，与流式路径同一条路。</para>
+    /// </remarks>
+    public async Task<JsonNode> SendRawAsync(ModelRef model, JsonNode payload, LlmGatewayOptions? options, CancellationToken ct)
+    {
+        var modelObj = _models.GetModel(model.Provider, model.ModelId)
+            ?? throw new ArgumentException($"未知模型：{model.Provider}/{model.ModelId}", nameof(model));
+
+        var api = modelObj.Api;
+        if (api != "openai-completions" && api != "openai-responses" && api != "anthropic-messages")
+            throw new NotSupportedException($"SendRawAsync 不支持 api \"{api}\"。");
+
+        var auth = await _models.GetAuthAsync(modelObj, new AuthResolutionOverrides { Signal = ct })
+            .ConfigureAwait(false);
+        if (auth is null)
+            throw new InvalidOperationException($"provider \"{model.Provider}\" 没有可用凭据。");
+
+        var baseUrl = auth.Auth.BaseUrl ?? modelObj.BaseUrl;
+        var suffix = api == "openai-completions" ? "/chat/completions"
+            : api == "openai-responses" ? "/responses"
+            : "/v1/messages";
+        var url = baseUrl.TrimEnd('/') + suffix;
+
+        var headers = new FetchHeaders();
+        if (!string.IsNullOrEmpty(auth.Auth.ApiKey))
+            headers["authorization"] = "Bearer " + auth.Auth.ApiKey;
+        if (api == "anthropic-messages")
+            headers["anthropic-version"] = "2023-06-01";
+        if (auth.Auth.Headers is not null)
+        {
+            foreach (var entry in auth.Auth.Headers)
+                headers[entry.Key] = entry.Value;
+        }
+
+        var request = new FetchRequest("POST", url, headers, Encoding.UTF8.GetBytes(payload.ToJsonString()));
+        var fetchOptions = new FetchOptions
+        {
+            ConnectTimeout = options?.Timeout,
+            MaxResponseBytes = options?.MaxResponseBytes,
+        };
+
+        var response = await _host.Transport.SendAsync(request, fetchOptions, ct).ConfigureAwait(false);
+        await using (response)
+        {
+            string body;
+            using (var reader = new StreamReader(response.Body, Encoding.UTF8))
+            {
+                body = await reader.ReadToEndAsync().ConfigureAwait(false);
+            }
+
+            var status = response.StatusCode;
+            if (status >= 200 && status < 300) return JsonNode.Parse(body)!;
+
+            throw new FetchException(FetchErrorKind.Protocol, $"{status}: {body}")
+            {
+                StatusCode = status,
+                ErrorBody = body,
+            };
+        }
+    }
+
+    /// <summary>按该家当前的 <see cref="_customModels"/> 重建 <c>Ai</c> provider 并塞回门面。</summary>
+    /// <remarks>调用方须持 <see cref="_gate"/>；非自定义 provider 直接返回。模型按 ModelId 排序以保证
+    /// 顺序稳定（不依赖字典插入序）。</remarks>
+    private void RebuildProvider(string providerId)
+    {
+        if (!_customProviders.TryGetValue(providerId, out var custom)) return;
+
+        var models = _customModels
+            .Where(pair => string.Equals(pair.Key.Provider, providerId, StringComparison.Ordinal))
+            .OrderBy(pair => pair.Key.ModelId, StringComparer.Ordinal)
+            .Select(pair => (ProviderModel)ModelMapping.ToAiModel(pair.Value, providerId, custom.BaseUrl))
+            .ToArray();
+
+        var provider = ProviderFactory.Create(new CreateProviderOptions
+        {
+            Id = custom.Name,
+            Name = string.IsNullOrWhiteSpace(custom.DisplayName) ? custom.Name : custom.DisplayName,
+            BaseUrl = custom.BaseUrl,
+            Auth = BuildAuth(custom),
+            Models = models,
+            Api = OpenAiCompletions.Streams(),
+        });
+
+        _models.SetProvider(provider);
+    }
+
+    /// <summary><see cref="AuthScheme"/> → <c>Ai</c> 的 <see cref="ProviderAuth"/> 映射（spec §4.5 表）。</summary>
+    /// <remarks>key 取自 stored <see cref="ApiKeyCredential.Key"/>；<see cref="AuthScheme.None"/> 恒返回空
+    /// <see cref="ModelAuth"/> 的 <see cref="AuthResult"/>，不读凭据。</remarks>
+    private static ProviderAuth BuildAuth(CustomProvider p)
+    {
+        Func<ApiKeyResolveInput, CancellationToken, Task<AuthResult?>> resolve;
+        switch (p.Scheme)
+        {
+            case AuthScheme.ApiKeyHeader:
+            {
+                var headerName = string.IsNullOrWhiteSpace(p.ApiKeyHeaderName) ? "x-api-key" : p.ApiKeyHeaderName!;
+                resolve = (input, _) =>
+                {
+                    var key = input.Credential?.Key;
+                    if (string.IsNullOrEmpty(key)) return Task.FromResult<AuthResult?>(null);
+                    return Task.FromResult<AuthResult?>(new AuthResult(
+                        new ModelAuth
+                        {
+                            Headers = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+                            {
+                                [headerName] = key,
+                                ["authorization"] = null,
+                            },
+                        },
+                        null,
+                        "stored credential"));
+                };
+                break;
+            }
+
+            case AuthScheme.None:
+                resolve = (_, _) => Task.FromResult<AuthResult?>(new AuthResult(new ModelAuth(), null, "none"));
+                break;
+
+            case AuthScheme.Bearer:
+                resolve = (input, _) =>
+                {
+                    var key = input.Credential?.Key;
+                    if (string.IsNullOrEmpty(key)) return Task.FromResult<AuthResult?>(null);
+                    return Task.FromResult<AuthResult?>(new AuthResult(
+                        new ModelAuth { ApiKey = key }, null, "stored credential"));
+                };
+                break;
+
+            default:
+                throw new ArgumentOutOfRangeException(nameof(p), p.Scheme, "未知的认证方式。");
+        }
+
+        return new ProviderAuth
+        {
+            ApiKey = new ApiKeyAuth { Name = p.Name, Resolve = resolve },
+        };
     }
 }

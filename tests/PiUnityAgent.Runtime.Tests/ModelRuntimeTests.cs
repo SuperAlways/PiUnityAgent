@@ -1,5 +1,7 @@
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using PiUnityAgent.Ai.Events;
@@ -211,6 +213,84 @@ public sealed class ModelRuntimeTests
         var unknown = await TestModelRuntime.Create().TestAsync("nope", null, CancellationToken.None);
         Assert.False(unknown.Ok);
         Assert.False(string.IsNullOrEmpty(unknown.Message));
+    }
+
+    [Fact]
+    public void Custom_provider_and_model_round_trip_and_remove()
+    {
+        var rt = TestModelRuntime.Create();
+        rt.UpsertCustomProvider(new CustomProvider("acme", "Acme", "https://acme.test/v1", AuthScheme.Bearer, null));
+        var info = new ModelInfo(new ModelRef("acme", "m1"), "M1", 1000, 100, false,
+            Array.Empty<ThinkingLevel>(), true, false, new ModelPricing(1, 2, 0, 0));
+        rt.UpsertCustomModel("acme", info);
+
+        Assert.Contains(rt.Providers, p => p.Name == "acme" && p.IsCustom);
+        Assert.Equal(info, rt.Resolve(new ModelRef("acme", "m1")));
+        Assert.NotNull(rt.Models.GetModel("acme", "m1"));
+
+        Assert.True(rt.RemoveCustom("acme", "m1"));
+        Assert.Null(rt.Resolve(new ModelRef("acme", "m1")));
+
+        rt.UpsertCustomModel("acme", info);
+        Assert.True(rt.RemoveCustom("acme", null));
+        Assert.DoesNotContain(rt.Providers, p => p.Name == "acme");
+        Assert.Throws<ArgumentNullException>(() => rt.UpsertCustomProvider(null!));
+    }
+
+    [Fact]
+    public async Task RefreshModelsAsync_does_not_throw_for_unknown_provider()
+    {
+        var rt = TestModelRuntime.Create();
+        Assert.Null(await Record.ExceptionAsync(() => rt.RefreshModelsAsync("nope", CancellationToken.None)));
+    }
+
+    private static ModelRuntime GatewayRuntime(FakeLlmTransport transport, out FakeLlmTransport captured)
+    {
+        captured = transport;
+        var rt = TestModelRuntime.Create(host: new TestHost(transport: transport));
+        rt.UpsertCustomProvider(new CustomProvider("acme", "Acme", "https://acme.test/v1", AuthScheme.Bearer, null));
+        rt.UpsertCustomModel("acme", new ModelInfo(new ModelRef("acme", "m1"), "M1", 1000, 100, false,
+            Array.Empty<ThinkingLevel>(), true, false, null));
+        rt.SetApiKeyAsync("acme", "sk-xyz", CancellationToken.None).GetAwaiter().GetResult();
+        return rt;
+    }
+
+    [Fact]
+    public async Task SendRawAsync_posts_to_the_api_endpoint_with_bearer_auth()
+    {
+        var transport = new FakeLlmTransport();
+        transport.Enqueue(new FakeResponse(200, "{\"ok\":true}"));
+        var rt = GatewayRuntime(transport, out var captured);
+
+        var reply = await rt.SendRawAsync(new ModelRef("acme", "m1"),
+            new JsonObject { ["model"] = "m1" }, null, CancellationToken.None);
+
+        Assert.True(reply["ok"]!.GetValue<bool>());
+        Assert.Equal("https://acme.test/v1/chat/completions", captured.LastRequest!.Url);
+        Assert.Equal("POST", captured.LastRequest.Method);
+        Assert.Equal("Bearer sk-xyz", captured.LastRequest.Headers["authorization"]);
+        Assert.Contains("\"model\":\"m1\"", Encoding.UTF8.GetString(captured.LastRequest.Body.Span));
+    }
+
+    [Fact]
+    public async Task SendRawAsync_throws_FetchException_with_status_on_4xx()
+    {
+        var transport = new FakeLlmTransport();
+        transport.Enqueue(new FakeResponse(429, "{\"error\":\"slow down\"}"));
+        var rt = GatewayRuntime(transport, out _);
+
+        var ex = await Assert.ThrowsAsync<FetchException>(() =>
+            rt.SendRawAsync(new ModelRef("acme", "m1"), new JsonObject(), null, CancellationToken.None));
+        Assert.Equal(429, ex.StatusCode);
+    }
+
+    [Fact]
+    public async Task SendRawAsync_rejects_unsupported_api_types()
+    {
+        var rt = TestModelRuntime.Create(registerBuiltIns: true);
+        var google = rt.Models.GetModels("google").First();
+        await Assert.ThrowsAsync<NotSupportedException>(() =>
+            rt.SendRawAsync(new ModelRef("google", google.Id), new JsonObject(), null, CancellationToken.None));
     }
 }
 

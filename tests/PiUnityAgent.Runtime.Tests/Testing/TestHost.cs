@@ -52,6 +52,12 @@ public sealed class FakeLlmTransport : ILlmTransport
         lock (_gate) _responses.Enqueue(response);
     }
 
+    /// <summary>最后一次 <see cref="SendAsync"/> 收到的请求（URL / 方法 / 头 / 体）。</summary>
+    public FetchRequest? LastRequest { get; private set; }
+
+    /// <summary>最后一次 <see cref="SendAsync"/> 收到的选项（超时 / 响应体上限）。</summary>
+    public FetchOptions? LastOptions { get; private set; }
+
     /// <inheritdoc />
     /// <remarks>队列空时抛 <see cref="InvalidOperationException"/>：测试排了几个响应就该只发几次请求，多出来的是测试写错了。</remarks>
     public Task<IFetchResponse> SendAsync(FetchRequest request, FetchOptions? options, CancellationToken ct)
@@ -59,6 +65,8 @@ public sealed class FakeLlmTransport : ILlmTransport
         ct.ThrowIfCancellationRequested();
         lock (_gate)
         {
+            LastRequest = request;
+            LastOptions = options;
             if (_responses.Count == 0)
                 throw new InvalidOperationException("FakeLlmTransport: 队列空");
             return Task.FromResult(_responses.Dequeue());
