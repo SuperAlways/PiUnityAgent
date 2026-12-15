@@ -212,7 +212,7 @@ public sealed class CompactorTests
     }
 
     private static (Compactor Compactor, SessionFacts Facts, SessionState State, EventDispatcher Events, FauxProvider Faux, Func<int> RefreshCount)
-        Make()
+        Make(Func<SystemMessage>? snapshotSystemMessage = null)
     {
         var faux = new FauxProvider();
         var port = new FauxModelPort(faux);
@@ -224,7 +224,7 @@ public sealed class CompactorTests
         var controller = new ModelController(facts, state, events, options, port);
         var refreshes = 0;
         var compactor = new Compactor(facts, state, events, options, port, controller,
-            snapshotSystemMessage: () => new SystemMessage { Content = MessageContent.From("快照"), Timestamp = 1 },
+            snapshotSystemMessage: snapshotSystemMessage ?? (() => new SystemMessage { Content = MessageContent.From("快照"), Timestamp = 1 }),
             measureTokens: () => Task.FromResult<int?>(42),
             refreshMessagesFromPath: () => refreshes++);
         return (compactor, facts, state, events, faux, () => refreshes);
@@ -381,6 +381,32 @@ public sealed class CompactorTests
         Assert.IsNotType<CompactionEntry>(facts.Index.Path[^1]);
         Assert.Equal(CompactionStatus.Failed, Assert.IsType<CompactionResult>(seen[^1].Payload).Status);
         Assert.Throws<ArgumentNullException>(() => compactor.SetStrategy(null!));
+    }
+
+    [Fact]
+    public async Task Snapshot_failure_lands_in_Failed_with_CompactionEnded_and_no_entry()
+    {
+        var (compactor, facts, state, events, faux, _) = Make(
+            snapshotSystemMessage: () => throw new InvalidOperationException("persona too long"));
+        var seen = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(seen.Add, null);
+        await SeedAsync(facts, 40);
+        faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("摘要")) });
+
+        var result = await compactor.RunAsync(CompactionMode.AfterRun, new CompactionParameters(TargetRatio: 0.0001f), CancellationToken.None);
+        await DrainAsync(events);
+
+        Assert.Equal(CompactionStatus.Failed, result.Status);
+        Assert.Contains("persona too long", result.ErrorMessage!);
+        Assert.Null(result.SummaryEntryId);
+        Assert.DoesNotContain(facts.Index.Path, e => e is CompactionEntry);
+        Assert.False(state.Status.IsCompacting);
+        Assert.Equal(new[]
+        {
+            AgentSessionEventKind.CompactionStarted,
+            AgentSessionEventKind.CompactionEnded,
+        }, seen.Select(e => e.Kind).ToArray());
+        Assert.Equal(CompactionStatus.Failed, Assert.IsType<CompactionResult>(seen[1].Payload).Status);
     }
 
     [Fact]
@@ -848,6 +874,44 @@ public sealed class LoopCompactionTests
         Assert.Equal(RunStatus.Completed, run3.Status);
         Assert.True(loop.State.Status.ContextPercent < 85);
         Assert.Single(seen, e => e.Kind == AgentSessionEventKind.CompactionStarted);
+    }
+
+    [Fact]
+    public async Task Auto_compaction_is_skipped_when_the_run_was_aborted()
+    {
+        var port = SmallPort();
+        var tool = new BlockingTool();
+        var (loop, _, events, facts) = TestLoop.Create(systemPrompt: "", models: port, tools: new ITool[] { tool });
+        var seen = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(seen.Add, null);
+        await SeedAsync(facts);                                  // 有回合起点可切，自动压缩若触发会真压出 entry
+        loop.State.SetContextTokens(90);                         // 小窗口 100 → ContextPercent = 90
+        Assert.True(loop.SetAutoCompactionEnabled(true));
+
+        port.Faux.SetResponses(new[]
+        {
+            ToolCallStep(),
+            new FauxResponseStep.Response(Faux.AssistantMessage("abort 后的空转请求（抽到即回 Aborted）")),
+            new FauxResponseStep.Response(Faux.AssistantMessage("摘要")),   // 若 ⑧ 误触发自动压缩，这条会被摘要用掉
+        });
+
+        var run = loop.RunAsync(new UserTrigger(new string('a', 350)), CancellationToken.None);
+        await tool.Entered.WaitAsync(TimeSpan.FromSeconds(5));
+        var abort = await loop.AbortAsync();
+        var result = await run.WaitAsync(TimeSpan.FromSeconds(5));
+        await DrainAsync(events);
+
+        Assert.True(abort.StoppedRun);
+        Assert.Equal(RunStatus.Aborted, result.Status);
+        var runEndedIndex = seen.FindLastIndex(e => e.Kind == AgentSessionEventKind.RunEnded);
+        Assert.True(runEndedIndex >= 0, "缺少 RunEnded 事件");
+        Assert.Equal(RunStatus.Aborted, Assert.IsType<RunResult>(seen[runEndedIndex].Payload).Status);
+        // 小窗口 100；种子 4×40 字符 + 350 字符 trigger → Faux 实测 usage ≥ 85 token，⑧ 时阈值仍成立
+        // （没有守卫就会发起自动压缩并清掉 ContextPercent）。
+        Assert.DoesNotContain(seen, e => e.Kind == AgentSessionEventKind.CompactionStarted);
+        Assert.DoesNotContain(seen, e => e.Kind == AgentSessionEventKind.CompactionEnded);
+        Assert.DoesNotContain(facts.Index.Path, e => e is CompactionEntry);
+        Assert.False(loop.State.Status.IsCompacting);
     }
 
     [Fact]

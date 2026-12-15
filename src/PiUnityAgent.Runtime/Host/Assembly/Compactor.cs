@@ -21,8 +21,8 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 //  ③ 共享字段（_strategy / _pendingEnabled / _pending / _compactionCts / _runningTcs）一律由 _lock 护；
 //     锁内不 await、不 Publish、不 Cancel（Cancel 会同步跑注册回调）——锁外做，避免把订阅者/续体拉进锁里。
 //  ④ AbortAsync 先取消 pending（等门的排队请求立刻以 Cancelled 返回），再取消正在跑的，并等 _runningTcs 真停；不抛。
-//  ⑤ 摘要失败 / 取消 / 空摘要都落成 CompactionEnded 的 Failed / Cancelled，不让业务异常从 RunAsync 逃出去
-//     （写 entry 的 IO 失败是例外：那是事实层的失败，照常抛给调用方）。
+//  ⑤ 摘要失败 / 取消 / 空摘要 / 快照·写档·刷新失败都落成 CompactionEnded 的 Failed / Cancelled，
+//     不让业务异常从 RunAsync 逃出去（D-328）。
 //  ⑥ 摘要成功之后写 entry 用 CancellationToken.None：落盘一旦开始就不该被外部 token 撤回（spec §4.8-5）。
 
 /// <summary>压缩编排：<see cref="RunAsync"/> 的 11 步、<see cref="AbortAsync"/>、自动阈值与启用槽（spec §4.8）。</summary>
@@ -156,6 +156,9 @@ internal sealed class Compactor
     /// 计时 + <c>CompactionStarted</c> → <c>SummarizeAsync</c> →（成功）写 entry → <c>EntryAppended</c> →
     /// 清 <c>ContextTokens</c> + 无条件 <c>refreshMessagesFromPath</c> → 量 <c>TokensAfter</c> → <c>CompactionEnded</c> →
     /// <c>finally</c> 清字段、<c>IsCompacting(false)</c>、放行 <c>_runningTcs</c>、释放 CTS。</para>
+    /// <para><b>失败编码</b>：发出 <c>CompactionStarted</c> 之后，摘要失败 / 取消与快照·写档·刷新异常都编码成
+    /// <see cref="CompactionStatus.Failed"/> / <see cref="CompactionStatus.Cancelled"/> 并恰发一次 <c>CompactionEnded</c>，
+    /// 不让业务异常逃出 <see cref="RunAsync"/>（D-328）；快照在写档之前求值。</para>
     /// <para><b>写 entry 的字段</b>：<c>Summary</c> / <c>FirstKeptEntryId</c>（输出为空则回退 plan 的）/
     /// <c>TokensBefore</c> = plan 的 / <c>SystemMessage</c> = 快照 / <c>FromHook = false</c> /
     /// <c>Details</c> = 输出的 / <c>UsageStats</c> = 输出的。</para>
@@ -266,55 +269,69 @@ internal sealed class Compactor
                 return result;
             }
 
-            // 8. 写 CompactionEntry（CancellationToken.None：成功生成摘要后不撤回落盘）+ EntryAppended。
-            var firstKeptEntryId = string.IsNullOrEmpty(output.FirstKeptEntryId)
-                ? plan.FirstKeptEntryId
-                : output.FirstKeptEntryId;
-            var entry = await _facts.AppendAsync(new CompactionEntry
-            {
-                Summary = output.Summary,
-                FirstKeptEntryId = firstKeptEntryId,
-                TokensBefore = plan.TokensBefore,
-                SystemMessage = _snapshotSystemMessage(),
-                FromHook = false,
-                Details = output.Details,
-                UsageStats = output.Usage,
-            }, CancellationToken.None).ConfigureAwait(false);
-
-            _events.Publish(AgentSessionEventKind.EntryAppended, new EntrySummary
-            {
-                EntryId = entry.Id,
-                Kind = EntryKind.Compaction,
-                TimestampUtcTicks = entry.TimestampUtcTicks,
-            });
-
-            // 9. 写档后照常刷新（外部 ct 已取消也刷新）：先清 ContextTokens 再重投影。
-            _state.SetContextTokens(null);
-            _refreshMessagesFromPath();
-
-            // 10. 结果报告：TokensAfter 量的是写档 + 重投影后的新投影；量不到 / 抛都记 0。
-            var tokensAfter = 0;
+            // 8–10. 快照 → 写 CompactionEntry（CancellationToken.None：成功生成摘要后不撤回落盘）→ EntryAppended →
+            //       刷新 → 结果报告；任一处抛错都编码成 Failed 并走第 11 步补发一次 CompactionEnded（D-328）。
             try
             {
-                tokensAfter = await _measureTokens().ConfigureAwait(false) ?? 0;
+                var firstKeptEntryId = string.IsNullOrEmpty(output.FirstKeptEntryId)
+                    ? plan.FirstKeptEntryId
+                    : output.FirstKeptEntryId;
+
+                // 快照先于写档求值：persona 超窗等失败必须发生在任何 entry 落盘 / EntryAppended 之前。
+                var snapshot = _snapshotSystemMessage();
+
+                var entry = await _facts.AppendAsync(new CompactionEntry
+                {
+                    Summary = output.Summary,
+                    FirstKeptEntryId = firstKeptEntryId,
+                    TokensBefore = plan.TokensBefore,
+                    SystemMessage = snapshot,
+                    FromHook = false,
+                    Details = output.Details,
+                    UsageStats = output.Usage,
+                }, CancellationToken.None).ConfigureAwait(false);
+
+                _events.Publish(AgentSessionEventKind.EntryAppended, new EntrySummary
+                {
+                    EntryId = entry.Id,
+                    Kind = EntryKind.Compaction,
+                    TimestampUtcTicks = entry.TimestampUtcTicks,
+                });
+
+                // 9. 写档后照常刷新（外部 ct 已取消也刷新）：先清 ContextTokens 再重投影。
+                _state.SetContextTokens(null);
+                _refreshMessagesFromPath();
+
+                // 10. 结果报告：TokensAfter 量的是写档 + 重投影后的新投影；量不到 / 抛都记 0。
+                var tokensAfter = 0;
+                try
+                {
+                    tokensAfter = await _measureTokens().ConfigureAwait(false) ?? 0;
+                }
+                catch (Exception)
+                {
+                    tokensAfter = 0;
+                }
+
+                result = new CompactionResult(
+                    CompactionStatus.Completed,
+                    entry.Id,
+                    plan.TokensBefore,
+                    tokensAfter,
+                    plan.EntriesToCompact.Count,
+                    CountKeptEntries(firstKeptEntryId),
+                    sw.Elapsed,
+                    _modelController.ResolveCurrentModel()?.Id,
+                    null);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                tokensAfter = 0;
+                // 写档后（EntryAppended 已发）的刷新失败也归 Failed：本轮只发这一次 CompactionEnded（不补发 Completed）。
+                result = new CompactionResult(
+                    CompactionStatus.Failed, null, 0, 0, 0, 0, sw.Elapsed, null, ex.Message);
             }
 
-            result = new CompactionResult(
-                CompactionStatus.Completed,
-                entry.Id,
-                plan.TokensBefore,
-                tokensAfter,
-                plan.EntriesToCompact.Count,
-                CountKeptEntries(firstKeptEntryId),
-                sw.Elapsed,
-                _modelController.ResolveCurrentModel()?.Id,
-                null);
-
-            // 11. CompactionEnded。
+            // 11. CompactionEnded（Completed / Failed 路径都恰好发一次）。
             _events.Publish(AgentSessionEventKind.CompactionEnded, result);
             return result;
         }

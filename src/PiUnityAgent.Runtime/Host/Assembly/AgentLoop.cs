@@ -1266,8 +1266,13 @@ internal sealed class AgentLoop : IDisposable
 
                 // ⑧ 自动压缩（spec §4.8 / §7.14）：开关开 + ContextPercent ≥ 85 才压；在 RunEnded / Phase→Idle 之后、
                 // 释放门之前完成（RunAsync 等压缩结束才返回）。先备好未完成的空闲信号——IsCompacting 即将变 true。
-                _ = EnsureIdleSignal();
-                await compactor.TryAutoCompactAsync(CancellationToken.None).ConfigureAwait(false);
+                // 被中止的 run 或关闭中的 run 跳过（D-327）：否则会在 AbortAsync / DisposeAsync 等待收口时又发起摘要调用，
+                // 把 Abort / Dispose 拖到 AbortTimeout，关闭超时后还可能撞上已释放的 facts。
+                if (!_closing && !runToken.IsCancellationRequested)
+                {
+                    _ = EnsureIdleSignal();
+                    await compactor.TryAutoCompactAsync(CancellationToken.None).ConfigureAwait(false);
+                }
 
                 // ⑨ 返回（PendingAtEnd 已在 ⑧ 从 Clear 的返回值算出）。
                 return result;
