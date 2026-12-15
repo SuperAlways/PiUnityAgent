@@ -3,6 +3,7 @@ using PiUnityAgent.Runtime.Contracts;
 using PiUnityAgent.Runtime.Entries;
 using PiUnityAgent.Runtime.Events;
 using PiUnityAgent.Runtime.Host;
+using PiUnityAgent.Runtime.Host.Assembly;
 using PiUnityAgent.Runtime.Types;
 
 namespace PiUnityAgent.Runtime.Tests;
@@ -375,9 +376,28 @@ public sealed class ContractShapeDebtTests
         var offenders = typeof(IAgentSession).Assembly.GetTypes()
             .Where(t => t.IsClass && !t.IsAbstract)
             .Where(t => surfaces.Any(s => s.IsAssignableFrom(t)))
+            .Where(t => t != typeof(DefaultCompactionStrategy))   // P5.6：框架默认压缩策略是唯一白名单
             .Select(t => t.Name)
             .ToArray();
         Assert.Empty(offenders);
+    }
+
+    // 白名单只有一条：其余六个实现面继续留给 mod；往这里加名字要先改这条断言。
+    [Fact]
+    public void F2_whitelist_contains_only_the_framework_default_strategy()
+    {
+        var surfaces = new[]
+        {
+            typeof(ITool), typeof(IToolGuard), typeof(IContextSection),
+            typeof(ICompactionStrategy), typeof(IPromptTemplate),
+            typeof(IExactToolRepeatPolicy), typeof(IExtension),
+        };
+        var implementers = typeof(IAgentSession).Assembly.GetTypes()
+            .Where(t => t.IsClass && !t.IsAbstract)
+            .Where(t => surfaces.Any(s => s.IsAssignableFrom(t)))
+            .Select(t => t.Name)
+            .ToArray();
+        Assert.Equal(new[] { "DefaultCompactionStrategy" }, implementers);
     }
 
     // D-277：接口的"默认体"是契约——有默认体 = 可选实现，没有 = 必选。
