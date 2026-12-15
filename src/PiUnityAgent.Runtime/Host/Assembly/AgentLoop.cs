@@ -75,6 +75,7 @@ internal sealed class AgentLoop : IDisposable
     private ToolResultGate? _resultGate;
     private Compactor? _compactor;
     private BranchSummarizer? _branch;
+    private RepeatGuard? _repeat;
     private volatile bool _closing;
 
     /// <summary>本次 run 的嵌套深度（spec §4.13）：<see cref="RunCoreAsync"/> 入口 +1、外层 <c>finally</c> −1。</summary>
@@ -158,6 +159,9 @@ internal sealed class AgentLoop : IDisposable
 
         // 分支摘要器（spec §4.10 / §7.11）：落点与事件仍归本类，它只收集 / 数漂移 / 调模型 / 可中止。
         _branch = new BranchSummarizer(facts, state, events, models, _model, options, tools);
+
+        // R16 重复调用守卫（36 §3.3）：诊断回调指回 facts；每个 run 起点在 RunCoreAsync 里 Reset（不动策略）。
+        _repeat = new RepeatGuard(facts is null ? null : new Action<string>(facts.ReportDiagnostic));
     }
 
     /// <summary>本会话的运行态：<c>Messages</c> / <c>Status</c> / <c>Partial</c>（spec §4.4）。</summary>
@@ -177,6 +181,10 @@ internal sealed class AgentLoop : IDisposable
     /// <summary>压缩编排（spec §4.8）：<c>RunAsync</c> 的 11 步、<c>AbortAsync</c>、自动阈值与启用槽。<c>Dispose</c> 后访问抛 <see cref="ObjectDisposedException"/>。</summary>
     /// <remarks>字段在 ctor 里建、在 <see cref="Dispose"/> 里置空；run 路径不读这个属性，而是在 <see cref="RunCoreAsync"/> 顶部捕获局部引用。</remarks>
     internal Compactor Compactor => _compactor ?? throw new ObjectDisposedException(nameof(AgentLoop));
+
+    /// <summary>R16 精确重复工具调用守卫（<c>36 §3.3</c>）：run 每起点 <see cref="RepeatGuard.Reset"/> 清零计数状态。<c>Dispose</c> 后访问抛 <see cref="ObjectDisposedException"/>。</summary>
+    /// <remarks>字段在 ctor 里建、在 <see cref="Dispose"/> 里置空；run 路径不读这个属性，而是在 <see cref="RunCoreAsync"/> 顶部捕获局部引用。</remarks>
+    internal RepeatGuard Repeat => _repeat ?? throw new ObjectDisposedException(nameof(AgentLoop));
 
     /// <summary>换模型：空闲立刻生效（<c>AppliedNow</c>），run 在跑则排队（<c>Queued</c>）等下一个请求边界（spec §4.7）。</summary>
     /// <param name="model">目标模型。</param>
@@ -899,6 +907,10 @@ internal sealed class AgentLoop : IDisposable
             var contextAssembler = _context!;
             var compactor = _compactor!;
             var resultGate = _resultGate!;
+            var repeatGuard = _repeat!;
+
+            // R16 每 run 清零（36 §3.3）：上一轮的重复计数不跨 run 继承；策略不清（mod 声明、框架执行）。
+            repeatGuard.Reset();
 
             // ③ 本次 run 的活跃句柄（§4.2 ③ / §4.7）：AbortAsync 快照它、Cancel 它的 CTS、等它收口。
             //    不能拿调用方的 ct 当 signal（§4.11）：ct 只取消等待，传下去等于给调用方一个它不该有的 abort 权。
@@ -1455,6 +1467,49 @@ internal sealed class AgentLoop : IDisposable
         if (acquired) _gate.Release();
     }
 
+    /// <summary>取注册租约：等 run 门，拿到后占住它直到 <see cref="IDisposable.Dispose"/>（幂等）。</summary>
+    /// <param name="ct">取消：只取消等门（<see cref="_gate"/> 的 <c>WaitAsync</c>）。</param>
+    /// <returns>租约：<c>Dispose</c> 放门。</returns>
+    /// <remarks>
+    /// <para><b>等 run 门</b>：生效点在 run / 压缩结束的边界；<b>run 内调用先抛 <see cref="InvalidOperationException"/></b>
+    /// （门在 run 手里，等门会自锁——用 <see cref="_runDepth"/> 当场判）；<b>closing → <see cref="InvalidOperationException"/></b>
+    /// （拿门后重判：关闸可能发生在等门期间，先还门再抛）。</para>
+    /// <para>拿门后返回 <see cref="GateLease"/>：重复 <c>Dispose</c> 只放一次门（<see cref="Interlocked.Exchange(ref int, int)"/> 守卫）。</para>
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">在 run 内调用；或会话正在关闭。</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="ct"/> 在等门时取消。</exception>
+    internal async Task<IDisposable> WaitRegistrationLeaseAsync(CancellationToken ct)
+    {
+        if (_runDepth.Value > 0)
+            throw new InvalidOperationException("不能在 run 内注册扩展（门在 run 手里，等门会自锁）");
+
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+
+        // 拿门后重判（与 RunAsync 的 ②′ 同款）：关闸可能发生在等门期间；还没把租约交出去，手动还门再抛。
+        if (_closing)
+        {
+            _gate.Release();
+            throw new InvalidOperationException("session is closing");
+        }
+
+        return new GateLease(_gate);
+    }
+
+    /// <summary>要求会话当前空闲：<see cref="_gate"/> 的 <c>Wait(0)</c> 成功则占住它直到租约 <c>Dispose</c>（幂等）。</summary>
+    /// <returns>租约：<c>Dispose</c> 放门。</returns>
+    /// <remarks>
+    /// <para><b>不排队</b>：有 run（或压缩 / 导航）正在持门 → <c>Wait(0)</c> 立即失败 → 抛
+    /// <see cref="InvalidOperationException"/>（<c>会话不空闲：有 run 正在运行</c>）。</para>
+    /// <para><b>closing 先判</b>：关闸后直接抛 <c>session is closing</c>，不再碰门。</para>
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">会话正在关闭；或当前有 run 正在运行（门被占）。</exception>
+    internal IDisposable RequireIdleLease()
+    {
+        if (_closing) throw new InvalidOperationException("session is closing");
+        if (!_gate.Wait(0)) throw new InvalidOperationException("会话不空闲：有 run 正在运行");
+        return new GateLease(_gate);
+    }
+
     /// <summary>取当前未完成的空闲信号；已是完成态（上一轮 idle 发过的）就换一颗新的。</summary>
     /// <remarks>多个等待者并发时 CAS 只换一次——输家重读，大家拿到同一颗未完成的信号。
     /// 只在 <see cref="_idle"/> 上做 CAS/Volatile：写者是 loop 线程与等待者，读侧任意线程。</remarks>
@@ -1554,6 +1609,26 @@ internal sealed class AgentLoop : IDisposable
         _resultGate = null;
         _compactor = null;
         _branch = null;
+        _repeat = null;
+    }
+
+    /// <summary>租约：持 <see cref="_gate"/> 的凭据，<see cref="Dispose"/> 时还门（幂等）。</summary>
+    /// <remarks>用 <see cref="Interlocked.Exchange(ref int, int)"/> 守卫 <c>_released</c>：重复 <c>Dispose</c> 只还一次门，
+    /// 否则会把信号量计数抬过 1（两个 run 同时进）。</remarks>
+    private sealed class GateLease : IDisposable
+    {
+        private readonly SemaphoreSlim _gate;
+        private int _released;
+
+        internal GateLease(SemaphoreSlim gate)
+        {
+            _gate = gate;
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _released, 1) == 0) _gate.Release();
+        }
     }
 
     /// <summary>一次 run 的活跃句柄（spec §4.2 ③ / §4.7）：取消源 + 收口信号。</summary>
