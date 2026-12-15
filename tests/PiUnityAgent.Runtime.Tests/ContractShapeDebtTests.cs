@@ -1,4 +1,5 @@
 using System.Reflection;
+using PiUnityAgent.Ai.Types;
 using PiUnityAgent.Runtime.Contracts;
 using PiUnityAgent.Runtime.Entries;
 using PiUnityAgent.Runtime.Events;
@@ -162,12 +163,18 @@ public sealed class ContractShapeDebtTests
 
     // ═══ D · 空 record 与"不该存在的类型"（欠账 4，Task 5）═══
 
-    // TODO #39 / #36：形状文档没给，本层只冻结"这个名字存在且没有字段"。
-    // 给它们补字段就是替 P5.x 拍板——这条断言让"顺手补一个字段"在 review 里无法溜过去。
+    // TODO #39 到期：P5.6 拍板 ContextPreview 四字段（spec §4.5）——逐个钉名字与类型，不放宽成"至少"。
+    // TODO #36 仍挂账：Diagnostics 继续冻结"没有字段"；顺手补一个字段在 review 里无法溜过去。
     [Fact]
-    public void D1_ContextPreview_and_Diagnostics_are_empty_records()
+    public void D1_ContextPreview_has_exactly_four_fields_and_Diagnostics_stays_empty()
     {
-        Assert.Empty(typeof(ContextPreview).GetProperties(BindingFlags.Public | BindingFlags.Instance));
+        Assert.Equal(new[] { "Messages", "Sections", "SystemPrompt", "Tools" },
+            typeof(ContextPreview).GetProperties(BindingFlags.Public | BindingFlags.Instance)
+                .Select(p => p.Name).OrderBy(n => n, StringComparer.Ordinal).ToArray());
+        Assert.Equal(typeof(string), typeof(ContextPreview).GetProperty("SystemPrompt")!.PropertyType);
+        Assert.Equal(typeof(IReadOnlyList<Message>), typeof(ContextPreview).GetProperty("Messages")!.PropertyType);
+        Assert.Equal(typeof(IReadOnlyList<ToolInfo>), typeof(ContextPreview).GetProperty("Tools")!.PropertyType);
+        Assert.Equal(typeof(IReadOnlyList<SectionUsage>), typeof(ContextPreview).GetProperty("Sections")!.PropertyType);
         Assert.Empty(typeof(Diagnostics).GetProperties(BindingFlags.Public | BindingFlags.Instance));
     }
 

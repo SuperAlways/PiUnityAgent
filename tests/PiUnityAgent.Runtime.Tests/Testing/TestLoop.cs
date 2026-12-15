@@ -2,6 +2,7 @@ using System;
 using PiUnityAgent.Runtime.Contracts;
 using PiUnityAgent.Runtime.Host;
 using PiUnityAgent.Runtime.Host.Assembly;
+using PiUnityAgent.Runtime.Types;
 
 namespace PiUnityAgent.Runtime.Tests;
 
@@ -18,13 +19,28 @@ namespace PiUnityAgent.Runtime.Tests;
 /// </remarks>
 internal static class TestLoop
 {
-    /// <summary>装一个 loop；<paramref name="store"/> 为 <c>null</c> = 只进索引、不落盘；<paramref name="tools"/> 为 <c>null</c> = 没有工具。</summary>
+    /// <summary>装一个 loop；<paramref name="store"/> 为 <c>null</c> = 只进索引、不落盘；<paramref name="tools"/> 为 <c>null</c> = 没有工具；
+    /// <paramref name="resources"/> 为 <c>null</c> = 只有人设、无世界书与技能。</summary>
     internal static (AgentLoop Loop, FauxModelPort Faux, EventDispatcher Events, SessionFacts Facts)
         Create(
             string systemPrompt = "sys",
             ISessionStore? store = null,
             IModelPort? models = null,
-            IReadOnlyList<ITool>? tools = null)
+            IReadOnlyList<ITool>? tools = null,
+            IResourceSource? resources = null)
+    {
+        var (loop, faux, events, facts, _) = CreateWithRegistry(systemPrompt, store, models, tools, resources);
+        return (loop, faux, events, facts);
+    }
+
+    /// <summary>同 <see cref="Create"/>，并把工具册也交出来（测 <c>SetActiveTools</c> 等注册表行为用）。</summary>
+    internal static (AgentLoop Loop, FauxModelPort Faux, EventDispatcher Events, SessionFacts Facts, ToolRegistry Registry)
+        CreateWithRegistry(
+            string systemPrompt = "sys",
+            ISessionStore? store = null,
+            IModelPort? models = null,
+            IReadOnlyList<ITool>? tools = null,
+            IResourceSource? resources = null)
     {
         var faux = models as FauxModelPort ?? new FauxModelPort();
         var registryTools = tools ?? Array.Empty<ITool>();
@@ -34,10 +50,11 @@ internal static class TestLoop
         var state = new SessionState("k", events);
         var options = new AgentSessionOptions("k", systemPrompt, registryTools);
 
+        var registry = new ToolRegistry(Array.Empty<ITool>(), registryTools, facts, state, events, Array.Empty<IToolGuard>(), "k");
         var loop = new AgentLoop(
             facts,
-            new ContextAssembler(facts, null),
-            new ToolRegistry(Array.Empty<ITool>(), registryTools, facts, state, events, Array.Empty<IToolGuard>(), "k"),
+            new ContextAssembler(facts, resources),
+            registry,
             Array.Empty<IToolGuard>(),
             options,
             new TestHost(),
@@ -45,6 +62,6 @@ internal static class TestLoop
             models ?? faux,
             state);
 
-        return (loop, faux, events, facts);
+        return (loop, faux, events, facts, registry);
     }
 }

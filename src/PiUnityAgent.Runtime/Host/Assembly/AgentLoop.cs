@@ -9,6 +9,7 @@ using PiUnityAgent.Core.Tools;
 using PiUnityAgent.Runtime.Contracts;
 using PiUnityAgent.Runtime.Entries;
 using PiUnityAgent.Runtime.Events;
+using PiUnityAgent.Runtime.Facts;
 using PiUnityAgent.Runtime.Types;
 
 // 只为消歧：本文件的类叫 AgentLoop，Core 里那个 static partial class 也叫 AgentLoop。
@@ -231,6 +232,140 @@ internal sealed class AgentLoop : IDisposable
     /// <summary>全部思考档位（恒六档 <c>Minimal → Max</c>；纯内存、不判空闲，spec §4.6 ⑤）。</summary>
     /// <exception cref="ObjectDisposedException">loop 已 <see cref="Dispose"/>。</exception>
     internal IReadOnlyList<ThinkingLevel> GetAvailableThinkingLevels() => Model.GetAvailableThinkingLevels();
+
+    /// <summary>当前的上下文用量 + 三分类分段估算（spec §4.6；<c>AgentSession.GetContextUsageAsync</c> 的转发目标）。</summary>
+    /// <param name="ct">取消：入口检查一次，并透传给工具目录读取。</param>
+    /// <returns>用量快照：<c>Tokens</c> 是完整估算（无实测 usage 时含 system / tools），<c>Sections</c> 恒三项。</returns>
+    /// <remarks>
+    /// <para><b>纯内存 + 一次 <c>GetCatalogAsync</c></b>：现投影、现拼 system，<b>不持 <see cref="_gate"/></b>——
+    /// 并发 run 中读到的是某一瞬间的投影（spec §4.5 / §4.6）。</para>
+    /// <para><b>与 <c>Status.ContextTokens</c> 可能不同</b>（spec §7.12）：这里是「现在投影」的估算，后者是「上一轮实际 usage」。</para>
+    /// <para><b>判空</b>：已 <see cref="Dispose"/> 的 loop 四个依赖字段为 <c>null</c> → <see cref="ObjectDisposedException"/>。</para>
+    /// </remarks>
+    /// <exception cref="OperationCanceledException"><paramref name="ct"/> 已取消。</exception>
+    /// <exception cref="ObjectDisposedException">loop 或工具册已 <see cref="Dispose"/>。</exception>
+    /// <exception cref="InvalidOperationException">人设估算超过上下文窗口（<see cref="ContextAssembler.BuildSystemPrompt"/>）。</exception>
+    internal async Task<ContextUsage> GetContextUsageAsync(CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        // 局部捕获 + 判空：Dispose 会把依赖字段置 null（spec §4.9）。
+        var facts = _facts ?? throw new ObjectDisposedException(nameof(AgentLoop));
+        var options = _options ?? throw new ObjectDisposedException(nameof(AgentLoop));
+        if (_context is null) throw new ObjectDisposedException(nameof(AgentLoop));
+        var tools = _tools ?? throw new ObjectDisposedException(nameof(AgentLoop));
+
+        var projection = Projector.Project(facts.Index.Path, options.ThinkingLevel);
+        var catalog = await tools.GetCatalogAsync(ct).ConfigureAwait(false);
+        var active = catalog.Where(t => t.IsActive).ToArray();
+
+        return ComputeUsage(projection, SystemTextFor(projection), active, State.Status.ContextWindow);
+    }
+
+    /// <summary>构建上下文预览（spec §4.5；<c>AgentSession.BuildContextPreviewAsync</c> 的转发目标）。</summary>
+    /// <param name="ct">取消：入口检查一次，并透传给工具目录读取。</param>
+    /// <returns>预览快照：system 文本、不含 system 的投影消息、active 工具目录项、三分类分段。</returns>
+    /// <remarks>
+    /// <para><b>快照、不持 <see cref="_gate"/></b>：与 <see cref="GetContextUsageAsync"/> 同一口径，只读
+    /// <c>Index.Path</c> 与 <see cref="State"/> 的快照；并发 run 中读到的是某一瞬间的投影（允许）。</para>
+    /// <para><b>有压缩快照时</b> system 取快照文本、消息里剥掉那条 system（§7.16-6 的等式）；否则现拼四段。</para>
+    /// <para><b>persona 超窗</b>由 <see cref="ContextAssembler.BuildSystemPrompt"/> 抛 <see cref="InvalidOperationException"/>
+    /// （与 ⑤ 一致，不被吞掉）。</para>
+    /// </remarks>
+    /// <exception cref="OperationCanceledException"><paramref name="ct"/> 已取消。</exception>
+    /// <exception cref="ObjectDisposedException">loop 或工具册已 <see cref="Dispose"/>。</exception>
+    /// <exception cref="InvalidOperationException">人设估算超过上下文窗口（<see cref="ContextAssembler.BuildSystemPrompt"/>）。</exception>
+    internal async Task<ContextPreview> BuildContextPreviewAsync(CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        // 局部捕获 + 判空：Dispose 会把依赖字段置 null（spec §4.9）。
+        var facts = _facts ?? throw new ObjectDisposedException(nameof(AgentLoop));
+        var options = _options ?? throw new ObjectDisposedException(nameof(AgentLoop));
+        if (_context is null) throw new ObjectDisposedException(nameof(AgentLoop));
+        var tools = _tools ?? throw new ObjectDisposedException(nameof(AgentLoop));
+
+        var projection = Projector.Project(facts.Index.Path, options.ThinkingLevel);
+        var catalog = await tools.GetCatalogAsync(ct).ConfigureAwait(false);
+        var active = catalog.Where(t => t.IsActive).ToArray();
+
+        var systemText = SystemTextFor(projection);
+        var messages = projection.HasCompactionSystemSnapshot
+            ? projection.Messages.Skip(1).ToArray()
+            : projection.Messages;
+        var usage = ComputeUsage(projection, systemText, active, State.Status.ContextWindow);
+
+        return new ContextPreview(systemText, messages, active, usage.Sections);
+    }
+
+    /// <summary>分支上最后一条压缩的摘要；没压过 → <c>null</c>（spec §4.5 / §7.17-7）。</summary>
+    /// <param name="path">当前分支（root→leaf）。</param>
+    private static string? CurrentSummary(IReadOnlyList<SessionEntry> path)
+    {
+        for (var i = path.Count - 1; i >= 0; i--)
+        {
+            if (path[i] is CompactionEntry compaction) return compaction.Summary;
+        }
+
+        return null;
+    }
+
+    /// <summary>预览与用量共用的 system 文本：有压缩快照取快照，否则现拼四段（spec §4.5）。</summary>
+    /// <param name="projection">当前投影；<c>RecentMessages</c> 传的是<b>投影消息</b>，不是上一轮遗留的
+    /// <see cref="State"/> 消息。</param>
+    private string SystemTextFor(ProjectionResult projection)
+    {
+        if (projection.HasCompactionSystemSnapshot)
+            return EntrySerializer.ExtractText(((SystemMessage)projection.Messages[0]).Content);
+
+        return _context!.BuildSystemPrompt(
+            _options!.SystemPrompt,
+            State.Status,
+            projection.Messages,
+            CurrentSummary(_facts!.Index.Path),
+            State.Status.ContextWindow);
+    }
+
+    /// <summary>按投影 + system 文本 + active 工具算用量与三分类分段（spec §4.6；预览与用量同一函数）。</summary>
+    /// <param name="projection">当前投影。</param>
+    /// <param name="systemText">最终 system 文本（快照或现拼）。</param>
+    /// <param name="activeTools">active 工具目录项（注册序）。</param>
+    /// <param name="window">上下文窗口；<c>&lt;= 0</c> → <c>Percent</c> 为 <c>null</c>。</param>
+    private static ContextUsage ComputeUsage(
+        ProjectionResult projection,
+        string systemText,
+        IReadOnlyList<ToolInfo> activeTools,
+        int window)
+    {
+        var systemTokens = TokenEstimator.EstimateText(systemText);
+
+        var toolChars = 0;
+        for (var i = 0; i < activeTools.Count; i++)
+        {
+            var tool = activeTools[i];
+            toolChars += tool.Name.Length + tool.Description.Length + tool.ParameterSchema.ToJsonString().Length;
+        }
+
+        var toolTokens = TokenEstimator.EstimateChars(toolChars);
+
+        // 快照 system 已计入 systemTokens：从消息估算里剥掉它，否则重复计。
+        var estimateMessages = projection.HasCompactionSystemSnapshot
+            ? projection.Messages.Skip(1).ToArray()
+            : projection.Messages;
+        var msg = TokenEstimator.EstimateContextTokens(estimateMessages);
+
+        // 实测 usage 已包含 system / tools，不重复加（spec §4.6）；没有实测才三项相加。
+        var total = msg.FromUsage ? msg.Tokens : msg.Tokens + systemTokens + toolTokens;
+        var percent = window > 0 ? (int?)((long)total * 100 / window) : null;
+        var sections = new[]
+        {
+            new SectionUsage("system", systemTokens, true),
+            new SectionUsage("tools", toolTokens, true),
+            new SectionUsage("messages", msg.Tokens, !msg.FromUsage),
+        };
+
+        return new ContextUsage(total, window, percent, sections);
+    }
 
     /// <summary>入队一条要排的输入（steer / followUp），并同步 <c>Status.PendingMessageCount</c> 与空闲信号（spec §4.3 / §4.4 #29）。</summary>
     /// <param name="trigger">要排队的触发源。</param>

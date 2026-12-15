@@ -1,9 +1,14 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json.Nodes;
 using System.Threading;
+using System.Threading.Tasks;
+using PiUnityAgent.Ai.Providers;
 using PiUnityAgent.Ai.Types;
+using PiUnityAgent.Core.Tools;
 using PiUnityAgent.Runtime.Contracts;
+using PiUnityAgent.Runtime.Entries;
 using PiUnityAgent.Runtime.Host.Assembly;
 using PiUnityAgent.Runtime.Types;
 using Xunit;
@@ -317,5 +322,112 @@ public sealed class ContextAssemblerTests
         var ex = Assert.Throws<InvalidOperationException>(
             () => asm.BuildSystemPrompt(new string('P', 5000), new AgentStatus(), Array.Empty<Message>(), null, 100));
         Assert.Contains("GetContextUsageAsync", ex.Message);
+    }
+}
+
+file sealed class TestTool : ITool
+{
+    internal TestTool(string name, string description)
+    {
+        Name = name;
+        Description = description;
+    }
+
+    public string Name { get; }
+    public string Description { get; }
+    public JsonObject Parameters { get; } = new JsonObject { ["type"] = "object" };
+    public SideEffectKind SideEffect => SideEffectKind.Idempotent;
+    public ToolExecutionMode ExecutionMode => ToolExecutionMode.Sequential;
+    public JsonNode? PrepareArguments(JsonObject raw) => null;
+    public Task<AgentToolResult> ExecuteAsync(ToolInvocation invocation, IToolContext ctx, CancellationToken ct)
+        => Task.FromResult(new AgentToolResult());
+}
+
+public sealed class PreviewAndUsageTests
+{
+    [Fact]
+    public void Preview_shape_has_the_four_fields()
+        => Assert.Equal(4, typeof(ContextPreview).GetProperties().Length);
+
+    [Fact]
+    public async Task Usage_without_assistant_usage_is_system_plus_tools_plus_messages()
+    {
+        var tool = new TestTool("echo", "回显");   // Parameters = new JsonObject { ["type"] = "object" } → ToJsonString = {"type":"object"}（17 字符）
+        var (loop, _, _, facts, registry) = TestLoop.CreateWithRegistry(systemPrompt: "你是药老", tools: new ITool[] { tool });
+        await facts.AppendAsync(new MessageEntry { Message = new UserMessage { Content = MessageContent.From("hi"), Timestamp = 1 } }, CancellationToken.None);
+        loop.State.SetModel("m", "p", 100);
+
+        var usage = await loop.GetContextUsageAsync(CancellationToken.None);
+
+        // system: "[persona]\n你是药老" = 14 chars → 4；tools: "echo"(4) + "回显"(2) + 17 = 23 → 6；messages: "hi" → 1
+        Assert.Equal(11, usage.Tokens);
+        Assert.Equal(100, usage.ContextWindow);
+        Assert.Equal(11, usage.Percent);
+        Assert.Equal(new[] { "system", "tools", "messages" }, usage.Sections.Select(s => s.Name));
+        Assert.Equal(4, usage.Sections[0].Tokens);
+        Assert.True(usage.Sections[0].IsEstimated);
+        Assert.Equal(6, usage.Sections[1].Tokens);
+        Assert.True(usage.Sections[1].IsEstimated);
+        Assert.Equal(1, usage.Sections[2].Tokens);
+        Assert.True(usage.Sections[2].IsEstimated);
+
+        // 末尾追加一份带 usage 的 assistant：以最后 assistant usage 为准（FromUsage → 不加 system/tools）
+        await facts.AppendAsync(new MessageEntry
+        {
+            Message = Faux.AssistantMessage("ok") with { Usage = new Usage { TotalTokens = 50 } },
+        }, CancellationToken.None);
+        var withUsage = await loop.GetContextUsageAsync(CancellationToken.None);
+        Assert.Equal(50, withUsage.Tokens);
+        Assert.Equal(50, withUsage.Sections[2].Tokens);
+        Assert.False(withUsage.Sections[2].IsEstimated);
+
+        // 把工具全部停用 → tools 段归零、Tokens 回落
+        registry.SetActiveTools(Array.Empty<string>());
+        var noTools = await loop.GetContextUsageAsync(CancellationToken.None);
+        Assert.Equal(0, noTools.Sections[1].Tokens);
+        Assert.Equal(50, noTools.Tokens);                   // FromUsage 时总数与工具无关（usage 已含）
+    }
+
+    [Fact]
+    public async Task Preview_uses_the_snapshot_system_and_strips_it_from_messages()
+    {
+        var (loop, _, _, facts) = TestLoop.Create(systemPrompt: "你是药老");
+        var u1 = await facts.AppendAsync(new MessageEntry { Message = new UserMessage { Content = MessageContent.From("喂"), Timestamp = 1 } }, CancellationToken.None);
+        await facts.AppendAsync(new MessageEntry { Message = Faux.AssistantMessage("嗯", timestamp: 2) }, CancellationToken.None);
+        await facts.AppendAsync(new CompactionEntry
+        {
+            Summary = "旧事", FirstKeptEntryId = u1.Id, TokensBefore = 10,
+            SystemMessage = new SystemMessage { Content = MessageContent.From("快照文本"), Timestamp = 5 },
+        }, CancellationToken.None);
+
+        var preview = await loop.BuildContextPreviewAsync(CancellationToken.None);
+
+        Assert.Equal("快照文本", preview.SystemPrompt);
+        Assert.Equal(3, preview.Messages.Count);             // summary + u1 + a1（快照被剥掉）
+        Assert.IsType<UserMessage>(preview.Messages[0]);
+        Assert.IsNotType<SystemMessage>(preview.Messages[0]);
+        Assert.Equal(3, preview.Sections.Count);
+        Assert.Empty(preview.Tools);
+    }
+
+    [Fact]
+    public async Task Preview_uses_the_assembled_system_prompt_and_filters_tools_to_active()
+    {
+        using var res = new TestResources();
+        res.Write("skills/a/SKILL.md", "---\nname: alpha\ndescription: 甲技能\n---\n秘密正文不该进提示词\n");
+        var a = new TestTool("a", "甲");
+        var b = new TestTool("b", "乙");
+        var (loop, _, _, _, registry) = TestLoop.CreateWithRegistry(
+            systemPrompt: "你是药老", tools: new ITool[] { a, b }, resources: res.Source("skills"));
+        registry.SetActiveTools(new[] { "b" });
+
+        var preview = await loop.BuildContextPreviewAsync(CancellationToken.None);
+
+        Assert.Contains("[persona]\n你是药老", preview.SystemPrompt);
+        Assert.Contains("- alpha — 甲技能 — skills/a/SKILL.md", preview.SystemPrompt);
+        Assert.DoesNotContain("秘密正文不该进提示词", preview.SystemPrompt);
+        Assert.Equal(new[] { "b" }, preview.Tools.Select(t => t.Name));
+        Assert.True(preview.Tools[0].IsActive);
+        Assert.Empty(preview.Messages);
     }
 }

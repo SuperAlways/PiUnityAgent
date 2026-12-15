@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using PiUnityAgent.Ai.Types;
 using PiUnityAgent.Runtime.Entries;
 
 namespace PiUnityAgent.Runtime.Types;
@@ -66,19 +67,27 @@ public sealed record SessionStats(
     decimal Cost,
     DateTimeOffset? LastActiveAt);
 
-/// <summary>上下文预览。字段待 <c>TODO</c> #39（等 29 的四段结构定完）。</summary>
+/// <summary>上下文预览（<c>TODO</c> #39 到期 → P5.6 定形，spec §4.5）：模型此刻看得到什么的一份快照。</summary>
 /// <remarks>
-/// <para><b>有意为空 record（spec §3.5）</b>：只有 <c>BuildContextPreviewAsync</c> 一个消费者，
-/// <c>24-b</c> §五 已判"挂账"——编字段等于绕过那次判断。</para>
-/// <para>空 record 让签名成立，同时把"形状未定"留在文档层（<c>TODO</c> #39）。</para>
+/// <para><b>四字段</b>（用户 2026-12-15 拍板）：<see cref="SystemPrompt"/> 是最终 system 文本（四段拼好；有 compaction
+/// 快照时取 entry 快照）、<see cref="Messages"/> 是投影后的对话消息（<b>不含 system</b>）、<see cref="Tools"/> 是当前
+/// active 工具的目录项（发给模型的那张表）、<see cref="Sections"/> 与 <c>GetContextUsageAsync</c> 同口径的三分类估算。</para>
+/// <para><b>请求 messages 的等式</b>（spec §7.16-6）：<c>[SystemMessage(SystemPrompt), ..Messages]</c> 才是发给模型的
+/// 请求 messages——system 只出现在 <see cref="SystemPrompt"/>，<see cref="Messages"/> 里没有它（工具集变化时 Core 会另插
+/// 一条 <c>SystemMessage{ToolsAdded/Removed}</c> 的工具声明，它不属于 preview，§7.17-1）。</para>
+/// <para><b>快照、不是实时</b>：给 UI「看看模型现在看到什么」用；与发给 provider 的那一份不合并。</para>
 /// </remarks>
-public sealed record ContextPreview;
+public sealed record ContextPreview(
+    string SystemPrompt,
+    IReadOnlyList<Message> Messages,
+    IReadOnlyList<ToolInfo> Tools,
+    IReadOnlyList<SectionUsage> Sections);
 
 /// <summary>本地排障报告。字段待 <c>TODO</c> #36（36 §4.5 只给了约束，不是字段）。</summary>
 /// <remarks>
 /// <para><b>有意为空 record（spec §3.5）</b>：36 §4.5 给的是"最多 5 条、只含哈希 + 计数 + 模型名、不含原文"的
 /// <b>约束</b>，不是字段清单。</para>
-/// <para>与 <see cref="ContextPreview"/> 同一处理：签名成立，形状留待 <c>TODO</c> #36。</para>
+/// <para>签名成立，形状留待 <c>TODO</c> #36。</para>
 /// </remarks>
 public sealed record Diagnostics;
 
