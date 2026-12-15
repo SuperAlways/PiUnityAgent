@@ -269,6 +269,7 @@ public sealed class ModelRuntimeTests
         Assert.Equal("https://acme.test/v1/chat/completions", captured.LastRequest!.Url);
         Assert.Equal("POST", captured.LastRequest.Method);
         Assert.Equal("Bearer sk-xyz", captured.LastRequest.Headers["authorization"]);
+        Assert.Equal("application/json", captured.LastRequest.Headers["content-type"]);
         Assert.Contains("\"model\":\"m1\"", Encoding.UTF8.GetString(captured.LastRequest.Body.Span));
     }
 

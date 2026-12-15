@@ -315,6 +315,7 @@ internal sealed class ModelRuntime : IModelPort, IModelCatalog, ICredentialStore
                     .ToList();
                 foreach (var key in staleKeys) _customModels.Remove(key);
 
+                // 只在之前存在自定义 provider 时删门面条目：避免 RemoveCustom("openai", null) 误删内置 provider。
                 if (existed) _models.DeleteProvider(providerId);
                 return existed;
             }
@@ -342,6 +343,8 @@ internal sealed class ModelRuntime : IModelPort, IModelCatalog, ICredentialStore
     /// <para><b>顺序</b>：解析模型 → 校验 <c>api</c> 是三种受支持值之一（否则 <see cref="NotSupportedException"/>，
     /// 先于取凭据）→ <c>GetAuthAsync</c>（<c>null</c> → <see cref="InvalidOperationException"/>）→
     /// 用 <c>auth.Auth.BaseUrl ?? modelObj.BaseUrl</c> 拼 URL → 经宿主传输发出。</para>
+    /// <para><b>请求头</b>：恒发 <c>content-type: application/json</c>（传输层不补头）；<c>Auth.Headers</c> 最后并入，
+    /// 可覆盖它或其它默认头。</para>
     /// <para><b>不碰网络</b>：请求只走 <see cref="_host"/> 的 <c>Transport.SendAsync</c>，与流式路径同一条路。</para>
     /// </remarks>
     public async Task<JsonNode> SendRawAsync(ModelRef model, JsonNode payload, LlmGatewayOptions? options, CancellationToken ct)
@@ -364,11 +367,15 @@ internal sealed class ModelRuntime : IModelPort, IModelCatalog, ICredentialStore
             : "/v1/messages";
         var url = baseUrl.TrimEnd('/') + suffix;
 
-        var headers = new FetchHeaders();
+        var headers = new FetchHeaders
+        {
+            ["content-type"] = "application/json",
+        };
         if (!string.IsNullOrEmpty(auth.Auth.ApiKey))
             headers["authorization"] = "Bearer " + auth.Auth.ApiKey;
         if (api == "anthropic-messages")
             headers["anthropic-version"] = "2023-06-01";
+        // Auth.Headers（provider 自己的头）最后并入：可覆盖上面任何默认头，null 值表示抑制。
         if (auth.Auth.Headers is not null)
         {
             foreach (var entry in auth.Auth.Headers)
