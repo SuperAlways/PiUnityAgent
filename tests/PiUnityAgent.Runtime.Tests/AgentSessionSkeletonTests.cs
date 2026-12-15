@@ -1,17 +1,20 @@
 using System.Reflection;
+using PiUnityAgent.Ai.Providers;
 using PiUnityAgent.Ai.Types;
+using PiUnityAgent.Core.Tools;
 using PiUnityAgent.Runtime.Contracts;
 using PiUnityAgent.Runtime.Entries;
 using PiUnityAgent.Runtime.Facts;
 using PiUnityAgent.Runtime.Host;
 using PiUnityAgent.Runtime.Host.Assembly;
+using PiUnityAgent.Runtime.Types;
 
 namespace PiUnityAgent.Runtime.Tests;
 
 // 对外收口对象（P5.1 Task 4）：这一阶段它只有形状——55 个成员里绝大多数 throw，真行为是 DisposeAsync（P5.1）
 // 与 7 个 facts 成员（P5.2 转发到 SessionFacts）+ Subscribe（P5.3 转发到 EventDispatcher）+ 运行面 13 个成员
 // （P5.4 转发到 AgentLoop / SessionState / TriggerQueue）+ 模型 / 工具面 13 个成员（P5.5 转发到 ModelRuntime /
-// AgentLoop / ToolRegistry）。
+// AgentLoop / ToolRegistry）+ 上下文 / 压缩面 8 个成员（P5.6 转发到 ContextAssembler / AgentLoop）。
 // 三件断言：① 四个面都实现了、且对外成员正好 55 个（23 + 23 + 9）；② 每个<b>还没接线</b>的 throw 都写明归属阶段——
 // 否则 P5.3–P5.8 会把"还没轮到"当成 bug 修；③ DisposeAsync 幂等、且真把五个部件释放了。
 public sealed class AgentSessionSkeletonTests
@@ -45,7 +48,7 @@ public sealed class AgentSessionSkeletonTests
     public void Every_member_throws_with_its_owning_stage()
     {
         // P5.2 接线的 7 个 + P5.3 的 Subscribe + P5.4 的 13 个运行面成员 + P5.5 的 13 个模型 / 工具成员
-        // + 唯一有真行为的 DisposeAsync = 35 个不抛的成员。
+        // + P5.6 的 8 个上下文 / 压缩成员 + 唯一有真行为的 DisposeAsync = 43 个不抛的成员。
         var implemented = new[]
         {
             nameof(IAgentSessionRead.SessionFile),              // P5.2 → SessionFacts.SessionFile
@@ -83,14 +86,22 @@ public sealed class AgentSessionSkeletonTests
             nameof(IAgentSessionControl.SetModelScope),         // P5.5 → AgentLoop.SetModelScope
             nameof(IAgentSessionAdmin.Credentials),             // P5.5 → ModelRuntime
             nameof(IAgentSessionAdmin.ModelCatalogAdmin),       // P5.5 → ModelRuntime
+            nameof(IAgentSessionRead.GetResourceCatalogAsync),  // P5.6 → ContextAssembler.GetCatalogAsync
+            nameof(IAgentSessionRead.GetContextUsageAsync),     // P5.6 → AgentLoop.GetContextUsageAsync
+            nameof(IAgentSessionRead.BuildContextPreviewAsync), // P5.6 → AgentLoop.BuildContextPreviewAsync
+            nameof(IAgentSessionControl.CompactAsync),          // P5.6 → AgentLoop.CompactAsync
+            nameof(IAgentSessionControl.AbortCompactionAsync),  // P5.6 → AgentLoop.AbortCompactionAsync
+            nameof(IAgentSessionControl.AbortBranchSummaryAsync), // P5.6 → AgentLoop.AbortBranchSummaryAsync
+            nameof(IAgentSessionControl.SetAutoCompactionEnabled), // P5.6 → AgentLoop.SetAutoCompactionEnabled
+            nameof(IAgentSessionControl.NavigateTreeAsync),     // P5.6 → AgentLoop.NavigateTreeAsync
         };
 
         var members = PublicMembers(typeof(AgentSession))
             .Where(m => !implemented.Contains(MemberName(m), StringComparer.Ordinal))
             .ToArray();
 
-        // 55 减掉 35 个已接线 = 20 个 throw（P5.6 8 / P5.7 3 / P5.8 9）。这个数字变了只有两种可能：接了一个（该改台账）或漏了一个（该红）。
-        Assert.Equal(20, members.Length);
+        // 55 减掉 43 个已接线 = 12 个 throw（P5.7 3 / P5.8 9）。这个数字变了只有两种可能：接了一个（该改台账）或漏了一个（该红）。
+        Assert.Equal(12, members.Length);
         foreach (var m in members)
         {
             var ex = Assert.Throws<TargetInvocationException>(() => m.Invoke(NewSkeleton(), BuildArgs(m)));
@@ -101,7 +112,7 @@ public sealed class AgentSessionSkeletonTests
             Assert.Contains(MemberName(m), inner.Message, StringComparison.Ordinal);
         }
 
-        // 反过来钉一次台账：35 个已接线的名字必须真的在 55 个成员里（否则除名写错一个字母，
+        // 反过来钉一次台账：43 个已接线的名字必须真的在 55 个成员里（否则除名写错一个字母，
         // 那一条就会被当成"已经接好"而永远不再被这条测试看到）。
         var all = PublicMembers(typeof(AgentSession)).Select(MemberName).ToArray();
         foreach (var name in implemented)
@@ -238,5 +249,48 @@ public sealed class AgentSessionSkeletonTests
         var ext = new ExtensionHost(facts, ctx, tools, events);
         var opts = new AgentSessionOptions("k", "", Array.Empty<ITool>());
         return (new AgentSession("k", facts, ctx, tools, loop, ext, events, opts, TestModelRuntime.Create()), opts);
+    }
+
+    [Fact]
+    public async Task P56_eight_members_work_end_to_end_through_the_session()
+    {
+        var faux = new FauxProvider();
+        faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage("第一回合")),
+            new FauxResponseStep.Response(Faux.AssistantMessage("第二回合")),
+            new FauxResponseStep.Response(Faux.AssistantMessage("摘要")),
+        });
+        var runtime = TestModelRuntime.ForFaux(faux);
+        var options = new AgentSessionOptions("k", "你是药老", Array.Empty<ITool>())
+        {
+            Model = new ModelOptions { Default = new ModelRef(Faux.DefaultProvider, Faux.DefaultModelId) },
+        };
+        var session = (AgentSession)await AgentSessionFactory.BuildAsync("k", options, "w1", new TestHost(), trace: null, CancellationToken.None, runtime);
+        try
+        {
+            Assert.Empty((await session.GetResourceCatalogAsync(CancellationToken.None)).Skills);
+            Assert.NotNull(await session.BuildContextPreviewAsync(CancellationToken.None));
+            Assert.NotNull(await session.GetContextUsageAsync(CancellationToken.None));
+            Assert.True(session.SetAutoCompactionEnabled(true));
+            Assert.True(session.Status.AutoCompactionEnabled);
+
+            await session.RunAsync(new UserTrigger(new string('a', 60)), CancellationToken.None);
+            await session.RunAsync(new UserTrigger(new string('b', 60)), CancellationToken.None);
+
+            var compact = await session.CompactAsync(CompactionMode.AfterRun, new CompactionParameters(TargetRatio: 0.0001f), CancellationToken.None);
+            Assert.Equal(CompactionStatus.Completed, compact.Status);
+            await session.AbortCompactionAsync();
+            await session.AbortBranchSummaryAsync();
+
+            var firstUser = session.Facts.Index.Path.OfType<MessageEntry>().First(e => e.Message is UserMessage);
+            await session.NavigateTreeAsync(firstUser.Id, new NavigateOptions(Summarize: false), CancellationToken.None);
+            Assert.Equal(firstUser.Id, session.Facts.Index.LeafId);
+            Assert.NotEmpty(session.Messages);
+        }
+        finally
+        {
+            await ((IAsyncDisposable)session).DisposeAsync();
+        }
     }
 }

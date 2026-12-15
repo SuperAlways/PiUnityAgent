@@ -21,8 +21,10 @@ namespace PiUnityAgent.Runtime.Host;
 // ClearQueue / SetQueuePolicy），另加 internal BeginClosing；P5.5 把模型面与工具面的 13 个成员接上
 // ModelRuntime（ListAvailableModelsAsync / ModelCatalog / LlmGateway / Credentials / ModelCatalogAdmin）与
 // AgentLoop / ToolRegistry（GetAvailableThinkingLevels / SetModel / SetThinkingLevel / SetGenerationParams /
-// SetModelScope / GetToolCatalogAsync / SetActiveTools / RunToolAsync）——剩下的 20 个仍是带阶段号的 throw
-// （P5.6 8 / P5.7 3 / P5.8 9）。
+// SetModelScope / GetToolCatalogAsync / SetActiveTools / RunToolAsync）；P5.6 把上下文与压缩面的 8 个成员接上
+// ContextAssembler / AgentLoop（GetResourceCatalogAsync / GetContextUsageAsync / BuildContextPreviewAsync /
+// CompactAsync / AbortCompactionAsync / AbortBranchSummaryAsync / SetAutoCompactionEnabled / NavigateTreeAsync）
+// ——剩下的 12 个仍是带阶段号的 throw（P5.7 3 / P5.8 9）。
 // 每个 throw 的 message 形如 "P5.4: RunAsync / 19 A.4"——阶段号取自 39 的归属表（spec §4.3 明写"x 是该成员在 39 里的
 // 归属阶段"），斜杠后是文档坐标，给 P5.3–P5.8 的 implementer 当入口索引。
 // 每个未接线的成员体只有一句 throw：不留待办标记、不返回默认值、不写空实现（反目标 §2.3——"看起来能跑"比"明确没写"贵得多）。
@@ -45,7 +47,11 @@ namespace PiUnityAgent.Runtime.Host;
 /// <see cref="GetAvailableThinkingLevels"/> / <see cref="SetModel"/> / <see cref="SetThinkingLevel"/> /
 /// <see cref="SetGenerationParams"/> / <see cref="SetModelScope"/> 转发 <see cref="AgentLoop"/>；
 /// <see cref="GetToolCatalogAsync"/> / <see cref="SetActiveTools"/> / <see cref="RunToolAsync"/> 转发 <see cref="ToolRegistry"/>。
-/// <b>其余 20 个仍 <c>throw</c></b>（P5.6 8 / P5.7 3 / P5.8 9）。</para>
+/// <b>P5.6 的接线面</b>：<see cref="GetResourceCatalogAsync"/> 转发 <see cref="ContextAssembler"/>；
+/// <see cref="GetContextUsageAsync"/> / <see cref="BuildContextPreviewAsync"/> / <see cref="CompactAsync"/> /
+/// <see cref="AbortCompactionAsync"/> / <see cref="AbortBranchSummaryAsync"/> / <see cref="SetAutoCompactionEnabled"/> /
+/// <see cref="NavigateTreeAsync"/> 转发 <see cref="AgentLoop"/>。
+/// <b>其余 12 个仍 <c>throw</c></b>（P5.7 3 / P5.8 9）。</para>
 /// <para><b>message 里的阶段号是契约，不是注释</b>（spec §4.3）：P5.3–P5.8 的 implementer 靠它分清"这里还没轮到"
 /// 与"这里写错了"。裸的 <see cref="NotImplementedException"/> 会被当成 bug 修，带阶段号的会被当成进度。</para>
 /// <para><b>构造函数 <c>internal</c></b>（spec §7.3）：<c>public</c> 类不给 mod 开构造口——mod 只能经
@@ -179,8 +185,7 @@ public sealed class AgentSession : IAgentSession
         => _facts.Tail(max, kinds);
 
     /// <inheritdoc />
-    public Task<ResourceCatalog> GetResourceCatalogAsync(CancellationToken ct)
-        => throw new NotImplementedException("P5.6: GetResourceCatalogAsync / 19 A.3");
+    public Task<ResourceCatalog> GetResourceCatalogAsync(CancellationToken ct) => _context.GetCatalogAsync(ct);
 
     /// <inheritdoc />
     /// <remarks><b>纯转发</b>：快照构造、<c>IsActive</c> 与 <c>Source</c> 的口径都在 <see cref="ToolRegistry.GetCatalogAsync"/>。</remarks>
@@ -201,12 +206,10 @@ public sealed class AgentSession : IAgentSession
         => throw new NotImplementedException("P5.8: GetSessionStatsAsync / 19 B.6.3");
 
     /// <inheritdoc />
-    public Task<ContextUsage> GetContextUsageAsync(CancellationToken ct)
-        => throw new NotImplementedException("P5.6: GetContextUsageAsync / 19 B.6.3");
+    public Task<ContextUsage> GetContextUsageAsync(CancellationToken ct) => _loop.GetContextUsageAsync(ct);
 
     /// <inheritdoc />
-    public Task<ContextPreview> BuildContextPreviewAsync(CancellationToken ct)
-        => throw new NotImplementedException("P5.6: BuildContextPreviewAsync / 19 B.6.3");
+    public Task<ContextPreview> BuildContextPreviewAsync(CancellationToken ct) => _loop.BuildContextPreviewAsync(ct);
 
     /// <inheritdoc />
     /// <remarks><b>纯转发</b>（spec §4.1）：读 <see cref="SessionState.Partial"/> 的当前引用；不判断、不缓存。
@@ -333,27 +336,20 @@ public sealed class AgentSession : IAgentSession
     // —— 压缩与分支（19 A.4c）——
 
     /// <inheritdoc />
-    public Task<CompactionResult> CompactAsync(
-        CompactionMode mode = CompactionMode.AfterRun,
-        CompactionParameters? p = null,
-        CancellationToken ct = default)
-        => throw new NotImplementedException("P5.6: CompactAsync / 19 A.4c");
+    public Task<CompactionResult> CompactAsync(CompactionMode mode = CompactionMode.AfterRun, CompactionParameters? p = null, CancellationToken ct = default)
+        => _loop.CompactAsync(mode, p, ct);
 
     /// <inheritdoc />
-    public Task AbortCompactionAsync()
-        => throw new NotImplementedException("P5.6: AbortCompactionAsync / 19 A.4c");
+    public Task AbortCompactionAsync() => _loop.AbortCompactionAsync();
 
     /// <inheritdoc />
-    public Task AbortBranchSummaryAsync()
-        => throw new NotImplementedException("P5.6: AbortBranchSummaryAsync / 19 A.4c");
+    public Task AbortBranchSummaryAsync() => _loop.AbortBranchSummaryAsync();
 
     /// <inheritdoc />
-    public bool SetAutoCompactionEnabled(bool enabled)
-        => throw new NotImplementedException("P5.6: SetAutoCompactionEnabled / 19 A.4c");
+    public bool SetAutoCompactionEnabled(bool enabled) => _loop.SetAutoCompactionEnabled(enabled);
 
     /// <inheritdoc />
-    public Task NavigateTreeAsync(string targetId, NavigateOptions opts, CancellationToken ct)
-        => throw new NotImplementedException("P5.6: NavigateTreeAsync / 19 A.4c");
+    public Task NavigateTreeAsync(string targetId, NavigateOptions opts, CancellationToken ct) => _loop.NavigateTreeAsync(targetId, opts, ct);
 
     // —— 重试与命名（19 A.4d）——
 

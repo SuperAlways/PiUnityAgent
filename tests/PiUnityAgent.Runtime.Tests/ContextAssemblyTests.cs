@@ -10,6 +10,7 @@ using PiUnityAgent.Core.Tools;
 using PiUnityAgent.Runtime.Contracts;
 using PiUnityAgent.Runtime.Entries;
 using PiUnityAgent.Runtime.Facts;
+using PiUnityAgent.Runtime.Host;
 using PiUnityAgent.Runtime.Host.Assembly;
 using PiUnityAgent.Runtime.Types;
 using Xunit;
@@ -515,5 +516,30 @@ public sealed class LoopSystemWiringTests
         Assert.Equal(5, messages.Tokens);
         Assert.False(messages.IsEstimated);
         Assert.Equal(3, usage.Sections.Single(s => s.Name == "system").Tokens);
+    }
+}
+
+// T10：资源目录按会话隔离——两个 SessionHost / 两份资源各自扫描、互不串（P5.6 AgentSession.GetResourceCatalogAsync）。
+public sealed class SessionResourceCatalogTests
+{
+    [Fact]
+    public async Task Resource_catalog_is_per_session()
+    {
+        using var resA = new TestResources();
+        resA.Write("skills/a/SKILL.md", "---\nname: alpha\ndescription: 甲\n---\n");
+        using var resB = new TestResources();
+        resB.Write("skills/b/SKILL.md", "---\nname: beta\ndescription: 乙\n---\n");
+
+        var hostA = new TestHost();
+        var hostB = new TestHost();
+        var fauxA = new FauxModelPort();
+        var fauxB = new FauxModelPort();
+        await using var hA = new SessionHost(hostA, new PiSettings(), "w1", null, TestModelRuntime.ForFaux(fauxA.Faux, hostA));
+        await using var hB = new SessionHost(hostB, new PiSettings(), "w1", null, TestModelRuntime.ForFaux(fauxB.Faux, hostB));
+        var sA = await hA.GetOrCreateSessionAsync("k", new AgentSessionOptions("k", "", Array.Empty<ITool>()) { Resources = resA.Source("skills") }, default);
+        var sB = await hB.GetOrCreateSessionAsync("k", new AgentSessionOptions("k", "", Array.Empty<ITool>()) { Resources = resB.Source("skills") }, default);
+
+        Assert.Equal(new[] { "alpha" }, (await sA.GetResourceCatalogAsync(default)).Skills.Select(s => s.Name));
+        Assert.Equal(new[] { "beta" }, (await sB.GetResourceCatalogAsync(default)).Skills.Select(s => s.Name));
     }
 }
