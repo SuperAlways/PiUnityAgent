@@ -322,6 +322,98 @@ internal sealed class AgentLoop : IDisposable
         return new ContextPreview(systemText, messages, active, usage.Sections);
     }
 
+    /// <summary>手动压缩（spec §4.8；<c>AgentSession.CompactAsync</c> 的转发目标）。</summary>
+    /// <param name="mode">压缩时机：只允许 <see cref="CompactionMode.AfterRun"/> / <see cref="CompactionMode.Interrupt"/>。</param>
+    /// <param name="p">压缩参数（自定义要求 + 目标比例）；<c>null</c> = 默认。</param>
+    /// <param name="ct">取消：等门时取消 → 返回 <c>Cancelled</c>（不抛）；拿门后透传给 <see cref="Compactor.RunAsync"/>。</param>
+    /// <returns>压缩结果报告；业务失败编码在 <see cref="CompactionResult.Status"/> 里而不抛。</returns>
+    /// <remarks>
+    /// <para><b>与 run 共用 <see cref="_gate"/></b>（spec §7.6）：<c>AfterRun</c> 在 run 在飞时自然排到本轮结束；
+    /// <c>Interrupt</c> 先 <see cref="AbortAsync"/> 停掉当前 run，再等门再压。</para>
+    /// <para><b>重入守卫</b>（spec §4.13 / §7.17-10）：run 内（工具 / 钩子）调这里时门在 run 手里，等门会自锁——
+    /// 用 <see cref="_runDepth"/> 当场抛 <see cref="InvalidOperationException"/>。</para>
+    /// <para><b>可取消的排队</b>（spec §7.17-10）：等门用登记进 <see cref="Compactor"/> pending 集合的 linked CTS；
+    /// <see cref="AbortCompactionAsync"/> 取消它 → 立刻以 <c>Cancelled</c> 返回，不会在 abort 之后又自己开压。</para>
+    /// <para><b>空闲信号</b>（§7.17-9）：拿门后先备好未完成的信号，放门之后才 <see cref="SignalIdle"/>——
+    /// 压缩期间 <c>IsCompacting == true</c> 让 <c>IsIdle</c> 为 false，<see cref="WaitForIdleAsync"/> 的等者要等压缩真正结束才醒。</para>
+    /// </remarks>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="mode"/> 不是 AfterRun / Interrupt。</exception>
+    /// <exception cref="InvalidOperationException">在 run 内调用（重入）。</exception>
+    /// <exception cref="ObjectDisposedException">loop 已 <see cref="Dispose"/>。</exception>
+    internal async Task<CompactionResult> CompactAsync(CompactionMode mode, CompactionParameters? p, CancellationToken ct)
+    {
+        if (mode != CompactionMode.AfterRun && mode != CompactionMode.Interrupt)
+            throw new ArgumentOutOfRangeException(nameof(mode), mode, "未知的压缩时机");
+
+        var compactor = Compactor;
+        if (_runDepth.Value > 0)
+            throw new InvalidOperationException("P5.6: 不能在 run 内调 CompactAsync（门在 run 手里，等门会自锁）");
+
+        if (mode == CompactionMode.Interrupt)
+            await AbortAsync(AbortReason.Caller).ConfigureAwait(false);
+
+        var reqCts = compactor.BeginPending(ct);
+        try
+        {
+            try
+            {
+                await _gate.WaitAsync(reqCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // 等门被取消（调用方 ct 或 AbortCompactionAsync）：立刻以 Cancelled 返回，不抛（spec §7.8）。
+                return new CompactionResult(CompactionStatus.Cancelled, null, 0, 0, 0, 0, TimeSpan.Zero, null, null);
+            }
+
+            _ = EnsureIdleSignal();
+            try
+            {
+                return await compactor.RunAsync(mode, p, reqCts.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                _gate.Release();
+                SignalIdle();
+            }
+        }
+        finally
+        {
+            compactor.EndPending(reqCts);
+        }
+    }
+
+    /// <summary>中止正在跑与排队中的压缩，并等正在跑的那一个真正停下（spec §4.8；<c>AgentSession.AbortCompactionAsync</c> 的转发目标）。</summary>
+    /// <returns>完成时压缩已停；等门的请求已以 <c>Cancelled</c> 返回。<b>不抛</b>。</returns>
+    /// <exception cref="ObjectDisposedException">loop 已 <see cref="Dispose"/>。</exception>
+    internal Task AbortCompactionAsync() => Compactor.AbortAsync();
+
+    /// <summary>设自动压缩开关：空闲立刻生效（<c>SetEnabledNow</c>），run 在跑则排队（<c>SetEnabledQueued</c>）等下一个边界（spec §4.8 / §7.14）。</summary>
+    /// <param name="enabled">开 / 关。</param>
+    /// <returns>原样返回 <paramref name="enabled"/>。</returns>
+    /// <remarks>
+    /// <para>与 <see cref="SetModel"/> 同型：判空闲 = <see cref="_gate"/>.Wait(0) 成功。排队的值由
+    /// <see cref="Compactor.ApplyPending"/> 在 run 边界（拿门后 ⑤ 前 / <c>PrepareNextTurn</c>）应用。</para>
+    /// <para>不写 entry、不发事件（<c>23</c> 附三 §五）。</para>
+    /// </remarks>
+    /// <exception cref="ObjectDisposedException">loop 已 <see cref="Dispose"/>。</exception>
+    internal bool SetAutoCompactionEnabled(bool enabled)
+    {
+        var compactor = Compactor;
+        if (_gate.Wait(0))
+        {
+            try
+            {
+                return compactor.SetEnabledNow(enabled);
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+
+        return compactor.SetEnabledQueued(enabled);
+    }
+
     /// <summary>分支上最后一条压缩的摘要；没压过 → <c>null</c>（spec §4.5 / §7.17-7）。</summary>
     /// <param name="path">当前分支（root→leaf）。</param>
     private static string? CurrentSummary(IReadOnlyList<SessionEntry> path)
@@ -987,6 +1079,11 @@ internal sealed class AgentLoop : IDisposable
                 // DroppedEventCount 在离散点同步（§4.4 #27）：run 收尾是"这一轮事件都发完了"的时刻。
                 // 放在 Phase→Idle 之后读，才把最后一次 PhaseChanged 可能带来的丢弃也数进去。
                 State.SetDroppedEventCount((int)dispatcher.DroppedCount);
+
+                // ⑧ 自动压缩（spec §4.8 / §7.14）：开关开 + ContextPercent ≥ 85 才压；在 RunEnded / Phase→Idle 之后、
+                // 释放门之前完成（RunAsync 等压缩结束才返回）。先备好未完成的空闲信号——IsCompacting 即将变 true。
+                _ = EnsureIdleSignal();
+                await compactor.TryAutoCompactAsync(CancellationToken.None).ConfigureAwait(false);
 
                 // ⑨ 返回（PendingAtEnd 已在 ⑧ 从 Clear 的返回值算出）。
                 return result;

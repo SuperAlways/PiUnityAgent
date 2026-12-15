@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using PiUnityAgent.Ai.Providers;
 using PiUnityAgent.Ai.Types;
+using PiUnityAgent.Core.Tools;
 using PiUnityAgent.Runtime.Contracts;
 using PiUnityAgent.Runtime.Entries;
 using PiUnityAgent.Runtime.Events;
@@ -451,5 +452,488 @@ file sealed class CustomStrategy : ICompactionStrategy
         SummarizeCalls++;
         if (ThrowOnSummary is not null) throw new InvalidOperationException(ThrowOnSummary);
         return Task.FromResult(new CompactionOutput { Summary = "自定义摘要", FirstKeptEntryId = plan.FirstKeptEntryId, Usage = null, Details = null });
+    }
+}
+
+file sealed class BlockingTool : ITool
+{
+    private readonly TaskCompletionSource<bool> _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource<bool> _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal Task Entered => _entered.Task;
+    internal void Release() => _release.TrySetResult(true);
+    public string Name => "gate";
+    public string Description => string.Empty;
+    public JsonObject Parameters => new JsonObject();
+    public SideEffectKind SideEffect => SideEffectKind.Idempotent;
+    public ToolExecutionMode ExecutionMode => ToolExecutionMode.Sequential;
+    public JsonNode? PrepareArguments(JsonObject raw) => null;
+    public async Task<AgentToolResult> ExecuteAsync(ToolInvocation invocation, IToolContext ctx, CancellationToken ct)
+    {
+        _entered.TrySetResult(true);
+        await _release.Task.WaitAsync(ct).ConfigureAwait(false);
+        return new AgentToolResult { Content = new ContentBlock[] { new TextContent { Text = "gate-done" } } };
+    }
+}
+
+/// <summary>回调由测试提供的探针工具（T33 重入：在工具里调 <c>CompactAsync</c>）。</summary>
+file sealed class CallbackTool : ITool
+{
+    private readonly Func<ToolInvocation, IToolContext, CancellationToken, Task<AgentToolResult>> _onExecute;
+
+    internal CallbackTool(string name, Func<ToolInvocation, IToolContext, CancellationToken, Task<AgentToolResult>> onExecute)
+    {
+        Name = name;
+        _onExecute = onExecute;
+    }
+
+    public string Name { get; }
+    public string Description => string.Empty;
+    public JsonObject Parameters => new JsonObject();
+    public SideEffectKind SideEffect => SideEffectKind.Idempotent;
+    public ToolExecutionMode ExecutionMode => ToolExecutionMode.Sequential;
+    public JsonNode? PrepareArguments(JsonObject raw) => null;
+    public Task<AgentToolResult> ExecuteAsync(ToolInvocation invocation, IToolContext ctx, CancellationToken ct)
+        => _onExecute(invocation, ctx, ct);
+}
+
+public sealed class LoopCompactionTests
+{
+    private static async Task<(MessageEntry U1, MessageEntry A1, MessageEntry U2, MessageEntry A2)> SeedAsync(SessionFacts facts)
+    {
+        Task<SessionEntry> UserAsync(string text) => facts.AppendAsync(new MessageEntry { Message = new UserMessage { Content = MessageContent.From(text), Timestamp = 1 } }, CancellationToken.None);
+        Task<SessionEntry> AssistantAsync(string text) => facts.AppendAsync(new MessageEntry { Message = Faux.AssistantMessage(text) }, CancellationToken.None);
+        var u1 = await UserAsync(new string('a', 40));
+        var a1 = await AssistantAsync(new string('b', 40));
+        var u2 = await UserAsync(new string('c', 40));
+        var a2 = await AssistantAsync(new string('d', 40));
+        return ((MessageEntry)u1, (MessageEntry)a1, (MessageEntry)u2, (MessageEntry)a2);
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition, int timeoutMs = 5000)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        while (!condition())
+        {
+            if (sw.ElapsedMilliseconds > timeoutMs) throw new TimeoutException("条件超时");
+            await Task.Delay(2);
+        }
+    }
+
+    private static Task DrainAsync(EventDispatcher events)
+    {
+        while (events.Drain(64) > 0) { }
+        return Task.CompletedTask;
+    }
+
+    /// <summary>小窗口 Faux（<c>ContextWindow=100</c>）：usage 由 Faux 按字符估算（T30 / T31）。</summary>
+    private static FauxModelPort SmallPort()
+        => new FauxModelPort(new FauxProvider(new FauxProviderOptions
+        {
+            Models = new[] { new FauxModelDefinition { Id = "faux-1", ContextWindow = 100 } },
+        }));
+
+    /// <summary>常驻摘要工厂：等取消令牌，直到被 abort（T24 第一段 / T33）。</summary>
+    private static FauxResponseStep GatedSummary()
+        => new FauxResponseStep.Factory(async (_, opts, _, _) =>
+        {
+            await Task.Delay(Timeout.Infinite, opts!.CancellationToken).ConfigureAwait(false);
+            return Faux.AssistantMessage("永远到不了");
+        });
+
+    /// <summary>一次工具调用响应（无正文，<see cref="StopReason.ToolUse"/>）。</summary>
+    private static FauxResponseStep ToolCallStep(string toolName = "gate", string callId = "call-gate")
+        => new FauxResponseStep.Response(Faux.AssistantMessage(
+            new ContentBlock[] { Faux.ToolCall(toolName, new JsonObject(), callId) }, StopReason.ToolUse));
+
+    /// <summary>夹具修正（同 Task 10 <c>Make()</c> 的先例）：没先跑过 run 时 <c>Status.ContextWindow</c> 仍是 0，
+    /// <see cref="Compactor.RunAsync"/> 的预算走 <c>ContextWindow &lt;= 0 → 20000</c>（spec §4.8-3），
+    /// <c>TargetRatio: 0.0001f</c> 不生效、40 token 的窗口必得 <c>NothingToCompact</c>。先按 <c>⑤</c> 的口径立窗口。</summary>
+    private static void PrimeWindow(AgentLoop loop) => loop.State.SetModel("faux-1", "faux", 128_000);
+
+    [Fact]
+    public async Task CompactAsync_refreshes_state_messages_and_the_entry_survives_a_restart()
+    {
+        var files = new MemoryFileStore();
+        var store = new JsonlSessionStore(files, "World_w1/sessions/k.jsonl");
+        var (loop, port, events, facts) = TestLoop.Create(store: store);
+        // TestLoop.Create 的 facts 用 files=null；重启读回不需要 files
+        PrimeWindow(loop);   // 夹具修正：未跑过 run 时 ContextWindow=0 → 预算 20000，TargetRatio 不生效
+        var seeded = await SeedAsync(facts);
+        port.Faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("前情提要摘要")) });
+        var before = loop.State.Messages;
+
+        var result = await loop.CompactAsync(CompactionMode.AfterRun, new CompactionParameters(TargetRatio: 0.0001f), CancellationToken.None);
+
+        Assert.Equal(CompactionStatus.Completed, result.Status);
+        Assert.NotSame(before, loop.State.Messages);
+        var messages = loop.State.Messages;
+        var snapshot = Assert.IsType<SystemMessage>(messages[0]);
+        Assert.Equal("[persona]\nsys", EntrySerializer.ExtractText(snapshot.Content));   // TestLoop 默认 systemPrompt = "sys"
+        Assert.Equal(Projector.CompactionSummaryPrefix + "前情提要摘要" + Projector.CompactionSummarySuffix,
+            Assert.IsType<MessageContent.Text>(Assert.IsType<UserMessage>(messages[1]).Content).Value);
+        Assert.Null(loop.State.Status.ContextTokens);
+
+        // T18：结果报告与 entry 字段
+        var entry = Assert.IsType<CompactionEntry>(facts.Index.Path[^1]);
+        Assert.Equal(result.SummaryEntryId, entry.Id);
+        Assert.Equal("前情提要摘要", entry.Summary);
+        Assert.Equal(seeded.U2.Id, entry.FirstKeptEntryId);
+        Assert.True(result.TokensBefore > 0);
+        Assert.True(result.TokensAfter > 0);
+        Assert.Equal(2, result.EntriesSummarized);
+        Assert.Equal(3, result.EntriesKept);
+        Assert.Equal("faux-1", result.ModelUsed);
+        Assert.True(result.Elapsed >= TimeSpan.Zero);
+        Assert.NotNull(entry.SystemMessage);
+        Assert.False(entry.FromHook);
+        Assert.NotNull(entry.UsageStats);
+
+        // 重启能续：同一条 store 读回 → LoadFrom → Project 与内存投影逐条一致
+        await facts.FlushAsync(CancellationToken.None);
+        var reopened = SessionFacts.Create(store, "w", "k", null);
+        reopened.LoadFrom(await store.ReadAllAsync(CancellationToken.None));
+        var inMemory = Projector.Project(facts.Index.Path, ThinkingLevel.Medium);
+        var replayed = Projector.Project(reopened.Index.Path, ThinkingLevel.Medium);
+        Assert.Equal(inMemory.Messages.Count, replayed.Messages.Count);
+        Assert.Equal(inMemory.HasCompactionSystemSnapshot, replayed.HasCompactionSystemSnapshot);
+        Assert.Equal(EntrySerializer.ExtractText(snapshot.Content), EntrySerializer.ExtractText(Assert.IsType<SystemMessage>(replayed.Messages[0]).Content));
+    }
+
+    [Fact]
+    public async Task AfterRun_queues_behind_an_in_flight_run()
+    {
+        var tool = new BlockingTool();
+        var (loop, port, events, _) = TestLoop.Create(tools: new ITool[] { tool });
+        var seen = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(seen.Add, null);
+
+        port.Faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("第一回合回复")) });
+        await loop.RunAsync(new UserTrigger(new string('a', 40)), CancellationToken.None);
+
+        port.Faux.SetResponses(new[]
+        {
+            ToolCallStep(),
+            new FauxResponseStep.Response(Faux.AssistantMessage("第二回合回复")),
+            new FauxResponseStep.Response(Faux.AssistantMessage("摘要")),
+        });
+
+        var run2 = loop.RunAsync(new UserTrigger(new string('b', 40)), CancellationToken.None);
+        await tool.Entered.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var compactTask = loop.CompactAsync(CompactionMode.AfterRun, new CompactionParameters(TargetRatio: 0.0001f), CancellationToken.None);
+        Assert.False(compactTask.IsCompleted);
+
+        tool.Release();
+        var run2Result = await run2.WaitAsync(TimeSpan.FromSeconds(5));
+        var compact = await compactTask.WaitAsync(TimeSpan.FromSeconds(5));
+        await DrainAsync(events);
+
+        Assert.Equal(RunStatus.Completed, run2Result.Status);
+        Assert.Equal(CompactionStatus.Completed, compact.Status);
+        var lastRunEnded = seen.FindLastIndex(e => e.Kind == AgentSessionEventKind.RunEnded);
+        var compactionStarted = seen.FindIndex(e => e.Kind == AgentSessionEventKind.CompactionStarted);
+        Assert.True(lastRunEnded >= 0, "缺少 RunEnded 事件");
+        Assert.True(compactionStarted > lastRunEnded, "CompactionStarted 必须晚于最后一次 RunEnded");
+    }
+
+    [Fact]
+    public async Task Interrupt_aborts_the_running_turn_then_compacts()
+    {
+        var tool = new BlockingTool();
+        var (loop, port, events, _) = TestLoop.Create(tools: new ITool[] { tool });
+        var seen = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(seen.Add, null);
+
+        port.Faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("第一回合回复")) });
+        await loop.RunAsync(new UserTrigger(new string('a', 40)), CancellationToken.None);
+
+        port.Faux.SetResponses(new[]
+        {
+            ToolCallStep(),
+            new FauxResponseStep.Response(Faux.AssistantMessage("第二回合回复")),
+            new FauxResponseStep.Response(Faux.AssistantMessage("摘要")),
+        });
+
+        var run2 = loop.RunAsync(new UserTrigger(new string('b', 40)), CancellationToken.None);
+        await tool.Entered.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var compact = await loop.CompactAsync(CompactionMode.Interrupt, new CompactionParameters(TargetRatio: 0.0001f), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        var run2Result = await run2.WaitAsync(TimeSpan.FromSeconds(5));
+        await DrainAsync(events);
+
+        Assert.Equal(RunStatus.Aborted, run2Result.Status);
+        Assert.Equal(CompactionStatus.Completed, compact.Status);
+
+        var abortedRunEnded = seen.FindIndex(e => e.Kind == AgentSessionEventKind.RunEnded
+            && e.Payload is RunResult result && result.Status == RunStatus.Aborted);
+        Assert.True(abortedRunEnded >= 0, "缺少 Aborted 的 RunEnded 事件");
+        var compactionStarted = seen.FindIndex(e => e.Kind == AgentSessionEventKind.CompactionStarted);
+        Assert.True(compactionStarted > abortedRunEnded, "CompactionStarted 必须晚于被中止 turn 的 RunEnded");
+        var started = Assert.IsType<CompactionStartedPayload>(seen[compactionStarted].Payload);
+        Assert.Equal(CompactionMode.Interrupt, started.Reason);
+    }
+
+    [Fact]
+    public async Task AbortCompactionAsync_cancels_a_gated_summary()
+    {
+        var (loop, port, events, facts) = TestLoop.Create();
+        PrimeWindow(loop);   // 夹具修正：预算 = ContextWindow × TargetRatio（未跑过 run 时窗口为 0）
+        var seen = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(seen.Add, null);
+        await SeedAsync(facts);
+        port.Faux.SetResponses(new[] { GatedSummary() });
+
+        var compactTask = loop.CompactAsync(CompactionMode.AfterRun, new CompactionParameters(TargetRatio: 0.0001f), CancellationToken.None);
+        await WaitUntilAsync(() => loop.State.Status.IsCompacting);
+
+        await loop.AbortCompactionAsync();
+        var r = await compactTask.WaitAsync(TimeSpan.FromSeconds(5));
+        await DrainAsync(events);
+
+        Assert.Equal(CompactionStatus.Cancelled, r.Status);
+        Assert.DoesNotContain(facts.Index.Path, e => e is CompactionEntry);
+        Assert.Contains(seen, e => e.Kind == AgentSessionEventKind.CompactionEnded
+            && e.Payload is CompactionResult ended && ended.Status == CompactionStatus.Cancelled);
+        Assert.False(loop.State.Status.IsCompacting);
+    }
+
+    [Fact]
+    public async Task AbortCompactionAsync_cancels_a_compaction_waiting_for_the_gate()
+    {
+        var tool = new BlockingTool();
+        var (loop, port, events, facts) = TestLoop.Create(tools: new ITool[] { tool });
+        var seen = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(seen.Add, null);
+
+        port.Faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("第一回合回复")) });
+        await loop.RunAsync(new UserTrigger(new string('a', 40)), CancellationToken.None);
+
+        port.Faux.SetResponses(new[]
+        {
+            ToolCallStep(),
+            new FauxResponseStep.Response(Faux.AssistantMessage("第二回合回复")),
+        });
+
+        var run2 = loop.RunAsync(new UserTrigger(new string('b', 40)), CancellationToken.None);
+        await tool.Entered.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var compactTask = loop.CompactAsync(CompactionMode.AfterRun, new CompactionParameters(TargetRatio: 0.0001f), CancellationToken.None);
+        Assert.False(compactTask.IsCompleted);
+        await loop.AbortCompactionAsync();
+        var r = await compactTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(CompactionStatus.Cancelled, r.Status);
+
+        tool.Release();
+        var run2Result = await run2.WaitAsync(TimeSpan.FromSeconds(5));
+        await DrainAsync(events);
+
+        Assert.Equal(RunStatus.Completed, run2Result.Status);
+        Assert.DoesNotContain(seen, e => e.Kind == AgentSessionEventKind.CompactionStarted);
+        Assert.DoesNotContain(facts.Index.Path, e => e is CompactionEntry);
+    }
+
+    [Fact]
+    public async Task Summary_failure_three_way_lands_in_Failed()
+    {
+        async Task<(CompactionResult Result, SessionFacts Facts)> CompactWithAsync(FauxResponseStep step)
+        {
+            var (loop, port, _, facts) = TestLoop.Create();
+            PrimeWindow(loop);   // 夹具修正：预算 = ContextWindow × TargetRatio（未跑过 run 时窗口为 0）
+            await SeedAsync(facts);
+            port.Faux.SetResponses(new[] { step });
+            var result = await loop.CompactAsync(CompactionMode.AfterRun, new CompactionParameters(TargetRatio: 0.0001f), CancellationToken.None);
+            return (result, facts);
+        }
+
+        var error = await CompactWithAsync(new FauxResponseStep.Response(
+            Faux.AssistantMessage("", StopReason.Error, errorMessage: "boom")));
+        Assert.Equal(CompactionStatus.Failed, error.Result.Status);
+        Assert.Contains("boom", error.Result.ErrorMessage!);
+        Assert.Null(error.Result.SummaryEntryId);
+        Assert.DoesNotContain(error.Facts.Index.Path, e => e is CompactionEntry);
+
+        var truncated = await CompactWithAsync(new FauxResponseStep.Response(
+            Faux.AssistantMessage("x", StopReason.Length)));
+        Assert.Equal(CompactionStatus.Failed, truncated.Result.Status);
+        Assert.Contains("截断", truncated.Result.ErrorMessage!);
+        Assert.Null(truncated.Result.SummaryEntryId);
+        Assert.DoesNotContain(truncated.Facts.Index.Path, e => e is CompactionEntry);
+
+        var toolUse = await CompactWithAsync(new FauxResponseStep.Response(Faux.AssistantMessage(
+            new ContentBlock[] { Faux.Text("x"), Faux.ToolCall("echo", new JsonObject(), "c1") },
+            StopReason.ToolUse)));
+        Assert.Equal(CompactionStatus.Failed, toolUse.Result.Status);
+        Assert.Contains("工具调用", toolUse.Result.ErrorMessage!);
+        Assert.Null(toolUse.Result.SummaryEntryId);
+        Assert.DoesNotContain(toolUse.Facts.Index.Path, e => e is CompactionEntry);
+    }
+
+    [Fact]
+    public async Task Custom_strategy_via_loop_compactor_is_honored()
+    {
+        var (loop, _, _, facts) = TestLoop.Create();
+        await SeedAsync(facts);
+
+        var empty = new CustomStrategy(planWithWork: false);
+        loop.Compactor.SetStrategy(empty);
+        var nothing = await loop.CompactAsync(CompactionMode.AfterRun, null, CancellationToken.None);
+        Assert.Equal(CompactionStatus.NothingToCompact, nothing.Status);
+        Assert.Equal(1, empty.PlanCalls);
+        Assert.Equal(0, empty.SummarizeCalls);
+        Assert.Throws<ArgumentNullException>(() => loop.Compactor.SetStrategy(null!));
+
+        var working = new CustomStrategy(planWithWork: true);
+        loop.Compactor.SetStrategy(working);
+        var completed = await loop.CompactAsync(CompactionMode.AfterRun, null, CancellationToken.None);
+        Assert.Equal(CompactionStatus.Completed, completed.Status);
+        Assert.Equal(1, working.PlanCalls);
+        Assert.Equal(1, working.SummarizeCalls);
+        var entry = Assert.IsType<CompactionEntry>(facts.Index.Path[^1]);
+        Assert.Equal("自定义摘要", entry.Summary);
+    }
+
+    [Fact]
+    public async Task Auto_compaction_is_off_by_default_at_ninety_percent()
+    {
+        var port = SmallPort();
+        var (loop, _, events, _) = TestLoop.Create(systemPrompt: "", models: port);
+        var seen = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(seen.Add, null);
+        port.Faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("abcde")) });
+
+        var result = await loop.RunAsync(new UserTrigger(new string('a', 350)), CancellationToken.None);
+        await DrainAsync(events);
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        Assert.Equal(90, loop.State.Status.ContextPercent);
+        Assert.False(loop.State.Status.AutoCompactionEnabled);
+        Assert.DoesNotContain(seen, e => e.Kind == AgentSessionEventKind.CompactionStarted);
+    }
+
+    [Fact]
+    public async Task Auto_compaction_runs_once_at_run_end_when_enabled()
+    {
+        var port = SmallPort();
+        var (loop, _, events, _) = TestLoop.Create(systemPrompt: "", models: port);
+        var seen = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(seen.Add, null);
+        port.Faux.SetResponses(new[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage(new string('b', 100))),
+            new FauxResponseStep.Response(Faux.AssistantMessage(new string('d', 100))),
+            new FauxResponseStep.Response(Faux.AssistantMessage("摘要")),
+            new FauxResponseStep.Response(Faux.AssistantMessage("y")),
+        });
+
+        var run1 = await loop.RunAsync(new UserTrigger(new string('a', 100)), CancellationToken.None);
+        Assert.Equal(RunStatus.Completed, run1.Status);
+        Assert.Equal(50, loop.State.Status.ContextPercent);
+        Assert.False(loop.State.Status.AutoCompactionEnabled);
+
+        Assert.True(loop.SetAutoCompactionEnabled(true));
+        Assert.True(loop.State.Status.AutoCompactionEnabled);
+
+        var run2 = await loop.RunAsync(new UserTrigger(new string('c', 100)), CancellationToken.None);
+        await DrainAsync(events);
+        Assert.Equal(RunStatus.Completed, run2.Status);
+        Assert.Null(loop.State.Status.ContextTokens);
+        var started = Assert.Single(seen, e => e.Kind == AgentSessionEventKind.CompactionStarted);
+        Assert.Equal(CompactionMode.AfterRun, Assert.IsType<CompactionStartedPayload>(started.Payload).Reason);
+        var compactionStarted = seen.FindLastIndex(e => e.Kind == AgentSessionEventKind.CompactionStarted);
+        var lastRunEnded = seen.FindLastIndex(e => e.Kind == AgentSessionEventKind.RunEnded);
+        Assert.True(lastRunEnded < compactionStarted, "CompactionStarted 必须晚于 RunEnded");
+
+        var run3 = await loop.RunAsync(new UserTrigger("x"), CancellationToken.None);
+        await DrainAsync(events);
+        Assert.Equal(RunStatus.Completed, run3.Status);
+        Assert.True(loop.State.Status.ContextPercent < 85);
+        Assert.Single(seen, e => e.Kind == AgentSessionEventKind.CompactionStarted);
+    }
+
+    [Fact]
+    public async Task SetAutoCompactionEnabled_queues_while_a_run_is_in_flight()
+    {
+        var tool = new BlockingTool();
+        var (loop, port, _, _) = TestLoop.Create(tools: new ITool[] { tool });
+        port.Faux.SetResponses(new[]
+        {
+            ToolCallStep(),
+            new FauxResponseStep.Response(Faux.AssistantMessage("done")),
+        });
+
+        var run = loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        await tool.Entered.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.False(loop.State.Status.AutoCompactionEnabled);
+        Assert.True(loop.SetAutoCompactionEnabled(true));
+        Assert.False(loop.State.Status.AutoCompactionEnabled);
+
+        tool.Release();
+        var result = await run.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        Assert.True(loop.State.Status.AutoCompactionEnabled);
+    }
+
+    [Fact]
+    public async Task IsCompacting_blocks_new_prompts_and_reentry_inside_a_run_throws()
+    {
+        var (loop, port, events, facts) = TestLoop.Create();
+        PrimeWindow(loop);   // 夹具修正：预算 = ContextWindow × TargetRatio（未跑过 run 时窗口为 0）
+        var seen = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(seen.Add, null);
+        await SeedAsync(facts);
+        port.Faux.SetResponses(new[] { GatedSummary() });
+
+        var task = loop.CompactAsync(CompactionMode.AfterRun, new CompactionParameters(TargetRatio: 0.0001f), CancellationToken.None);
+        await WaitUntilAsync(() => loop.State.Status.IsCompacting);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => loop.RunAsync(new UserTrigger("x"), CancellationToken.None));
+
+        var waitIdle = loop.WaitForIdleAsync(CancellationToken.None);
+        Assert.False(waitIdle.IsCompleted);
+
+        await loop.AbortCompactionAsync();
+        var r = await task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(CompactionStatus.Cancelled, r.Status);
+
+        await waitIdle.WaitAsync(TimeSpan.FromSeconds(5));
+        await DrainAsync(events);
+        Assert.False(loop.State.Status.IsCompacting);
+        Assert.Contains(seen, e => e.Kind == AgentSessionEventKind.CompactionEnded
+            && e.Payload is CompactionResult ended && ended.Status == CompactionStatus.Cancelled);
+    }
+
+    [Fact]
+    public async Task CompactAsync_inside_a_run_throws()
+    {
+        AgentLoop? loop = null;
+        InvalidOperationException? captured = null;
+        var tool = new CallbackTool("probe", async (_, _, _) =>
+        {
+            try
+            {
+                await loop!.CompactAsync(CompactionMode.AfterRun, null, CancellationToken.None);
+                return new AgentToolResult { Content = new ContentBlock[] { new TextContent { Text = "no-throw" } } };
+            }
+            catch (InvalidOperationException ex)
+            {
+                captured = ex;
+                return new AgentToolResult { Content = new ContentBlock[] { new TextContent { Text = "threw" } } };
+            }
+        });
+        var (created, port, _, _) = TestLoop.Create(tools: new ITool[] { tool });
+        loop = created;
+        port.Faux.SetResponses(new[]
+        {
+            ToolCallStep("probe", "call-probe"),
+            new FauxResponseStep.Response(Faux.AssistantMessage("done")),
+        });
+
+        var result = await created.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        Assert.NotNull(captured);
+        Assert.Contains("不能在 run 内调 CompactAsync", captured!.Message);
     }
 }
