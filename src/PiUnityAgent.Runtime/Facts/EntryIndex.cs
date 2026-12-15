@@ -25,8 +25,9 @@ namespace PiUnityAgent.Runtime.Facts;
 
 /// <summary>会话树的内存索引：父链、leaf、尾部、名字、分叉点（spec §4.5）。<b>不碰 IO</b>。</summary>
 /// <remarks>
-/// <para><b>只有一份输入</b>：构造时给的那份 entry 列表（一次全量扫的结果）。之后只有 <see cref="Append"/> 与
-/// <see cref="AppendFresh{T}"/>（改名那条路：盖章 + 进索引一次做完）会长大它——
+/// <para><b>只有一份输入</b>：构造时给的那份 entry 列表（一次全量扫的结果）。之后只有 <see cref="Append"/>、
+/// <see cref="AppendFresh{T}"/>（改名那条路：盖章 + 进索引一次做完）与 <see cref="AppendFreshAt{T}"/>
+/// （父显式给定，同样是盖章 + 进索引一次做完）会长大它——
 /// 先更索引、后落盘是 <c>SessionFacts</c> 的顺序（spec §4.7），索引只管自己这一半。</para>
 /// <para><b>不校验父链以外的任何东西</b>：id 重复、时间倒流、kind 未知的子类都不在本阶段的约定里
 /// （文件是 append-only 的，id 由 <see cref="NewId"/> 随机发）。唯一被认真处理的是"父 id 不存在"——
@@ -36,8 +37,9 @@ namespace PiUnityAgent.Runtime.Facts;
 /// 所以自持一把锁：每个实例成员整个方法体在锁里进出，<see cref="Path"/> / <see cref="Tail"/> /
 /// <see cref="ForkPoints"/> 在锁内建好<b>新列表</b>才返回，调用方出了方法可以安全遍历。</para>
 /// <para><b>一个成员一把锁 ≠ 一次事务</b>：<see cref="Stamp{T}"/> 与 <see cref="Append"/> 是<b>两次</b>加锁，
-/// 两者之间没有原子性，别的写者可以整段插进来。<b>需要原子性的调用方用 <see cref="AppendFresh{T}"/></b>
-/// （"取 leaf → 发号 → 进索引 → 推进 leaf"一次做完）；loop 的路径不能合并，它必须先 Stamp → 落盘 → Append。</para>
+/// 两者之间没有原子性，别的写者可以整段插进来。<b>需要原子性的调用方用 <see cref="AppendFresh{T}"/> 或
+/// <see cref="AppendFreshAt{T}"/></b>（"取父 → 发号 → 进索引 → 推进 leaf"一次做完）；
+/// loop 的路径不能合并，它必须先 Stamp → 落盘 → Append。</para>
 /// <para><b>为什么 Path 不缓存</b>：缓存要在 <see cref="Append"/> 与将来的 navigate（P5.4 改 leaf）里同步失效，
 /// 两处漏一处就是"历史看起来没变"。父链一次走的成本是 O(深度)，而它的消费者（导出 / 分叉点）本来就是低频操作；
 /// 每帧读的是 <see cref="Tail"/>，那一个不碰父链。</para>
@@ -95,6 +97,25 @@ internal sealed class EntryIndex
         get { lock (_gate) return _leafId; }
     }
 
+    /// <summary>把 leaf 移到 <paramref name="leafId"/>（navigate / 投影起点；只改内存，不写盘）。</summary>
+    /// <param name="leafId">要指向的条目 id；<c>null</c> = 清空 leaf。</param>
+    /// <remarks>
+    /// <para><b>非空但不在索引里要抛</b>：把 leaf 指向一个不存在的 id 会让 <see cref="Path"/> 变成空链，
+    /// 而调用方会以为"导航成功"，UI 上就是历史突然全没了。越界在入口处炸掉比静默清空好。</para>
+    /// <para>本来就是同一个 leaf 时照常写回（幂等，不改别的字段）。</para>
+    /// </remarks>
+    /// <exception cref="ArgumentException"><paramref name="leafId"/> 非空且不在索引里。</exception>
+    internal void SetLeaf(string? leafId)
+    {
+        lock (_gate)
+        {
+            if (leafId is not null && !_byId.ContainsKey(leafId))
+                throw new ArgumentException("leaf 不在索引里：" + leafId, nameof(leafId));
+
+            _leafId = leafId;
+        }
+    }
+
     /// <summary>root→leaf 的父链，<b>跳过 <see cref="EntryKind.SessionInfo"/></b>。</summary>
     /// <remarks>
     /// <para><b>断链就停</b>：父 id 不在 <see cref="_byId"/> 里（被当孤立丢掉的那条）时，这一条之前的祖先都走不到，
@@ -106,18 +127,36 @@ internal sealed class EntryIndex
     /// </remarks>
     internal IReadOnlyList<SessionEntry> Path
     {
-        get { lock (_gate) return BuildPathLocked(); }
+        get { lock (_gate) return BuildPathLocked(_leafId); }
     }
 
-    /// <summary><see cref="Path"/> 的实现本体，<b>调用方必须已持有 <see cref="_gate"/></b>。</summary>
-    /// <remarks>单拆一个私有方法是为了让 <see cref="ForkPoints"/> 在同一把锁里复用，不必重入锁。</remarks>
-    private List<SessionEntry> BuildPathLocked()
+    /// <summary>任意节点 root→其自身的父链（跳过 <see cref="EntryKind.SessionInfo"/>），不挪 leaf。</summary>
+    /// <param name="leafId">链尾的条目 id；<c>null</c> 或不在索引里 → 空。</param>
+    /// <remarks>
+    /// <para>与 <see cref="Path"/> 同一套走法（<see cref="BuildPathLocked"/>），区别只在起点：
+    /// <see cref="Path"/> 从当前 leaf 走，本方法从调用方给的节点走（分叉预览 / 对账要看非 leaf 的那一段）。</para>
+    /// <para><b>不存在的 id 给空而不是抛</b>：这是只读查询，未知 id 与空 leaf 同义；写侧的 <see cref="SetLeaf"/>
+    /// 才需要抛（见那里）。</para>
+    /// </remarks>
+    internal IReadOnlyList<SessionEntry> PathTo(string? leafId)
     {
-        if (_leafId is null) return new List<SessionEntry>();
+        lock (_gate)
+        {
+            if (leafId is null || !_byId.ContainsKey(leafId)) return Array.Empty<SessionEntry>();
+
+            return BuildPathLocked(leafId);
+        }
+    }
+
+    /// <summary><see cref="Path"/> / <see cref="PathTo"/> 的实现本体，<b>调用方必须已持有 <see cref="_gate"/></b>。</summary>
+    /// <remarks>单拆一个私有方法是为了让 <see cref="ForkPoints"/> 在同一把锁里复用，不必重入锁。</remarks>
+    private List<SessionEntry> BuildPathLocked(string? leafId)
+    {
+        if (leafId is null) return new List<SessionEntry>();
 
         var chain = new List<SessionEntry>();
         var visited = new HashSet<string>(StringComparer.Ordinal);
-        var id = _leafId;
+        var id = leafId;
 
         while (id is not null && visited.Add(id) && _byId.TryGetValue(id, out var entry))
         {
@@ -127,6 +166,45 @@ internal sealed class EntryIndex
 
         chain.Reverse();
         return chain;
+    }
+
+    /// <summary>两个节点的最近公共祖先 id；任一方为空 / 不在索引 / 两条链不相交 → <c>null</c>。</summary>
+    /// <param name="a">第一条的 id（含自身一起找）。</param>
+    /// <param name="b">第二条的 id（含自身一起找）。</param>
+    /// <remarks>
+    /// <para><b>同一个 id</b> 直接返回它自己。否则把 <paramref name="a"/> 向上能走到的全部节点（含自身）放进
+    /// <see cref="HashSet{T}"/>，再从 <paramref name="b"/> 沿 <see cref="SessionEntry.ParentId"/> 上溯，第一个命中的就是最近公共祖先。</para>
+    /// <para><b>断链与防环</b>：父 id 不在索引里（被丢的孤立条目）或 ParentId 为 null 就停——走到这只是"这一侧没有更多祖先"，
+    /// 不是错误；<c>visited</c> 拦住手改出来的环（与 <see cref="Path"/> 同一条防护，不修复坏数据）。</para>
+    /// </remarks>
+    internal string? FindCommonAncestor(string? a, string? b)
+    {
+        if (a is null || b is null) return null;
+
+        lock (_gate)
+        {
+            if (!_byId.ContainsKey(a) || !_byId.ContainsKey(b)) return null;
+            if (string.Equals(a, b, StringComparison.Ordinal)) return a;
+
+            var ancestors = new HashSet<string>(StringComparer.Ordinal);
+            var visited = new HashSet<string>(StringComparer.Ordinal);
+            var id = a;
+            while (id is not null && visited.Add(id) && _byId.TryGetValue(id, out var entry))
+            {
+                ancestors.Add(id);
+                id = entry.ParentId;
+            }
+
+            visited.Clear();
+            id = b;
+            while (id is not null && visited.Add(id) && _byId.TryGetValue(id, out var entry))
+            {
+                if (ancestors.Contains(id)) return id;
+                id = entry.ParentId;
+            }
+
+            return null;
+        }
     }
 
     /// <summary>构造时被判定为孤立的条目数（父 id 在文件里根本不存在）；<see cref="Append"/> 不改它。</summary>
@@ -206,7 +284,7 @@ internal sealed class EntryIndex
     {
         lock (_gate)
         {
-            var path = BuildPathLocked();
+            var path = BuildPathLocked(_leafId);
             if (path.Count == 0) return Array.Empty<ForkPoint>();
 
             var conversations = 0;
@@ -289,11 +367,17 @@ internal sealed class EntryIndex
     {
         // 前提：调用方已持有 _gate（"此刻的 leaf"与 _byId 的键集合都得在一次锁里读完——
         // 键集合是 _byId 的活视图，出了锁再遍历就是在裸奔）。
+        return StampAtLocked(entry, _leafId);                                // 第一条为 null（那时还没有 leaf）
+    }
+
+    /// <summary>盖章的共同本体：父 id 由调用方给定（<c>null</c> = 根）；调用方必须持有 <see cref="_gate"/>。</summary>
+    private T StampAtLocked<T>(T entry, string? parentId) where T : SessionEntry
+    {
         SessionEntry source = entry;
         var stamped = source with
         {
             Id = NewId(_byId.Keys),
-            ParentId = _leafId,                                             // 第一条为 null（那时还没有 leaf）
+            ParentId = parentId,
             TimestampUtcTicks = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
         };
 
@@ -321,6 +405,35 @@ internal sealed class EntryIndex
         lock (_gate)
         {
             var stamped = StampLocked(entry);
+            AppendLocked(stamped);
+            return stamped;
+        }
+    }
+
+    /// <summary>盖章（父 = 显式给的 <paramref name="parentId"/>）+ 进索引 + 把 leaf 推到它身上，<b>同一把锁里做完</b>。</summary>
+    /// <typeparam name="T">调用方手里那个具体 record 类型（返回它，省一次强转）。</typeparam>
+    /// <param name="parentId">新条目的父 id；必须在索引里。</param>
+    /// <param name="entry">还没填 <c>Id</c> / <c>ParentId</c> / <c>TimestampUtcTicks</c> 的条目。</param>
+    /// <returns>盖过章、且已经在索引里的那一条（<c>ParentId == parentId</c>）。</returns>
+    /// <remarks>
+    /// <para><b>与 <see cref="AppendFresh{T}"/> 的区别只在父的来路</b>：<see cref="AppendFresh{T}"/> 的父取自"此刻的 leaf"，
+    /// 本方法的父由调用方指定（不挪 leaf 地往某个历史节点上挂，例如给旧节点起名 / 分叉操作），
+    /// 做完之后 leaf 仍推进到新条目——两件事在同一把锁里，不留缝。</para>
+    /// <para><b>父必须是索引里的条目</b>：手改出来的断链不做"先挂上等以后修"——写侧的唯一合法来源是索引本身。</para>
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="entry"/> 或 <paramref name="parentId"/> 为 <c>null</c>。</exception>
+    /// <exception cref="ArgumentException"><paramref name="parentId"/> 不在索引里。</exception>
+    internal T AppendFreshAt<T>(string parentId, T entry) where T : SessionEntry
+    {
+        if (entry is null) throw new ArgumentNullException(nameof(entry));
+        if (parentId is null) throw new ArgumentNullException(nameof(parentId));
+
+        lock (_gate)
+        {
+            if (!_byId.ContainsKey(parentId))
+                throw new ArgumentException("父条目不在索引里：" + parentId, nameof(parentId));
+
+            var stamped = StampAtLocked(entry, parentId);
             AppendLocked(stamped);
             return stamped;
         }

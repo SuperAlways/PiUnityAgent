@@ -148,8 +148,13 @@ internal sealed class SessionState
         }
     }
 
-    /// <summary>换模型三件套（spec §4.4 #12 / #13 / #21）。</summary>
-    /// <remarks>P5.4 不做解析与 clamp：传进来的就是当前生效的（解析归 P5.5）。</remarks>
+    /// <summary>换模型三件套（spec §4.4 #12 / #13 / #21）；<c>ContextWindow</c> 变了，<c>ContextPercent</c> 跟着重算。</summary>
+    /// <remarks>
+    /// <para>P5.4 不做解析与 clamp：传进来的就是当前生效的（解析归 P5.5）。</para>
+    /// <para><b>为什么这里要重算百分比</b>：<c>ContextPercent</c> 是「当前 token 数 ÷ 窗口」。
+    /// 换模型不清理上一轮量到的 <c>ContextTokens</c>（分子不变），但分母变了——不重算的话百分比会停在旧窗口的值上。
+    /// 分子为 null 或新窗口为 0 → 百分比 null。</para>
+    /// </remarks>
     internal void SetModel(string modelName, string providerName, int contextWindow)
     {
         lock (_gate)
@@ -160,7 +165,78 @@ internal sealed class SessionState
                 ModelName = modelName,
                 ProviderName = providerName,
                 ContextWindow = contextWindow,
+                ContextPercent = current.ContextTokens is int t && contextWindow > 0
+                    ? (int)((long)t * 100 / contextWindow)
+                    : (int?)null,
             });
+        }
+    }
+
+    /// <summary>换"当前上下文 token 数"并同步派生 <c>ContextPercent</c>（spec §4.4；P5.6 上下文与压缩）。</summary>
+    /// <remarks>
+    /// <para><b>百分比由本类算</b>：分子是刚量到的 <paramref name="tokens"/>，分母是快照里的 <c>ContextWindow</c>；
+    /// 窗口为 0（还没设过模型）或 <paramref name="tokens"/> 为 null（未知）→ <c>ContextPercent</c> 也是 null。
+    /// 用 <c>long</c> 乘避免大窗口下 <c>int</c> 溢出。</para>
+    /// <para><b>同值早退</b>：token 数与算出来的百分比都没变就不换引用（<c>19</c> §四：只在离散变化点换引用）。</para>
+    /// </remarks>
+    internal void SetContextTokens(int? tokens)
+    {
+        lock (_gate)
+        {
+            var current = Volatile.Read(ref _status);
+            var percent = tokens is int t && current.ContextWindow > 0
+                ? (int)((long)t * 100 / current.ContextWindow)
+                : (int?)null;
+            if (current.ContextTokens == tokens && current.ContextPercent == percent) return;
+
+            Volatile.Write(ref _status, current with
+            {
+                ContextTokens = tokens,
+                ContextPercent = percent,
+            });
+        }
+    }
+
+    /// <summary>换自动压缩开关（spec §4.4；P5.6 上下文与压缩）。</summary>
+    /// <remarks>同值早退不换引用（<c>19</c> §四）。</remarks>
+    internal void SetAutoCompactionEnabled(bool enabled)
+    {
+        lock (_gate)
+        {
+            var current = Volatile.Read(ref _status);
+            if (current.AutoCompactionEnabled == enabled) return;
+
+            Volatile.Write(ref _status, current with { AutoCompactionEnabled = enabled });
+        }
+    }
+
+    /// <summary>换"是否正在压缩"旁路标志（spec §4.4；P5.6 上下文与压缩）。</summary>
+    /// <remarks>
+    /// <para><b>旁路</b>：可与任何 <c>Phase</c> 并存，不迁阶段；但 <c>IsIdle</c> 派生读它——
+    /// 压缩期间不算空闲（<c>WaitForIdleAsync</c> 等的就是它落回 false）。</para>
+    /// <para>同值早退不换引用（<c>19</c> §四）。</para>
+    /// </remarks>
+    internal void SetIsCompacting(bool compacting)
+    {
+        lock (_gate)
+        {
+            var current = Volatile.Read(ref _status);
+            if (current.IsCompacting == compacting) return;
+
+            Volatile.Write(ref _status, current with { IsCompacting = compacting });
+        }
+    }
+
+    /// <summary>换"资源加载失败的条数"（spec §4.4；P5.6 上下文与压缩）。</summary>
+    /// <remarks>同值早退不换引用（<c>19</c> §四）。</remarks>
+    internal void SetResourceErrorCount(int count)
+    {
+        lock (_gate)
+        {
+            var current = Volatile.Read(ref _status);
+            if (current.ResourceErrorCount == count) return;
+
+            Volatile.Write(ref _status, current with { ResourceErrorCount = count });
         }
     }
 

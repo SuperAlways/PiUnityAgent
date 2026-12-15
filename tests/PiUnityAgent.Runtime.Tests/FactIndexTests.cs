@@ -75,6 +75,10 @@ public class FactIndexTests
             Message = new SystemMessage { Content = MessageContent.From("系统提示"), Timestamp = timestamp },
         };
 
+    private static MessageEntry Leaf(string id, string? parentId)
+        => new MessageEntry { Id = id, ParentId = parentId, TimestampUtcTicks = 1,
+            Message = new UserMessage { Content = MessageContent.From(id), Timestamp = 1 } };
+
     private static string[] Ids(IEnumerable<SessionEntry> entries) => entries.Select(e => e.Id).ToArray();
 
     /// <summary>按序吐出候选的 <see cref="Func{TResult}"/>：让 <c>NewId</c> 的碰撞重试可确定性地钉住。</summary>
@@ -449,5 +453,35 @@ public class FactIndexTests
             missing.Count == 0,
             "丢了 " + missing.Count + " / " + messageIds.Count + " 条消息（不在 Path 上）：" +
             string.Join(",", missing.Take(5)) + "；Path 长度 " + onPath.Count);
+    }
+
+    [Fact]
+    public void PathTo_SetLeaf_AppendFreshAt_and_FindCommonAncestor()
+    {
+        var index = new EntryIndex(new SessionEntry[] { Leaf("u1", null), Leaf("a1", "u1"), Leaf("u2", "a1") });
+
+        Assert.Equal(new[] { "u1", "a1", "u2" }, index.PathTo("u2").Select(e => e.Id));
+        Assert.Equal(new[] { "u1", "a1" }, index.PathTo("a1").Select(e => e.Id));
+        Assert.Empty(index.PathTo(null));
+        Assert.Empty(index.PathTo("nope"));
+
+        Assert.Equal("a1", index.FindCommonAncestor("u2", "a1"));   // a1 是 u2 的祖先 → 公共祖先 = a1
+        Assert.Equal("a1", index.FindCommonAncestor("a1", "a1"));
+        Assert.Null(index.FindCommonAncestor("u2", null));
+        Assert.Null(index.FindCommonAncestor(null, null));
+
+        index.SetLeaf("u1");
+        Assert.Equal("u1", index.LeafId);
+        Assert.Throws<ArgumentException>(() => index.SetLeaf("nope"));
+        index.SetLeaf(null);
+        Assert.Null(index.LeafId);
+
+        var added = index.AppendFreshAt("a1", new LabelEntry { TargetId = "a1", Label = "名字" });
+        Assert.Matches("^[0-9a-f]{8}$", added.Id);
+        Assert.Equal("a1", added.ParentId);
+        Assert.Equal(added.Id, index.LeafId);
+        Assert.Equal(new[] { "u1", "a1", added.Id }, index.PathTo(added.Id).Select(e => e.Id));
+        Assert.Throws<ArgumentNullException>(() => index.AppendFreshAt(null!, new LabelEntry { Label = "x" }));
+        Assert.Throws<ArgumentException>(() => index.AppendFreshAt("nope", new LabelEntry { Label = "x" }));
     }
 }

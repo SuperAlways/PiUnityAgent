@@ -376,6 +376,55 @@ public sealed class SessionStateTests
         Assert.Equal(policy, status.QueuePolicy);
     }
 
+    [Fact]
+    public void Context_tokens_setter_derives_percent_and_model_change_recomputes_it()
+    {
+        var state = new SessionState("k", new EventDispatcher("k"));
+        state.SetModel("m1", "p", 1000);
+        state.SetContextTokens(250);
+        Assert.Equal(250, state.Status.ContextTokens);
+        Assert.Equal(25, state.Status.ContextPercent);
+
+        state.SetModel("m2", "p", 2000);
+        // brief 此处写 500，与同行的"不变"注释、以及下一行 250*100/2000=12 的分子（250）矛盾：
+        // SetModel 只重算 ContextPercent、不碰 ContextTokens，按契约取 250（task-5-report §五 记录）。
+        Assert.Equal(250, state.Status.ContextTokens);   // 不变
+        Assert.Equal(12, state.Status.ContextPercent);   // 250*100/2000 = 12
+
+        state.SetContextTokens(null);
+        Assert.Null(state.Status.ContextTokens);
+        Assert.Null(state.Status.ContextPercent);
+
+        var noWindow = new SessionState("k", new EventDispatcher("k"));
+        noWindow.SetContextTokens(10);
+        Assert.Equal(10, noWindow.Status.ContextTokens);
+        Assert.Null(noWindow.Status.ContextPercent);      // window == 0 → null
+
+        var same = state.Status;
+        state.SetContextTokens(null);                     // 同值早退
+        Assert.Same(same, state.Status);
+    }
+
+    [Fact]
+    public void Auto_compaction_is_compacting_and_resource_error_count_setters_replace_the_snapshot()
+    {
+        var state = new SessionState("k", new EventDispatcher("k"));
+        Assert.False(state.Status.AutoCompactionEnabled);
+        Assert.True(state.Status.IsIdle);
+
+        state.SetAutoCompactionEnabled(true);
+        Assert.True(state.Status.AutoCompactionEnabled);
+
+        state.SetIsCompacting(true);
+        Assert.True(state.Status.IsCompacting);
+        Assert.False(state.Status.IsIdle);                // IsIdle 派生读 IsCompacting
+        state.SetIsCompacting(false);
+        Assert.True(state.Status.IsIdle);
+
+        state.SetResourceErrorCount(3);
+        Assert.Equal(3, state.Status.ResourceErrorCount);
+    }
+
     private static (SessionState State, EventDispatcher Events) NewState()
     {
         var events = new EventDispatcher(Key);
