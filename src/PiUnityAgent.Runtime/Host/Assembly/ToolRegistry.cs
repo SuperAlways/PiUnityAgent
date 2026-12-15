@@ -147,6 +147,26 @@ internal sealed class ToolRegistry : IDisposable
     /// <summary>全注册表的适配器快照（注册序）：<see cref="RunToolAsync"/> 与嵌套调用的解析范围 = 全注册表。</summary>
     internal IReadOnlyList<AgentTool> AllAgentTools => _allAgentTools;
 
+    /// <summary>这个工具是不是累加型副作用（<see cref="SideEffectKind.Accumulative"/>）：扫<b>全注册表</b>，不只看 active。</summary>
+    /// <param name="toolName">工具名；<c>null</c> / 空串 / 未注册 → <c>false</c>。</param>
+    /// <remarks>
+    /// <para><b>全注册表而非 active</b>：调用方问的是"这个名字的工具本身会不会往世界里累加东西"（给 Guard / 确认策略用），
+    /// 与这一轮激活了哪些工具无关；激活集一变就查不到会漏掉刚被停用的那一个。</para>
+    /// <para><b>线性扫</b>：与 <see cref="Contains"/> 同口径（工具数是个位数～几十，不开字典）。同名项在构造合并后唯一。</para>
+    /// </remarks>
+    internal bool IsAccumulative(string toolName)
+    {
+        if (toolName is null) return false;
+
+        foreach (var entry in _entries)
+        {
+            if (string.Equals(entry.Tool.Name, toolName, StringComparison.Ordinal))
+                return entry.Tool.SideEffect == SideEffectKind.Accumulative;
+        }
+
+        return false;
+    }
+
     /// <summary>改这一轮的工具集（传工具名）；返回实际生效的集合（未注册的名字被忽略并产一条 diagnostic）。</summary>
     /// <param name="names">期望激活的工具名；顺序与重复都不影响结果（生效集按注册序输出）。</param>
     /// <returns>实际生效的工具名（去重、按注册序）。</returns>

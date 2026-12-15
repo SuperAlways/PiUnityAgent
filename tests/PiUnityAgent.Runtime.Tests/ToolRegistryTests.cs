@@ -21,7 +21,7 @@ file sealed class NamedTool : ITool
     public string Name { get; }
     public string Description { get; }
     public JsonObject Parameters { get; } = new JsonObject { ["type"] = "object" };
-    public SideEffectKind SideEffect => SideEffectKind.Idempotent;
+    public SideEffectKind SideEffect { get; init; } = SideEffectKind.Idempotent;
     public ToolExecutionMode ExecutionMode { get; }
 
     public JsonNode? PrepareArguments(JsonObject raw) => null;
@@ -103,5 +103,19 @@ public sealed class ToolRegistryTests
         var (dupRegistry, _, _) = NewRegistry(user: new ITool[] { new NamedTool("d", "first"), new NamedTool("d", "second") });
         Assert.Single(dupRegistry.Active);
         Assert.Equal("second", dupRegistry.Active[0].Description);
+    }
+
+    [Fact]
+    public void IsAccumulative_checks_the_whole_registry_not_only_active()
+    {
+        var acc = new NamedTool("give") { SideEffect = SideEffectKind.Accumulative };
+        var idem = new NamedTool("read");
+        var (registry, _, _) = NewRegistry(user: new ITool[] { acc, idem });
+        registry.SetActiveTools(new[] { "read" });    // acc 不在 active 集里
+
+        Assert.True(registry.IsAccumulative("give"));
+        Assert.False(registry.IsAccumulative("read"));
+        Assert.False(registry.IsAccumulative("unknown"));
+        Assert.False(registry.IsAccumulative(null!));
     }
 }

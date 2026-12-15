@@ -954,4 +954,26 @@ public sealed class ModelControlTests
         Assert.Equal("p", modelEntry.Provider);
         Assert.Equal("b", modelEntry.ModelId);
     }
+
+    [Fact]
+    public void ResolveCurrentModel_and_SyncBranch_keep_or_replace_the_branch_model()
+    {
+        var faux = new FauxProvider();
+        var port = new FauxModelPort(faux);
+        var facts = SessionFacts.Create(null, "w", "k", null);
+        var events = new EventDispatcher("k");
+        var state = new SessionState("k", events);
+        var options = new AgentSessionOptions("k", "sys", Array.Empty<ITool>());
+        var controller = new ModelController(facts, state, events, options, port);
+
+        Assert.Equal(Faux.DefaultModelId, controller.ResolveCurrentModel()!.Id);   // _current null → Resolve(null)
+
+        controller.SyncBranch(ThinkingLevel.High, new ModelRef("faux", "faux-1"));
+        Assert.Equal(ThinkingLevel.High, controller.EffectiveThinking);
+        Assert.Equal("faux-1", controller.ResolveCurrentModel()!.Id);
+
+        controller.SyncBranch(ThinkingLevel.Low, null);        // null 保留原值
+        Assert.Equal(ThinkingLevel.Low, controller.EffectiveThinking);
+        Assert.Equal("faux-1", controller.ResolveCurrentModel()!.Id);
+    }
 }

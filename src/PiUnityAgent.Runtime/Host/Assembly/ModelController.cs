@@ -99,6 +99,39 @@ internal sealed class ModelController
         }
     }
 
+    /// <summary>解析当前模型：锁内取 <c>_current ?? _options.Model?.Default</c>，再交给端口 <c>Resolve</c>（没有端口 → <c>null</c>）。</summary>
+    /// <returns>可跑的 <see cref="Model"/>；解析不出或没有端口时为 <c>null</c>。</returns>
+    /// <remarks>
+    /// <para><b>与私有 <see cref="ResolveCurrent"/> 的区别</b>：新会话还没有 <c>_current</c>（没写过 <c>model_change</c>、
+    /// 也还没跑过第一轮 ④）时，这里退回 <c>options.Model?.Default</c>——即"玩家什么都没选时该跑哪个模型"；
+    /// 并以 <c>preferred == null</c> 调端口（由端口决定默认模型）。<see cref="ResolveCurrent"/> 只认已写回的 <c>_current</c>。</para>
+    /// <para>锁内只读字段，<c>Resolve</c> 在锁外调（不把外部实现拉进本类的锁）。</para>
+    /// </remarks>
+    internal Model? ResolveCurrentModel()
+    {
+        ModelRef? preferred;
+        lock (_lock) preferred = _current ?? _options.Model?.Default;
+
+        return _models?.Resolve(preferred);
+    }
+
+    /// <summary>按分支扫描结果同步档位与模型：档位恒更新，<paramref name="model"/> 为 <c>null</c> 时<b>保留</b>原 <c>_current</c>。</summary>
+    /// <param name="thinking">分支上最近一次有效档位（或 <c>options.ThinkingLevel</c>）。</param>
+    /// <param name="model">分支上最近一次模型线索；<c>null</c> = 无线索（不覆盖当前模型）。</param>
+    /// <remarks>
+    /// <para><b>不记账、不发事件、不改 Status</b>：只同步本类的两个状态字段（与 <see cref="SyncResolved"/> 同款，
+    /// 供导航 / 恢复后把控制面拉回分支真实值）。</para>
+    /// <para><b><c>null</c> 保留原值</b>（plan 裁决 R6）：无模型线索的分支不该把"刚解析出的模型"清掉。</para>
+    /// </remarks>
+    internal void SyncBranch(ThinkingLevel thinking, ModelRef? model)
+    {
+        lock (_lock)
+        {
+            _thinking = thinking;
+            if (model is not null) _current = model;
+        }
+    }
+
     /// <summary>空闲路径：校验 → 应用（改 <c>_current</c> / 写 <c>model_change</c> / 改 <c>Status</c> / 发事件 / clamp 档位）。</summary>
     /// <param name="model">目标模型。</param>
     /// <remarks>

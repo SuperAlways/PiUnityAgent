@@ -23,8 +23,9 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 //  ② **首写顺序不可换**：header → _pendingSetup（按加入顺序）→ 触发落盘的那条（spec §4.2 的 ②③④）。
 //     换顺序会让 parentId 指向后面才写的节点，读回时那条链被判孤立。
 //  ③ **写失败的那条不进索引**（§4.2 末）：否则内存里有一条 parentId 指向"文件里不存在"的节点，
-//     之后每次 append 都继承这个断链。反过来"索引先更新、落盘后到"只用在同步追加（AppendSync，含 SetSessionName）上——
-//     那条路没有 await 可用，所以失败**不回退**索引，只记诊断（§7.7）。
+//     之后每次 append 都继承这个断链。反过来"索引先更新、落盘后到"只用在同步追加（AppendSync，含 SetSessionName）
+//     与显式父追加（AppendWithParentSync / AppendWithParentAsync，P5.6：AppendFreshAt 一次加锁做完）上——
+//     那两条路失败**不回退**索引，只记诊断（§7.7）。
 //  ④ **方法体里不许 .GetAwaiter().GetResult()**（反目标 §2.3 第三条）：AppendSync / SetSessionName 只入队，不阻塞等 IO。
 //  ⑤ **诊断不带正文**：行内容可能是玩家对话，而诊断包是给作者看的。只留行号 + 异常类型 + 条目类型。
 //  ⑥ **Dispose 不 await 任何东西**：flush 是 FlushAsync 的事（spec §5 表第 5 行）。
@@ -343,6 +344,106 @@ internal sealed class SessionFacts : IDisposable
         // 那条消息的 parentId 与这次追加相同、却排在它之后，于是从 leaf 往回走的父链上再也没有它。
         // 它已经落盘，重载后 BuildIndex 给的是同一条链，永久掉出投影（D-282 的并发版，review I1）。
         var stamped = _index.AppendFresh(entry);   // 立刻可见
+        var store = _store;
+        if (store is null || !_headerWritten)
+        {
+            lock (_gate) _pendingSetup.Add(stamped);
+            return stamped;
+        }
+
+        Task write;
+        lock (_gate)
+        {
+            write = WriteQueuedAsync(store, stamped);
+            _pendingWrites.Add(write);      // 登记先于启动：与创建同锁（spec §4.15）
+        }
+
+        return stamped;
+    }
+
+    /// <summary>按<b>显式父</b>追加一条会话条目：索引立刻可见（并推进 leaf），落盘走与 <see cref="AppendAsync"/> 相同的写门管线。</summary>
+    /// <param name="parentId">新条目的父 id；<b>必须在索引里</b>（否则抛 <see cref="ArgumentException"/>，先于任何写盘）。</param>
+    /// <param name="entry">还没填 <c>Id</c> / <c>ParentId</c> / <c>TimestampUtcTicks</c> 的条目（本方法负责 Stamp）。</param>
+    /// <param name="ct">取消。只在写盘那一段生效；已经进索引的条目不撤回。</param>
+    /// <returns><b>盖过章、且已经在索引里的那一条</b>（<c>ParentId == parentId</c>）——调用方要用 id 才能引用它。</returns>
+    /// <remarks>
+    /// <para><b>与 <see cref="AppendAsync"/> 的区别只有两处</b>：① 父由调用方显式给出，盖章 + 进索引 + 推进 leaf
+    /// 由 <see cref="EntryIndex.AppendFreshAt{T}"/> 在<b>一次加锁</b>里做完（<see cref="AppendAsync"/> 是"Stamp → 落盘成功 →
+    /// Append"）；② 因此索引<b>先于落盘</b>可见，写失败不回退索引，只记 <see cref="AddWriteFailure"/> 那条诊断（§7.7）。</para>
+    /// <para><b>写路径完全共用</b>：没有 store、或文件未建且不是对话时只进 <see cref="_pendingSetup"/>（不建空文件）；
+    /// 否则 <see cref="WriteSetupFirstAsync"/> → <see cref="AwaitPendingWritesAsync"/> → <see cref="_writeGate"/> →
+    /// <see cref="ISessionStore.AppendAsync"/>。拿门顺序与死锁口径同 <see cref="AppendAsync"/>（写门必须在等完排队写之后拿）。</para>
+    /// <para><b>方法体里不许 <c>.GetAwaiter().GetResult()</c></b>（规则 ④）：这里是真异步，落盘失败原样抛给调用方。</para>
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="entry"/> 或 <paramref name="parentId"/> 为 <c>null</c>。</exception>
+    /// <exception cref="ArgumentException"><paramref name="parentId"/> 不在索引里。</exception>
+    internal async Task<SessionEntry> AppendWithParentAsync(string parentId, SessionEntry entry, CancellationToken ct)
+    {
+        if (entry is null) throw new ArgumentNullException(nameof(entry));
+        ct.ThrowIfCancellationRequested();
+
+        // 父不存在在 AppendFreshAt 里就抛（先于任何写盘）；成功则盖章 + 进索引 + 推 leaf 一次做完。
+        var stamped = _index.AppendFreshAt(parentId, entry);
+        var store = _store;
+
+        if (store is null)
+        {
+            lock (_gate) _pendingSetup.Add(stamped);
+            return stamped;
+        }
+
+        // 懒创建期里的非对话条目：只排队（G6：没有对话就不建文件）。
+        if (!_headerWritten && !EntryIndex.IsConversation(stamped))
+        {
+            lock (_gate) _pendingSetup.Add(stamped);
+            return stamped;
+        }
+
+        try
+        {
+            await WriteSetupFirstAsync(ct).ConfigureAwait(false);   // header → _pendingSetup（顺序不可换）
+            await AwaitPendingWritesAsync().ConfigureAwait(false);   // 排队里的写先落地：文件顺序 = 链顺序
+
+            // 写门必须在 AwaitPendingWritesAsync **之后**拿：排队写自己也要拿门，先拿门再等就是死锁（spec §4.15）。
+            await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                await store.AppendAsync(stamped, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _writeGate.Release();
+            }
+        }
+        catch (Exception ex) when (!(ex is OperationCanceledException))
+        {
+            AddWriteFailure(stamped, ex);
+            throw;
+        }
+
+        return stamped;
+    }
+
+    /// <summary>按<b>显式父</b>同步追加：<b>立刻进索引</b>（盖章 + 进索引 + 推 leaf 一次加锁），写盘排进队列（<b>不等 IO</b>）。</summary>
+    /// <param name="parentId">新条目的父 id；<b>必须在索引里</b>（否则抛 <see cref="ArgumentException"/>）。</param>
+    /// <param name="entry">还没填 <c>Id</c> / <c>ParentId</c> / <c>TimestampUtcTicks</c> 的条目（本方法负责 Stamp）。</param>
+    /// <returns><b>盖过章、且已经在索引里的那一条</b>（<c>ParentId == parentId</c>）。</returns>
+    /// <remarks>
+    /// <para><b>形状同 <see cref="AppendSync"/></b>，只把 <see cref="EntryIndex.AppendFresh{T}"/>（父 = 当时的 leaf）换成
+    /// <see cref="EntryIndex.AppendFreshAt{T}"/>（父 = <paramref name="parentId"/>）：父链不再是"接在 leaf 后面"，
+    /// 但 leaf 仍推进到新条目（导航落盘 / 给历史节点起名的场景）。</para>
+    /// <para><b>懒创建口径同 <see cref="AppendSync"/></b>：没有 store 或 <c>!_headerWritten</c> 时只进
+    /// <see cref="_pendingSetup"/>（G6），等首条对话一起写；否则在 <see cref="_gate"/> 内登记 <see cref="WriteQueuedAsync"/>
+    /// 的写（登记先于启动，spec §4.15）。失败不回退索引，只记诊断（§7.7）。</para>
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="entry"/> 或 <paramref name="parentId"/> 为 <c>null</c>。</exception>
+    /// <exception cref="ArgumentException"><paramref name="parentId"/> 不在索引里。</exception>
+    internal SessionEntry AppendWithParentSync(string parentId, SessionEntry entry)
+    {
+        if (entry is null) throw new ArgumentNullException(nameof(entry));
+
+        // 与 AppendSync 同理：盖章 + 进索引必须一次做完（AppendFreshAt），中间不留缝。
+        var stamped = _index.AppendFreshAt(parentId, entry);   // 立刻可见
         var store = _store;
         if (store is null || !_headerWritten)
         {

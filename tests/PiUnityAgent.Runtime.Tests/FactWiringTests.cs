@@ -1036,4 +1036,41 @@ public class FactWiringTests
 
         public Task DeleteAsync(CancellationToken ct) => throw new NotSupportedException();
     }
+
+    [Fact]
+    public async Task AppendWithParent_async_writes_under_the_given_parent_and_moves_leaf()
+    {
+        var files = new MemoryFileStore();
+        var store = new JsonlSessionStore(files, "World_w1/sessions/k.jsonl");
+        var facts = SessionFacts.Create(store, "w1", "k", files);
+        var u1 = await facts.AppendAsync(new MessageEntry { Id = "u1", Message = new UserMessage { Content = MessageContent.From("一"), Timestamp = 1 } }, CancellationToken.None);
+        await facts.AppendAsync(new MessageEntry { Id = "a1", Message = new UserMessage { Content = MessageContent.From("二"), Timestamp = 2 } }, CancellationToken.None);
+
+        var branch = await facts.AppendWithParentAsync(u1.Id, new BranchSummaryEntry { FromId = u1.Id, Summary = "支线" }, CancellationToken.None);
+
+        Assert.Equal(u1.Id, branch.ParentId);
+        Assert.Equal(branch.Id, facts.Index.LeafId);
+        Assert.Equal(new[] { u1.Id, branch.Id }, facts.Index.Path.Select(e => e.Id));
+        await facts.FlushAsync(CancellationToken.None);
+        var all = await store.ReadAllAsync(CancellationToken.None);
+        Assert.Contains(all, e => e is BranchSummaryEntry b && b.Id == branch.Id && b.ParentId == u1.Id);
+        Assert.Throws<ArgumentNullException>(() => facts.AppendWithParentSync(null!, new LabelEntry { Label = "x" }));
+        Assert.Throws<ArgumentException>(() => facts.AppendWithParentSync("missing", new LabelEntry { Label = "x" }));
+    }
+
+    [Fact]
+    public async Task AppendWithParent_sync_is_visible_immediately_and_written_on_flush()
+    {
+        var files = new MemoryFileStore();
+        var store = new JsonlSessionStore(files, "World_w1/sessions/k.jsonl");
+        var facts = SessionFacts.Create(store, "w1", "k", files);
+        var u1 = await facts.AppendAsync(new MessageEntry { Message = new UserMessage { Content = MessageContent.From("一"), Timestamp = 1 } }, CancellationToken.None);
+
+        var label = facts.AppendWithParentSync(u1.Id, new LabelEntry { TargetId = u1.Id, Label = "名字" });
+        Assert.Equal(u1.Id, label.ParentId);
+        Assert.Equal(label.Id, facts.Index.LeafId);
+        await facts.FlushAsync(CancellationToken.None);
+        var all = await store.ReadAllAsync(CancellationToken.None);
+        Assert.Contains(all, e => e is LabelEntry l && l.Id == label.Id && l.ParentId == u1.Id);
+    }
 }
