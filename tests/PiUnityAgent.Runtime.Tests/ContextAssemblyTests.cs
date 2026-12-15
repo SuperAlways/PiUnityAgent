@@ -543,3 +543,85 @@ public sealed class SessionResourceCatalogTests
         Assert.Equal(new[] { "beta" }, (await sB.GetResourceCatalogAsync(default)).Skills.Select(s => s.Name));
     }
 }
+
+public sealed class ExtensionCatalogCompositionTests
+{
+    private static ContextAssembler New(IResourceSource? resources = null)
+        => new(SessionFacts.Create(null, "w", "k", null), resources);
+
+    [Fact]
+    public async Task Without_contribution_the_three_columns_stay_empty()
+    {
+        using var asm = New();
+        var catalog = await asm.GetCatalogAsync(CancellationToken.None);
+        Assert.Empty(catalog.Prompts);
+        Assert.Empty(catalog.Commands);
+        Assert.Empty(catalog.Extensions);
+        Assert.Empty(catalog.Diagnostics);
+    }
+
+    [Fact]
+    public async Task Contribution_fills_three_columns_merges_and_sorts_diagnostics_and_invalidates_on_change()
+    {
+        using var asm = New();
+        var prompts = new[] { new ResourceItem("本命", "甲", "prompts/a.md", true) };
+        var commands = new[]
+        {
+            new CommandInfo("存档", "立刻存档", null, false),
+            new CommandInfo("本命", "甲", "<x>", true),
+        };
+        var extensions = new[] { new ExtensionInfo("MyMod", "1.2.3", 1) };
+        var diagnostics = new[]
+        {
+            new ResourceDiagnostic("b", "m2", DiagnosticSeverity.Warning),
+            new ResourceDiagnostic("a", "m1", DiagnosticSeverity.Warning),
+            new ResourceDiagnostic("a", "m0", DiagnosticSeverity.Warning),
+        };
+        asm.AttachExtensionCatalog(() => new ExtensionCatalogContribution(prompts, commands, extensions, diagnostics));
+
+        var cat1 = await asm.GetCatalogAsync(CancellationToken.None);
+        Assert.Same(cat1, await asm.GetCatalogAsync(CancellationToken.None));     // 缓存同一引用
+        Assert.Same(prompts[0], Assert.Single(cat1.Prompts));
+        Assert.Equal(new[] { "存档", "本命" }, cat1.Commands.Select(c => c.Name));
+        Assert.False(cat1.Commands[0].IsExpand);
+        Assert.True(cat1.Commands[1].IsExpand);
+        Assert.Same(extensions[0], Assert.Single(cat1.Extensions));
+        Assert.Equal(new[] { ("a", "m0"), ("a", "m1"), ("b", "m2") },
+            cat1.Diagnostics.Select(d => (d.SourcePath, d.Message)));
+
+        // 换贡献 → InvalidateCatalog → 新引用
+        var prompts2 = new[] { new ResourceItem("新", "乙", "prompts/b.md", true) };
+        asm.AttachExtensionCatalog(() => new ExtensionCatalogContribution(prompts2, commands, extensions, diagnostics));
+        var cat2 = await asm.GetCatalogAsync(CancellationToken.None);
+        Assert.NotSame(cat1, cat2);
+        Assert.Equal("新", Assert.Single(cat2.Prompts).Name);
+    }
+
+    [Fact]
+    public void RestoreSections_swaps_the_whole_list_back()
+    {
+        using var asm = New();
+        var s1 = new NamedSection("a", 10, "A");
+        var s2 = new NamedSection("b", 20, "B");
+        var s3 = new NamedSection("c", 30, "C");
+        asm.AddSection(s1);
+        asm.AddSection(s2);
+        var snapshot = asm.Sections;
+        asm.AddSection(s3);
+        Assert.Equal(new[] { "a", "b", "c" }, asm.Sections.Select(s => s.Name));
+
+        asm.RestoreSections(snapshot);
+        Assert.Equal(new[] { "a", "b" }, asm.Sections.Select(s => s.Name));
+        Assert.Throws<ArgumentNullException>(() => asm.RestoreSections(null!));
+    }
+
+    private sealed class NamedSection : IContextSection
+    {
+        internal NamedSection(string name, int order, string text) { Name = name; Order = order; _text = text; }
+        private readonly string _text;
+        public string Name { get; }
+        public int Order { get; }
+        public bool IsEnabled => true;
+        public string Build(IContextSectionContext ctx) => _text;
+    }
+}

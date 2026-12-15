@@ -18,6 +18,9 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 /// 四段 system prompt 拼装（<c>[persona]</c> / <c>[lore]</c> / <c>[skills]</c> / <c>[scene]</c>）与按窗口配额截断。</para>
 /// <para><b>依赖方向</b>：它依赖 <see cref="SessionFacts"/>（先有事实，才谈投影），
 /// 与 <c>18</c> §二 的依赖链 <c>Session ──→ Context</c> 一致。</para>
+/// <para><b>P5.7</b>：目录合成——<see cref="EnsureCatalog"/> 在扫盘结果之上叠加可选的
+/// <see cref="ExtensionCatalogContribution"/>（提示词 / 命令 / 扩展三栏与扩展诊断，由扩展注册表回调给出），
+/// 诊断合并后按 <c>(SourcePath, Message)</c> Ordinal 排序；无贡献回调时扫描结果原样返回。</para>
 /// <para><b>resources 可为 null</b>：<c>null</c> = 只有人设、无世界书与技能（<see cref="AgentSessionOptions.Resources"/> 的口径）。</para>
 /// </remarks>
 internal sealed class ContextAssembler : IDisposable
@@ -40,6 +43,7 @@ internal sealed class ContextAssembler : IDisposable
     private readonly List<IContextSection> _sections = new List<IContextSection>();
 
     private ResourceScanResult? _scan;
+    private Func<ExtensionCatalogContribution>? _extensionCatalog;
     private SessionFacts? _facts;
     private IResourceSource? _resources;
     private bool _disposed;
@@ -96,6 +100,33 @@ internal sealed class ContextAssembler : IDisposable
     internal void InvalidateCatalog()
     {
         lock (_catalogGate) _scan = null;
+    }
+
+    /// <summary>换掉目录贡献回调并清缓存；<c>null</c> = 摘掉贡献（回到只扫盘的裸目录）。</summary>
+    /// <param name="contribution">目录贡献回调（由扩展注册表按需构造 <see cref="ExtensionCatalogContribution"/>）；<c>null</c> 表示无贡献。</param>
+    /// <remarks>在 <c>_catalogGate</c> 内换引用并置 <c>_scan = null</c>：下一次 <see cref="GetCatalogAsync"/> 重新扫盘并重新拉贡献。</remarks>
+    internal void AttachExtensionCatalog(Func<ExtensionCatalogContribution>? contribution)
+    {
+        lock (_catalogGate)
+        {
+            _extensionCatalog = contribution;
+            _scan = null;
+        }
+    }
+
+    /// <summary>整体换回分段列表（快照恢复用）：先清空再按给定顺序填入。</summary>
+    /// <param name="sections">要恢复的分段列表（通常是先前 <see cref="Sections"/> 取到的快照）；<c>null</c> 抛 <see cref="ArgumentNullException"/>。</param>
+    /// <remarks>在 <c>_sectionsGate</c> 内 <c>Clear</c> 后 <c>AddRange</c> 拷贝元素：调用方手里的列表之后怎么改都不影响本对象。</remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="sections"/> 为 <c>null</c>。</exception>
+    internal void RestoreSections(IReadOnlyList<IContextSection> sections)
+    {
+        if (sections is null) throw new ArgumentNullException(nameof(sections));
+
+        lock (_sectionsGate)
+        {
+            _sections.Clear();
+            _sections.AddRange(sections);
+        }
     }
 
     /// <summary>拼装四段 system prompt：<c>[persona]</c> / <c>[lore]</c> / <c>[skills]</c> / <c>[scene]</c>，空段整段不出现。</summary>
@@ -182,13 +213,52 @@ internal sealed class ContextAssembler : IDisposable
         _resources = null;
     }
 
-    /// <summary>懒扫描 + 缓存：锁内 <c>_scan ??= ResourceScanner.Scan(_resources)</c>。</summary>
+    /// <summary>懒扫描 + 缓存（锁内）：扫盘结果叠加可选目录贡献后缓存；命中缓存直接返回同一引用。</summary>
+    /// <remarks>有贡献回调时在 <c>_catalogGate</c> 内调用它构造 <see cref="ExtensionCatalogContribution"/>：
+    /// 回调（扩展注册表）不反向调 <see cref="InvalidateCatalog"/>，锁序按设计固定为装配件 → 注册表。</remarks>
     private ResourceScanResult EnsureCatalog()
     {
         lock (_catalogGate)
         {
-            return _scan ??= ResourceScanner.Scan(_resources);
+            if (_scan is not null) return _scan;
+
+            var scan = ResourceScanner.Scan(_resources);
+            if (_extensionCatalog is { } contribution)
+            {
+                var c = contribution();
+                var catalog = new ResourceCatalog(
+                    scan.Catalog.Skills,
+                    scan.Catalog.Personas,
+                    scan.Catalog.WorldBooks,
+                    c.Prompts,
+                    c.Commands,
+                    c.Extensions,
+                    MergeSortedDiagnostics(scan.Catalog.Diagnostics, c.Diagnostics));
+                scan = new ResourceScanResult(catalog, scan.LoreBlocks);
+            }
+
+            _scan = scan;
+            return _scan;
         }
+    }
+
+    /// <summary>合并扫描诊断与贡献诊断：拼接后按 <c>(SourcePath, Message)</c> Ordinal 排序，返回数组。</summary>
+    private static IReadOnlyList<ResourceDiagnostic> MergeSortedDiagnostics(
+        IReadOnlyList<ResourceDiagnostic> scanned,
+        IReadOnlyList<ResourceDiagnostic> contributed)
+    {
+        var merged = new List<ResourceDiagnostic>(scanned.Count + contributed.Count);
+        merged.AddRange(scanned);
+        merged.AddRange(contributed);
+        merged.Sort(CompareDiagnostics);
+        return merged.ToArray();
+    }
+
+    /// <summary>诊断排序键：先 <see cref="ResourceDiagnostic.SourcePath"/> 后 <see cref="ResourceDiagnostic.Message"/>，逐键 <see cref="StringComparer.Ordinal"/>。</summary>
+    private static int CompareDiagnostics(ResourceDiagnostic left, ResourceDiagnostic right)
+    {
+        var byPath = StringComparer.Ordinal.Compare(left.SourcePath, right.SourcePath);
+        return byPath != 0 ? byPath : StringComparer.Ordinal.Compare(left.Message, right.Message);
     }
 
     /// <summary>窗口配额 → 字符数：<c>floor(contextWindow * ratio * 4)</c>（只在 <paramref name="contextWindow"/> &gt; 0 时调）。</summary>
@@ -309,3 +379,12 @@ internal sealed class ContextAssembler : IDisposable
         public string? CurrentSummary { get; }
     }
 }
+
+/// <summary>扩展注册表给 <see cref="ContextAssembler"/> 的目录贡献：提示词 / 命令 / 扩展三栏与扩展侧诊断。</summary>
+/// <remarks>由 <c>ExtensionRegistry.BuildCatalogContribution</c> 构造，经 <see cref="ContextAssembler.AttachExtensionCatalog"/> 注入；
+/// 扫盘提供的 <c>Skills</c> / <c>Personas</c> / <c>WorldBooks</c> 与 <c>LoreBlocks</c> 不在此列。</remarks>
+internal sealed record ExtensionCatalogContribution(
+    IReadOnlyList<ResourceItem> Prompts,
+    IReadOnlyList<CommandInfo> Commands,
+    IReadOnlyList<ExtensionInfo> Extensions,
+    IReadOnlyList<ResourceDiagnostic> Diagnostics);
