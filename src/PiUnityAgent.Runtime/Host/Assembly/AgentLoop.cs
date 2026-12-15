@@ -74,6 +74,7 @@ internal sealed class AgentLoop : IDisposable
     private ArtifactStore? _artifacts;
     private ToolResultGate? _resultGate;
     private Compactor? _compactor;
+    private BranchSummarizer? _branch;
     private volatile bool _closing;
 
     /// <summary>本次 run 的嵌套深度（spec §4.13）：<see cref="RunCoreAsync"/> 入口 +1、外层 <c>finally</c> −1。</summary>
@@ -154,6 +155,9 @@ internal sealed class AgentLoop : IDisposable
         _compactor = new Compactor(
             facts, state, events, options, models, _model,
             SnapshotSystemMessage, MeasureTokensAsync, RefreshMessagesFromPath);
+
+        // 分支摘要器（spec §4.10 / §7.11）：落点与事件仍归本类，它只收集 / 数漂移 / 调模型 / 可中止。
+        _branch = new BranchSummarizer(facts, state, events, models, _model, options, tools);
     }
 
     /// <summary>本会话的运行态：<c>Messages</c> / <c>Status</c> / <c>Partial</c>（spec §4.4）。</summary>
@@ -386,6 +390,186 @@ internal sealed class AgentLoop : IDisposable
     /// <returns>完成时压缩已停；等门的请求已以 <c>Cancelled</c> 返回。<b>不抛</b>。</returns>
     /// <exception cref="ObjectDisposedException">loop 已 <see cref="Dispose"/>。</exception>
     internal Task AbortCompactionAsync() => Compactor.AbortAsync();
+
+    /// <summary>会话树导航：挪 leaf、可选写分支摘要 / 漂移说明 / label，并重投影（spec §4.10 / §7.11；<c>AgentSession.NavigateTreeAsync</c> 的转发目标）。</summary>
+    /// <param name="targetId">目标 entry id（必须在索引里）。</param>
+    /// <param name="opts">导航选项：是否为被放弃分支写摘要、额外要求、新分支标签。</param>
+    /// <param name="ct">取消：入口检查一次；摘要生成透传（中途取消 → 返回 <c>null</c>、什么都不落、照常返回）。</param>
+    /// <remarks>
+    /// <para><b>九步顺序即契约</b>（spec §4.10）：守卫 → 持门（有 run 在跑当场抛，照 pi 不排队）→ 取目标 / 公共祖先 /
+    /// 被放弃条目 → 可选摘要（<see cref="State.SetIsCompacting"/> 包住）→ 数漂移写入 → 落点（先挪 leaf，再按需追加
+    /// <see cref="BranchSummaryEntry"/> / 漂移说明 <see cref="SystemMessage"/> / <see cref="LabelEntry"/>）→ 重投影 +
+    /// 同步状态（模型 / 档位 / <c>ContextTokens</c>）→ 最后发 <see cref="AgentSessionEventKind.Navigated"/>。</para>
+    /// <para><b>摘要失败 / 取消什么都不落</b>：<see cref="BranchSummarizer.GenerateAsync"/> 返回 <c>null</c> 时直接返回——
+    /// 不改 leaf、不写 entry、不发 <c>Navigated</c>（<see cref="AbortBranchSummaryAsync"/> 的取消也走这一支）。</para>
+    /// <para><b>落点一律显式父</b>（<see cref="SessionFacts.AppendWithParentAsync"/>）：先 <c>SetLeaf(targetId)</c>，
+    /// 其后每条追加挂在调用方指定的父上并推进 leaf（label 追加在摘要 / 漂移说明之后）。</para>
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="targetId"/> 或 <paramref name="opts"/> 为 <c>null</c>。</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="ct"/> 已取消。</exception>
+    /// <exception cref="InvalidOperationException">在 run 内调用，或当前有 run 在运行。</exception>
+    /// <exception cref="ArgumentException"><paramref name="targetId"/> 不在索引里。</exception>
+    internal async Task NavigateTreeAsync(string targetId, NavigateOptions opts, CancellationToken ct)
+    {
+        // ① 守卫（顺序固定）
+        if (targetId is null) throw new ArgumentNullException(nameof(targetId));
+        if (opts is null) throw new ArgumentNullException(nameof(opts));
+        ct.ThrowIfCancellationRequested();
+        if (_runDepth.Value > 0)
+            throw new InvalidOperationException("P5.6: 不能在 run 内调 NavigateTreeAsync");
+
+        // ② 持门：有 run 在跑当场抛（照 pi，不排队）。门在 run 手里时等它就是自锁，所以 Wait(0)。
+        if (!_gate.Wait(0))
+            throw new InvalidOperationException("P5.6: 有 run 在运行，等它结束再导航（照 pi）");
+
+        _ = EnsureIdleSignal();
+        try
+        {
+            // ③ 局部捕获（Dispose 会把字段置 null；与 RunCoreAsync 同款）
+            var facts = _facts!;
+            var options = _options!;
+            var context = _context!;
+            var tools = _tools!;
+            var models = _models;
+            var modelController = _model!;
+            var branch = _branch!;
+            var dispatcher = _dispatcher!;
+
+            var target = facts.Index.Get(targetId)
+                ?? throw new ArgumentException($"找不到目标 entry：{targetId}", nameof(targetId));
+
+            // ④ 被放弃的分支 = oldLeaf 父链上 common 之后的部分（root→leaf 正序）
+            var oldLeafId = facts.Index.LeafId;
+            var common = facts.Index.FindCommonAncestor(oldLeafId, targetId);
+            var abandoned = BranchSummarizer.Collect(facts, oldLeafId, common);
+
+            // ⑤ 可选分支摘要：失败 / 取消 → null → 不改 leaf、不写 entry、不发 Navigated
+            BranchSummaryOutput? output = null;
+            if (opts.Summarize && abandoned.Count > 0)
+            {
+                State.SetIsCompacting(true);
+                try
+                {
+                    output = await branch.GenerateAsync(abandoned, opts.CustomInstructions, ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    State.SetIsCompacting(false);
+                }
+
+                if (output is null) return;
+            }
+
+            // ⑥ 漂移：被放弃分支里已成功落地的累加型写
+            var writes = BranchSummarizer.CountDriftWrites(abandoned, tools);
+            var injected = writes > 0;
+            var driftNote = BranchSummarizer.DriftNote(writes);
+
+            // ⑦ 落点（顺序固定）：先挪 leaf；全走显式父 + CancellationToken.None（与 §7.10 同口径）
+            facts.Index.SetLeaf(targetId);
+            var newLeaf = targetId;
+
+            if (output is not null)
+            {
+                var summaryText = injected ? output.Summary + "\n\n" + driftNote : output.Summary;
+                var entry = await facts.AppendWithParentAsync(
+                    targetId,
+                    new BranchSummaryEntry
+                    {
+                        FromId = common ?? targetId,
+                        Summary = summaryText,
+                        UsageStats = output.Usage,
+                        FromHook = false,
+                        Details = null,
+                    },
+                    CancellationToken.None).ConfigureAwait(false);
+                newLeaf = entry.Id;
+                dispatcher.Publish(
+                    AgentSessionEventKind.EntryAppended,
+                    new EntrySummary
+                    {
+                        EntryId = entry.Id,
+                        Kind = EntryKind.BranchSummary,
+                        TimestampUtcTicks = entry.TimestampUtcTicks,
+                    });
+            }
+            else if (injected)
+            {
+                var entry = await facts.AppendWithParentAsync(
+                    targetId,
+                    new MessageEntry
+                    {
+                        Message = new SystemMessage
+                        {
+                            Content = MessageContent.From(driftNote!),
+                            Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                        },
+                    },
+                    CancellationToken.None).ConfigureAwait(false);
+                newLeaf = entry.Id;
+                dispatcher.Publish(
+                    AgentSessionEventKind.EntryAppended,
+                    new EntrySummary
+                    {
+                        EntryId = entry.Id,
+                        Kind = EntryKind.Message,
+                        TimestampUtcTicks = entry.TimestampUtcTicks,
+                    });
+            }
+
+            if (!string.IsNullOrEmpty(opts.Label))
+            {
+                var label = await facts.AppendWithParentAsync(
+                    newLeaf,
+                    new LabelEntry { TargetId = newLeaf, Label = opts.Label },
+                    CancellationToken.None).ConfigureAwait(false);
+                newLeaf = label.Id;
+                dispatcher.Publish(
+                    AgentSessionEventKind.EntryAppended,
+                    new EntrySummary
+                    {
+                        EntryId = label.Id,
+                        Kind = EntryKind.Label,
+                        TimestampUtcTicks = label.TimestampUtcTicks,
+                    });
+            }
+
+            // ⑧ 重投影 + 状态同步：分支带模型线索且解析得出 → 换模型三件套并同步控制器；无线索 → 保留旧模型。
+            var path = facts.Index.Path;
+            var projection = Projector.Project(path, options.ThinkingLevel);
+            ModelRef? synced = null;
+            if (projection.Model is { } branchRef && models?.Resolve(branchRef) is { } resolved)
+            {
+                State.SetModel(resolved.Id, resolved.Provider, resolved.ContextWindow);
+                synced = branchRef;
+            }
+
+            modelController.SyncBranch(projection.ThinkingLevel, synced);
+            State.SetThinkingLevel(projection.ThinkingLevel);
+            State.SetContextTokens(null);
+            State.PublishMessages(BuildPublished(projection, options, context, State, path));
+
+            // ⑨ 最后发 Navigated（ToLeafId 取当前 leaf：label 之后是 label 的 id）
+            dispatcher.Publish(
+                AgentSessionEventKind.Navigated,
+                new NavigatedPayload
+                {
+                    FromLeafId = oldLeafId ?? string.Empty,
+                    ToLeafId = facts.Index.LeafId ?? targetId,
+                    InjectedDriftNote = injected,
+                });
+        }
+        finally
+        {
+            _gate.Release();
+            SignalIdle();
+        }
+    }
+
+    /// <summary>中止正在飞的分支摘要，并等它真正停下（spec §4.10 / §7.11；<c>AgentSession.AbortBranchSummaryAsync</c> 的转发目标）。<b>不抛</b>。</summary>
+    /// <returns>完成时摘要已停；没有在飞的摘要 → 立即返回。</returns>
+    /// <exception cref="ObjectDisposedException">loop 已 <see cref="Dispose"/>。</exception>
+    internal Task AbortBranchSummaryAsync() => (_branch ?? throw new ObjectDisposedException(nameof(AgentLoop))).AbortAsync();
 
     /// <summary>设自动压缩开关：空闲立刻生效（<c>SetEnabledNow</c>），run 在跑则排队（<c>SetEnabledQueued</c>）等下一个边界（spec §4.8 / §7.14）。</summary>
     /// <param name="enabled">开 / 关。</param>
@@ -1364,6 +1548,7 @@ internal sealed class AgentLoop : IDisposable
         _artifacts = null;
         _resultGate = null;
         _compactor = null;
+        _branch = null;
     }
 
     /// <summary>一次 run 的活跃句柄（spec §4.2 ③ / §4.7）：取消源 + 收口信号。</summary>
