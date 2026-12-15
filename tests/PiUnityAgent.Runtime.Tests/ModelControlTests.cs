@@ -881,4 +881,77 @@ public sealed class ModelControlTests
             Assert.Equal("a", Assert.Single(port.Calls).Model.Id);
         }
     }
+
+    // —— 终审 Important 2：run 启动处 ApplyPendingAsync 必须先于 Projector.Project（AgentLoop.cs:398 vs :401）——
+
+    [Fact]
+    public async Task Pending_model_change_left_by_a_single_turn_run_applies_before_projection_on_the_next_run()
+    {
+        var faux = new FauxProvider();
+        var port = new RecordingModelPort(new MultiModelPort(faux, "a", "b", "c"));
+        var facts = SessionFacts.Create(null, "w1", "k", null);
+        var events = new EventDispatcher("k");
+        var state = new SessionState("k", events);
+        var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>(), facts, state, events,
+            Array.Empty<IToolGuard>(), "k");
+        var options = new AgentSessionOptions("k", "sys", Array.Empty<ITool>())
+        {
+            Model = new ModelOptions { Default = new ModelRef("p", "a") },
+        };
+        var loop = new AgentLoop(facts, new ContextAssembler(facts, null), tools, Array.Empty<IToolGuard>(),
+            options, new TestHost(), events, port, state);
+
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        faux.SetResponses(new FauxResponseStep[]
+        {
+            // Factory 卡住响应：此时 run 在跑（持门）→ SetModel 只能进槽。
+            new FauxResponseStep.Factory(async (_, _, _, _) =>
+            {
+                entered.TrySetResult(true);
+                await release.Task.ConfigureAwait(false);
+                return Faux.AssistantMessage("first-done");
+            }),
+            new FauxResponseStep.Response(Faux.AssistantMessage("second-done")),
+        });
+
+        // 第一轮：单轮文本回复。应答在流中被挂起时 SetModel 返回 Queued；放行后 run 收尾，
+        // 不再经过 PrepareNextTurn → 控制留在槽里（不落 model_change entry）。
+        var run1 = loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var queued = loop.SetModel(new ModelRef("p", "b"));
+        Assert.Equal(ModelChangeStatus.Queued, queued.Status);
+        Assert.Equal(new ModelRef("p", "a"), queued.From);
+        Assert.Equal(new ModelRef("p", "b"), queued.To);
+
+        release.TrySetResult(true);
+        var result1 = await run1.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(RunStatus.Completed, result1.Status);
+        Assert.Equal("first-done", result1.FinalText);
+        Assert.Empty(facts.Index.Path.OfType<ModelChangeEntry>());
+        Assert.Equal("a", Assert.Single(port.Calls).Model.Id);
+
+        DrainAll(events);   // 清掉第一轮的事件，第二轮的 TurnStarted 才数得清
+
+        // 第二轮：启动时 ApplyPendingAsync 先于投影把 model_change 写进索引 → 投影出 p/b →
+        // ④ 解析到 b，首个请求与首个 TurnStarted 都是 b。把 :398 挪到 :401 之后 → 这里拿到 a（红）。
+        var seen = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(seen.Add, null);
+        var result2 = await loop.RunAsync(new UserTrigger("again"), CancellationToken.None);
+        DrainAll(events);
+
+        Assert.Equal(RunStatus.Completed, result2.Status);
+        Assert.Equal("second-done", result2.FinalText);
+        Assert.Equal(2, port.Calls.Count);
+        Assert.Equal("a", port.Calls[0].Model.Id);
+        Assert.Equal("b", port.Calls[1].Model.Id);
+
+        var firstTurnStarted = seen.First(e => e.Kind == AgentSessionEventKind.TurnStarted);
+        Assert.Equal(new ModelRef("p", "b"), Assert.IsType<TurnStartedPayload>(firstTurnStarted.Payload).Model);
+
+        var modelEntry = Assert.Single(facts.Index.Path.OfType<ModelChangeEntry>());
+        Assert.Equal("p", modelEntry.Provider);
+        Assert.Equal("b", modelEntry.ModelId);
+    }
 }

@@ -87,6 +87,27 @@ public sealed class ModelMappingTests
         Assert.Equal("high", model.ThinkingLevelMap![ModelThinkingLevel.High]);
         Assert.Null(model.ThinkingLevelMap![ModelThinkingLevel.Max]);   // 有键但值为 null = 不支持
     }
+
+    [Fact]
+    public void AllThinkingLevels_is_a_read_only_view_that_cannot_be_mutated_through_a_cast()
+    {
+        var levels = ModelMapping.AllThinkingLevels;
+
+        Assert.IsNotType<ThinkingLevel[]>(levels);
+        Assert.Throws<InvalidCastException>(() => { _ = (ThinkingLevel[])levels; });
+        Assert.Throws<NotSupportedException>(() => ((IList<ThinkingLevel>)levels)[0] = ThinkingLevel.Max);
+        Assert.Equal(
+            new[]
+            {
+                ThinkingLevel.Minimal,
+                ThinkingLevel.Low,
+                ThinkingLevel.Medium,
+                ThinkingLevel.High,
+                ThinkingLevel.XHigh,
+                ThinkingLevel.Max,
+            },
+            levels);
+    }
 }
 
 public sealed class ModelRuntimeTests
@@ -292,6 +313,28 @@ public sealed class ModelRuntimeTests
         var google = rt.Models.GetModels("google").First();
         await Assert.ThrowsAsync<NotSupportedException>(() =>
             rt.SendRawAsync(new ModelRef("google", google.Id), new JsonObject(), null, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task SendRawAsync_posts_to_the_anthropic_messages_endpoint_with_version_header_and_bearer_auth()
+    {
+        var transport = new FakeLlmTransport();
+        transport.Enqueue(new FakeResponse(200, "{\"ok\":true}"));
+        var rt = TestModelRuntime.Create(host: new TestHost(transport: transport), registerBuiltIns: true);
+        var model = rt.Models.GetModels("anthropic").First();
+        await rt.SetApiKeyAsync("anthropic", "sk-ant", CancellationToken.None);
+
+        // 内置 anthropic 的 stored-key 认证产出 ModelAuth { ApiKey = sk-ant }（无额外 Headers）：
+        // SendRawAsync 把它写成 authorization: Bearer sk-ant，并按 api 补 anthropic-version。
+        var reply = await rt.SendRawAsync(
+            new ModelRef("anthropic", model.Id), new JsonObject(), null, CancellationToken.None);
+
+        Assert.True(reply["ok"]!.GetValue<bool>());
+        Assert.Equal("POST", transport.LastRequest!.Method);
+        Assert.EndsWith("/v1/messages", transport.LastRequest.Url);
+        Assert.Equal("application/json", transport.LastRequest.Headers["content-type"]);
+        Assert.Equal("2023-06-01", transport.LastRequest.Headers["anthropic-version"]);
+        Assert.Equal("Bearer sk-ant", transport.LastRequest.Headers["authorization"]);
     }
 }
 

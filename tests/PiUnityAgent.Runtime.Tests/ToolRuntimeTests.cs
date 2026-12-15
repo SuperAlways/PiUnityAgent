@@ -181,6 +181,31 @@ file sealed class RecordingGuard : IToolGuard
     }
 }
 
+/// <summary>Guard that makes one nested call through <see cref="IToolContext.ExecuteToolAsync"/> for a chosen parent tool, then allows.</summary>
+/// <remarks>只对 <c>_parentToolName</c> 发起嵌套调用：嵌套管线会再进 Guard（<c>BeforeToolCall</c>），不设防会递归到配额上限。</remarks>
+file sealed class NestedCallingGuard : IToolGuard
+{
+    private readonly string _parentToolName;
+    private readonly string _nestedToolName;
+    private readonly JsonObject _nestedArgs;
+
+    internal NestedCallingGuard(string parentToolName, string nestedToolName, JsonObject nestedArgs)
+    {
+        _parentToolName = parentToolName;
+        _nestedToolName = nestedToolName;
+        _nestedArgs = nestedArgs;
+    }
+
+    internal AgentToolCallOutcome? NestedOutcome { get; private set; }
+
+    public async ValueTask<ToolGuardDecision?> CheckAsync(ToolInvocation invocation, IToolContext ctx, CancellationToken ct)
+    {
+        if (string.Equals(invocation.Name, _parentToolName, StringComparison.Ordinal))
+            NestedOutcome = await ctx.ExecuteToolAsync(_nestedToolName, _nestedArgs, ct).ConfigureAwait(false);
+        return null;
+    }
+}
+
 file static class ToolRegistryFixtures
 {
     internal static (ToolRegistry Registry, SessionFacts Facts, SessionState State, EventDispatcher Events) Create(
@@ -1280,6 +1305,158 @@ public sealed class AgentLoopToolTests
         Assert.Null(outerStarted.ParentCallId);
         Assert.Equal("call-outer", innerStarted.ParentCallId);
         Assert.StartsWith("nst-", innerStarted.CallId);
+    }
+
+    // —— 终审 Important 1：AgentLoop 的 BeforeToolCall 接线（AgentLoop.cs:506）+ 工厂的 options.Guards 映射（AgentSessionFactory.cs:111）——
+
+    /// <summary>手装一个 loop（可指定 guards 与自定义端口）：工厂 / 循环接线测试用，<see cref="TestLoop.Create"/> 把两个守卫列表都写死成空。</summary>
+    private static PiUnityAgent.Runtime.Host.Assembly.AgentLoop CreateLoopWithGuards(
+        ToolRegistry registry, SessionFacts facts, SessionState state, EventDispatcher events, IModelPort models,
+        IReadOnlyList<IToolGuard> guards, AgentSessionOptions? options = null)
+        => new(
+            facts,
+            new ContextAssembler(facts, null),
+            registry,
+            guards,
+            options ?? new AgentSessionOptions("k", "sys", Array.Empty<ITool>()),
+            new TestHost(),
+            events,
+            models,
+            state);
+
+    [Fact]
+    public async Task Loop_wires_BeforeToolCall_to_the_registry_guard_chain_and_blocks_the_tool()
+    {
+        var calls = new List<string>();
+        var guard = new RecordingGuard(calls, new ToolGuardDecision { Reason = "blocked by guard" });
+        var executeCount = 0;
+        var echo = new DelegateTool("echo", (_, _) => { executeCount++; return Task.FromResult(Ok("echoed")); });
+        var (registry, facts, state, events) = ToolRegistryFixtures.Create(
+            tools: new ITool[] { echo }, guards: new IToolGuard[] { guard });
+
+        var faux = new FauxProvider();
+        faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage(
+                Faux.ToolCall("echo", new JsonObject { ["x"] = 1 }, "call-1"), StopReason.ToolUse)),
+            new FauxResponseStep.Response(Faux.AssistantMessage("done")),
+        });
+        var loop = CreateLoopWithGuards(registry, facts, state, events, new FauxModelPort(faux), new IToolGuard[] { guard });
+
+        var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        var seen = DrainAll(events);
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        Assert.Equal("done", result.FinalText);
+
+        // 守卫被问到、工具本体没执行（删掉 AgentLoop.cs:506 的 BeforeToolCall 接线 → 这三条红）。
+        Assert.Equal(new[] { "echo" }, calls);
+        Assert.Equal(0, executeCount);
+
+        // Core 的 blocked 路径：toolResult 是 IsError，文本就是 Guard 给的 Reason。
+        var toolResult = facts.Tail(50, new[] { EntryKind.Message }).OfType<MessageEntry>()
+            .Select(e => e.Message).OfType<ToolResultMessage>().Single();
+        Assert.Equal("call-1", toolResult.ToolCallId);
+        Assert.Equal("echo", toolResult.ToolName);
+        Assert.True(toolResult.IsError);
+        Assert.Equal("blocked by guard", ToolAdapter.TextOf(toolResult.Content));
+
+        // 顺序路径在 PrepareToolCall 之前发 ToolExecutionStart，被拒也发 ToolExecutionEnd：两个事件都在且成对。
+        var started = Assert.IsType<ToolStartedPayload>(seen.Single(e => e.Kind == AgentSessionEventKind.ToolStarted).Payload);
+        var ended = Assert.IsType<ToolEndedPayload>(seen.Single(e => e.Kind == AgentSessionEventKind.ToolEnded).Payload);
+        Assert.Equal("call-1", started.CallId);
+        Assert.Equal("echo", started.ToolName);
+        Assert.Null(started.ParentCallId);
+        Assert.Equal(started.CallId, ended.CallId);
+        Assert.Equal("echo", ended.ToolName);
+        Assert.Null(ended.ParentCallId);
+        Assert.True(ended.IsError);
+        Assert.Equal("blocked by guard", ended.ResultSummary);
+    }
+
+    [Fact]
+    public async Task Factory_maps_options_Guards_into_the_tool_pipeline()
+    {
+        var calls = new List<string>();
+        var guard = new RecordingGuard(calls);   // 无裁决 = 一律放行
+        var echoCalled = 0;
+        var echo = new DelegateTool("echo", (_, _) => { echoCalled++; return Task.FromResult(Ok("echoed")); });
+
+        var faux = new FauxProvider();
+        faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage(
+                Faux.ToolCall("echo", new JsonObject(), "call-1"), StopReason.ToolUse)),
+            new FauxResponseStep.Response(Faux.AssistantMessage("done")),
+        });
+        var runtime = TestModelRuntime.ForFaux(faux);
+        var options = new AgentSessionOptions("k", "sys", new ITool[] { echo })
+        {
+            Model = new ModelOptions { Default = new ModelRef("faux", Faux.DefaultModelId) },
+            Guards = new IToolGuard[] { guard },
+        };
+
+        // 走真实装配路径（工厂第 ④ 步的 options.Guards → ToolRegistry）：删掉 AgentSessionFactory.cs:111 的映射 → calls 空、这里红。
+        var session = await AgentSessionFactory.BuildAsync(
+            "k", options, "w1", new TestHost(), trace: null, CancellationToken.None, runtime);
+        try
+        {
+            var result = await session.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+
+            Assert.Equal(RunStatus.Completed, result.Status);
+            Assert.Equal("done", result.FinalText);
+            Assert.Equal(new[] { "echo" }, calls);
+            Assert.Equal(1, echoCalled);
+        }
+        finally
+        {
+            await ((IAsyncDisposable)session).DisposeAsync();
+        }
+    }
+
+    // —— spec §4.11 / §7.14：CheckGuardAsync 与 Execute 共用同一个递归器 ——
+
+    [Fact]
+    public async Task Guard_nested_call_is_recorded_on_the_parent_tool_result()
+    {
+        var innerCalls = 0;
+        var inner = new DelegateTool("inner", (inv, _) =>
+        {
+            innerCalls++;
+            return Task.FromResult(Ok("inner:" + inv.Arguments!["v"]!.GetValue<int>()));
+        });
+        var echo = new DelegateTool("echo", (_, _) => Task.FromResult(Ok("echoed")));
+        var guard = new NestedCallingGuard("echo", "inner", new JsonObject { ["v"] = 1 });
+        var (registry, facts, state, events) = ToolRegistryFixtures.Create(
+            tools: new ITool[] { echo, inner }, guards: new IToolGuard[] { guard });
+
+        var faux = new FauxProvider();
+        faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage(
+                Faux.ToolCall("echo", new JsonObject(), "call-1"), StopReason.ToolUse)),
+            new FauxResponseStep.Response(Faux.AssistantMessage("done")),
+        });
+        var loop = CreateLoopWithGuards(registry, facts, state, events, new FauxModelPort(faux), new IToolGuard[] { guard });
+
+        var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        Assert.Equal("done", result.FinalText);
+        Assert.NotNull(guard.NestedOutcome);
+        Assert.False(guard.NestedOutcome!.IsError);
+        Assert.Equal("inner:1", ToolAdapter.TextOf(guard.NestedOutcome.Result.Content));
+        Assert.Equal(1, innerCalls);
+
+        // Guard 里的嵌套调用记在父调用的递归器上 → MessageEnd 补挂到父 ToolResultMessage.NestedCalls。
+        var parentResult = facts.Tail(50, new[] { EntryKind.Message }).OfType<MessageEntry>()
+            .Select(e => e.Message).OfType<ToolResultMessage>().Single(m => m.ToolCallId == "call-1");
+        Assert.False(parentResult.IsError);
+        Assert.NotNull(parentResult.NestedCalls);
+        var call = Assert.Single(parentResult.NestedCalls!.Calls);
+        Assert.Equal("inner", call.Name);
+        Assert.Equal(NestedToolCallStatus.Ok, call.Status);
+        Assert.Equal(1, call.Arguments!["v"]!.GetValue<int>());
     }
 
     [Fact]

@@ -208,7 +208,7 @@ internal sealed class ToolRegistry : IDisposable
 
         lock (_gate)
         {
-            _active = activeTools;
+            Volatile.Write(ref _active, activeTools);                // 读侧（Active / GetCatalogAsync）用 Volatile.Read（ARM64 / Unity 移动端）
             Volatile.Write(ref _activeAgentTools, activeAdapters);   // 每次调用换新引用（旧快照不变）
             _state.SetActiveToolNames(effectiveNames);
         }
@@ -268,6 +268,9 @@ internal sealed class ToolRegistry : IDisposable
     /// <returns><c>null</c> = 放行；否则 <see cref="BeforeToolCallResult"/>（<c>Block = true</c>、<c>Terminate = null</c>）。</returns>
     /// <remarks>
     /// <para><b>Guard 为空 → 直接放行</b>（不建上下文、不分配）。</para>
+    /// <para><b>递归器与 <see cref="ExecuteFromCoreAsync"/> 共用同一个</b>（spec §4.11 / §7.14）：顶层调用按
+    /// <c>ToolCallId</c> 在暂存表里取或建——Guard 里 <c>ctx.ExecuteToolAsync</c> 的嵌套记录记在父调用上并消耗父调用配额；
+    /// 嵌套调用沿用 <see cref="_currentNested"/> 的局部递归器。</para>
     /// <para><b><c>RequireUserConfirmation = true</c></b>：P5.5 没有确认通道（24 种事件里没有"请求确认"）→ 与普通拒绝
     /// 同路径 + 一条诊断（<c>spec</c> §7.7）。</para>
     /// <para><b>Guard 自己抛</b>：不在这里 catch——让 Core 的 <c>PrepareToolCall catch-all</c> 归一
@@ -279,7 +282,7 @@ internal sealed class ToolRegistry : IDisposable
 
         var invocation = new ToolInvocation(
             c.ToolCall.Id, ToolAdapter.InputIdOf(c.ToolCall.Id), c.ToolCall.Name, c.Args);
-        var recorder = _currentNested.Value ?? new NestedCallRecorder(invocation.ToolCallId);
+        var recorder = _currentNested.Value ?? GetOrAddPending(invocation.ToolCallId);
         var ctx = new ToolContext(_facts, _state, _sessionKey, invocation, recorder, this);
 
         for (var i = 0; i < _guards.Count; i++)
@@ -567,9 +570,9 @@ internal sealed class ToolRegistry : IDisposable
             return tool.ExecuteAsync(invocation, nestedCtx, ct);
         }
 
-        // 顶层调用：建递归器并按自己的 ToolCallId 登记进暂存表；调用期间设进 AsyncLocal，结束（含异常）还原。
-        var recorder = new NestedCallRecorder(invocation.ToolCallId);
-        lock (_pendingGate) _pendingNested[invocation.ToolCallId] = recorder;
+        // 顶层调用：复用 Guard 那一步登记的递归器（没有才新建并登记进暂存表）；调用期间设进 AsyncLocal，
+        // 结束（含异常）还原。同一个 ToolCallId 只有一份递归器 → Guard 与工具本体共用配额与记录（spec §7.14）。
+        var recorder = GetOrAddPending(invocation.ToolCallId);
         _currentNested.Value = recorder;
         try
         {
@@ -579,6 +582,21 @@ internal sealed class ToolRegistry : IDisposable
         finally
         {
             _currentNested.Value = null;
+        }
+    }
+
+    /// <summary>按 <c>ToolCallId</c> 从暂存表取递归器，没有就新建并登记（<see cref="_pendingGate"/> 护表；锁内只读写字典）。</summary>
+    private NestedCallRecorder GetOrAddPending(string toolCallId)
+    {
+        lock (_pendingGate)
+        {
+            if (!_pendingNested.TryGetValue(toolCallId, out var recorder))
+            {
+                recorder = new NestedCallRecorder(toolCallId);
+                _pendingNested[toolCallId] = recorder;
+            }
+
+            return recorder;
         }
     }
 

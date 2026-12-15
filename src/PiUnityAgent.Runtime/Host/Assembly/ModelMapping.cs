@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Linq;
 using PiUnityAgent.Ai.Providers;
 using PiUnityAgent.Ai.Types;
 using PiUnityAgent.Runtime.Types;
@@ -19,7 +18,7 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 /// </remarks>
 internal static class ModelMapping
 {
-    /// <summary>全部六档（<c>Minimal → Max</c>，静态数组：<c>GetAvailableThinkingLevels</c> 直接返回它）。</summary>
+    /// <summary>全部六档（<c>Minimal → Max</c>，内部静态数组：只供本类与只读包装读）。</summary>
     private static readonly ThinkingLevel[] Levels =
     {
         ThinkingLevel.Minimal,
@@ -30,8 +29,11 @@ internal static class ModelMapping
         ThinkingLevel.Max,
     };
 
-    /// <summary>全部六档（<c>Minimal..Max</c>）；静态数组，不随调用重新分配。</summary>
-    internal static IReadOnlyList<ThinkingLevel> AllThinkingLevels => Levels;
+    /// <summary><see cref="Levels"/> 的只读包装：对外只给这一份，调用方拿不到可变数组（强转 <c>ThinkingLevel[]</c> 会失败）。</summary>
+    private static readonly IReadOnlyList<ThinkingLevel> LevelsView = Array.AsReadOnly(Levels);
+
+    /// <summary>全部六档（<c>Minimal..Max</c>）；只读包装，不随调用重新分配，也无法被调用方改写。</summary>
+    internal static IReadOnlyList<ThinkingLevel> AllThinkingLevels => LevelsView;
 
     /// <summary><see cref="Model"/> → <see cref="ModelInfo"/> 的九字段逐行映射（spec §4.4）。</summary>
     /// <remarks>
