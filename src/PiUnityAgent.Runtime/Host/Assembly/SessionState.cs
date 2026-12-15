@@ -288,6 +288,50 @@ internal sealed class SessionState
         }
     }
 
+    /// <summary>换限定的模型集合（spec §4.4；引用不复制）。</summary>
+    /// <remarks>
+    /// <para><b>接管引用，不复制</b>：与 <see cref="PublishMessages"/> 同一条代价——交出后不得再改那个列表
+    /// （COW 的前提是"交出来的不再被写"）。</para>
+    /// <para><b>不发事件</b>：UI 每次读 <see cref="Status"/> 拿到的就是新快照；模型范围没有对应的会话事件。</para>
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="scope"/> 为 <c>null</c>。</exception>
+    internal void SetModelScope(IReadOnlyList<ModelRef> scope)
+    {
+        if (scope is null) throw new ArgumentNullException(nameof(scope));
+
+        lock (_gate)
+        {
+            var current = Volatile.Read(ref _status);
+            Volatile.Write(ref _status, current with { ModelScope = scope });
+        }
+    }
+
+    /// <summary>换当前可用工具名（spec §4.4；字符串副本，引用不复制）。</summary>
+    /// <exception cref="ArgumentNullException"><paramref name="names"/> 为 <c>null</c>。</exception>
+    internal void SetActiveToolNames(IReadOnlyList<string> names)
+    {
+        if (names is null) throw new ArgumentNullException(nameof(names));
+
+        lock (_gate)
+        {
+            var current = Volatile.Read(ref _status);
+            Volatile.Write(ref _status, current with { ActiveToolNames = names });
+        }
+    }
+
+    /// <summary>换"正在跑的工具名"（spec §4.4）；<c>null</c> = 没有工具在跑（合法）。</summary>
+    /// <remarks>同样的文本再设一次不换引用——与 <see cref="SetLastUsedModel"/> 同一条：<see cref="Status"/> 只认值真的变了。</remarks>
+    internal void SetCurrentTool(string? tool)
+    {
+        lock (_gate)
+        {
+            var current = Volatile.Read(ref _status);
+            if (string.Equals(current.CurrentTool, tool, StringComparison.Ordinal)) return;
+
+            Volatile.Write(ref _status, current with { CurrentTool = tool });
+        }
+    }
+
     private static Usage Sum(Usage a, Usage b) => new Usage
     {
         Input = a.Input + b.Input,

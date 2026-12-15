@@ -309,6 +309,31 @@ public sealed class SessionStateTests
         Assert.Empty(state.Messages);              // partial 不进定稿列表
     }
 
+    [Fact]
+    public void New_setters_replace_the_status_snapshot_copy_on_write()
+    {
+        var events = new EventDispatcher("k");
+        var state = new SessionState("k", events);
+        var before = state.Status;
+
+        state.SetModelScope(new[] { new ModelRef("p", "m") });
+        state.SetActiveToolNames(new[] { "a", "b" });
+        state.SetCurrentTool("a");
+
+        Assert.Empty(before.ModelScope);
+        Assert.Empty(before.ActiveToolNames);
+        Assert.Null(before.CurrentTool);
+
+        Assert.Equal(new[] { new ModelRef("p", "m") }, state.Status.ModelScope);
+        Assert.Equal(new[] { "a", "b" }, state.Status.ActiveToolNames);
+        Assert.Equal("a", state.Status.CurrentTool);
+
+        state.SetCurrentTool(null);
+        Assert.Null(state.Status.CurrentTool);
+        Assert.Throws<ArgumentNullException>(() => state.SetModelScope(null!));
+        Assert.Throws<ArgumentNullException>(() => state.SetActiveToolNames(null!));
+    }
+
     // Fix round 1/5：SessionState 有两个写者——loop 线程（SetPhase / BeginTurn / AddUsage …）与主线程（入队后刷
     // SetQueueState，AgentLoop.Enqueue）。每个 setter 都是「读旧快照 → with → 写回」；不加锁时两线程各持一份旧快照各自
     // 写回，后写者的旧字段会盖掉先写者的新值（丢更新，例如 UI 看见 Phase 从 Thinking 退回 Idle）。
