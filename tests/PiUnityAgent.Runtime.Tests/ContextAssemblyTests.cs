@@ -1,6 +1,9 @@
+using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using PiUnityAgent.Ai.Types;
+using PiUnityAgent.Runtime.Contracts;
 using PiUnityAgent.Runtime.Host.Assembly;
 using PiUnityAgent.Runtime.Types;
 using Xunit;
@@ -156,5 +159,163 @@ public sealed class ResourceScannerTests
         Assert.Empty(scan.Catalog.Extensions);
         Assert.Empty(scan.Catalog.Diagnostics);
         Assert.Empty(scan.LoreBlocks);
+    }
+}
+
+file sealed class FakeSection : IContextSection
+{
+    private readonly string _text;
+    private readonly Action<IContextSectionContext>? _observe;
+
+    internal FakeSection(string name, int order, string text, bool enabled = true, Action<IContextSectionContext>? observe = null)
+    {
+        Name = name; Order = order; _text = text; IsEnabled = enabled; _observe = observe;
+    }
+
+    public string Name { get; }
+    public int Order { get; }
+    public bool IsEnabled { get; }
+    public string Build(IContextSectionContext ctx) { _observe?.Invoke(ctx); return _text; }
+}
+
+public sealed class ContextAssemblerTests
+{
+    private static SessionFacts NewFacts() => SessionFacts.Create(null, "w", "k", null);
+
+    [Fact]
+    public async Task Catalog_is_scanned_lazily_cached_and_invalidated()
+    {
+        using var res = new TestResources();
+        res.Write("skills/a/SKILL.md", "---\nname: alpha\n---\n");
+        var asm = new ContextAssembler(NewFacts(), res.Source("skills"));
+
+        var first = await asm.GetCatalogAsync(CancellationToken.None);
+        var second = await asm.GetCatalogAsync(CancellationToken.None);
+        Assert.Same(first, second);
+        Assert.Equal("alpha", Assert.Single(first.Skills).Name);
+
+        res.Write("skills/b/SKILL.md", "---\nname: beta\n---\n");
+        Assert.Single((await asm.GetCatalogAsync(CancellationToken.None)).Skills);   // 仍缓存
+        asm.InvalidateCatalog();
+        Assert.Equal(2, (await asm.GetCatalogAsync(CancellationToken.None)).Skills.Count);
+
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        await Assert.ThrowsAsync<OperationCanceledException>(() => asm.GetCatalogAsync(cts.Token));
+    }
+
+    [Fact]
+    public void BuildSystemPrompt_emits_the_four_sections_in_order_with_markers()
+    {
+        using var res = new TestResources();
+        res.Write("skills/a/SKILL.md", "---\nname: alpha\ndescription: 甲技能\n---\n秘密正文不该进提示词\n");
+        res.Write("lore/world.md", "世界书正文");
+        var asm = new ContextAssembler(NewFacts(), res.Source("skills", "lore"));
+        asm.AddSection(new FakeSection("现场", 10, "现在的时间是辰时"));
+
+        var prompt = asm.BuildSystemPrompt("你是药老", new AgentStatus(), Array.Empty<Message>(), null, 0);
+
+        var p = prompt.IndexOf("[persona]", StringComparison.Ordinal);
+        var l = prompt.IndexOf("[lore]", StringComparison.Ordinal);
+        var s = prompt.IndexOf("[skills]", StringComparison.Ordinal);
+        var c = prompt.IndexOf("[scene]", StringComparison.Ordinal);
+        Assert.True(p == 0 && p < l && l < s && s < c);
+        Assert.Contains("[persona]\n你是药老", prompt);
+        Assert.Contains("[lore]\n世界书正文", prompt);
+        Assert.Contains("[skills]\n- alpha — 甲技能 — skills/a/SKILL.md", prompt);
+        Assert.EndsWith("[scene]\n现在的时间是辰时", prompt);
+        Assert.DoesNotContain("秘密正文不该进提示词", prompt);
+
+        // 无资源 → 只剩 persona；全空 → ""；ModelVisible=false 的 skill 不出现
+        var personaOnly = new ContextAssembler(NewFacts(), null)
+            .BuildSystemPrompt("你是药老", new AgentStatus(), Array.Empty<Message>(), null, 0);
+        Assert.Equal("[persona]\n你是药老", personaOnly);
+        Assert.Equal("", new ContextAssembler(NewFacts(), null)
+            .BuildSystemPrompt("", new AgentStatus(), Array.Empty<Message>(), null, 0));
+
+        using var res2 = new TestResources();
+        res2.Write("skills/hidden/SKILL.md", "---\nname: hidden\ndisable-model-invocation: true\n---\n");
+        var hidden = new ContextAssembler(NewFacts(), res2.Source("skills"))
+            .BuildSystemPrompt("", new AgentStatus(), Array.Empty<Message>(), null, 0);
+        Assert.Equal("", hidden);
+    }
+
+    [Fact]
+    public void Context_sections_are_sorted_by_Order_disable_skipped_and_receive_context_values()
+    {
+        var asm = new ContextAssembler(NewFacts(), null);
+        var status = new AgentStatus { SessionKey = "k", ModelName = "m", ContextWindow = 100 };
+        var recent = new List<Message> { new UserMessage { Content = MessageContent.From("hi"), Timestamp = 1 } };
+        AgentStatus? seenStatus = null;
+        IReadOnlyList<Message>? seenRecent = null;
+        string? seenSummary = null;
+        asm.AddSection(new FakeSection("s20", 20, "B段"));
+        asm.AddSection(new FakeSection("s10", 10, "A段"));
+        asm.AddSection(new FakeSection("off", 5, "禁用段", enabled: false));
+        asm.AddSection(new FakeSection("probe", 30, "C段", observe: ctx =>
+        {
+            seenStatus = ctx.Status;
+            seenRecent = ctx.RecentMessages;
+            seenSummary = ctx.CurrentSummary;
+        }));
+
+        var prompt = asm.BuildSystemPrompt("p", status, recent, "上次摘要", 0);
+
+        Assert.True(prompt.IndexOf("A段", StringComparison.Ordinal) < prompt.IndexOf("B段", StringComparison.Ordinal));
+        Assert.True(prompt.IndexOf("B段", StringComparison.Ordinal) < prompt.IndexOf("C段", StringComparison.Ordinal));
+        Assert.DoesNotContain("禁用段", prompt);
+        Assert.Same(status, seenStatus);
+        Assert.Same(recent, seenRecent);
+        Assert.Equal("上次摘要", seenSummary);
+
+        // 同名覆盖：注册两个同名段，只留后者（注册序原位替换）
+        var asm2 = new ContextAssembler(NewFacts(), null);
+        asm2.AddSection(new FakeSection("same", 10, "旧文本"));
+        asm2.AddSection(new FakeSection("same", 10, "新文本"));
+        Assert.Single(asm2.Sections);
+        var replaced = asm2.BuildSystemPrompt("", new AgentStatus(), Array.Empty<Message>(), null, 0);
+        Assert.Contains("新文本", replaced);
+        Assert.DoesNotContain("旧文本", replaced);
+        Assert.Throws<ArgumentNullException>(() => asm2.AddSection(null!));
+    }
+
+    [Fact]
+    public void Quotas_truncate_lore_skills_scene_and_persona_never_truncates_below_window()
+    {
+        // ① window=1000：lore ≤ 1200、scene ≤ 800、skills ≤ 400（按整行）
+        using var res = new TestResources();
+        res.Write("lore/w.md", new string('L', 5000));
+        for (var i = 1; i <= 4; i++)
+            res.Write($"skills/s{i}/SKILL.md", $"---\nname: k{i}\ndescription: {new string('d', 100)}\n---\n");
+        var asm = new ContextAssembler(NewFacts(), res.Source("skills", "lore"));
+        asm.AddSection(new FakeSection("s", 10, new string('S', 2000)));
+
+        var prompt = asm.BuildSystemPrompt("人设", new AgentStatus(), Array.Empty<Message>(), null, 1000);
+
+        Assert.Contains("[lore]\n" + new string('L', 1200) + "…", prompt);
+        Assert.DoesNotContain(new string('L', 1201), prompt);
+        Assert.Contains("[scene]\n" + new string('S', 800) + "…", prompt);
+        Assert.DoesNotContain(new string('S', 801), prompt);
+        // skills 配额 400：每行 128 字符（"- " + "k1"(2) + " — "(3) + 100 个 d + " — "(3) + SourcePath(18)）
+        // 3 行 + 2 个换行 = 386 ≤ 400；第 4 行放不下 → 整行丢弃 + 末行 "…"
+        var line1 = "- k1 — " + new string('d', 100) + " — skills/s1/SKILL.md";
+        var line2 = "- k2 — " + new string('d', 100) + " — skills/s2/SKILL.md";
+        var line3 = "- k3 — " + new string('d', 100) + " — skills/s3/SKILL.md";
+        Assert.Contains("[skills]\n" + line1 + "\n" + line2 + "\n" + line3 + "\n…", prompt);
+        Assert.DoesNotContain("skills/s4/SKILL.md", prompt);
+
+        // ② window=4000、persona 5000 字符（1250 token < 4000）→ 原样不截
+        var wide = new ContextAssembler(NewFacts(), null)
+            .BuildSystemPrompt(new string('P', 5000), new AgentStatus(), Array.Empty<Message>(), null, 4000);
+        Assert.StartsWith("[persona]\n" + new string('P', 5000), wide);
+    }
+
+    [Fact]
+    public void Persona_longer_than_the_context_window_throws()
+    {
+        var asm = new ContextAssembler(NewFacts(), null);
+        var ex = Assert.Throws<InvalidOperationException>(
+            () => asm.BuildSystemPrompt(new string('P', 5000), new AgentStatus(), Array.Empty<Message>(), null, 100));
+        Assert.Contains("GetContextUsageAsync", ex.Message);
     }
 }
