@@ -65,6 +65,9 @@ internal sealed class Compactor
     /// <summary>当前生效的压缩策略；初值 = <see cref="DefaultCompactionStrategy"/>（spec §4.9）。</summary>
     private ICompactionStrategy _strategy;
 
+    /// <summary><c>OnBeforeCompact</c> 的注册面钩子（阻断型：只否决这一次）；null = 未挂钩。由 <see cref="_lock"/> 护。</summary>
+    private Func<CompactProposal, CancellationToken, Task<CompactDecision?>>? _beforeCompact;
+
     /// <summary>run 中排队的自动压缩开关（<see cref="SetEnabledQueued"/> 写入；<see cref="ApplyPending"/> 取走）。</summary>
     private bool? _pendingEnabled;
 
@@ -120,6 +123,24 @@ internal sealed class Compactor
         lock (_lock) _strategy = strategy;
     }
 
+    /// <summary>当前生效的压缩策略（扩展注册面；锁内读 <see cref="_strategy"/>）。</summary>
+    internal ICompactionStrategy CurrentStrategy
+    {
+        get
+        {
+            lock (_lock) return _strategy;
+        }
+    }
+
+    /// <summary>挂 / 摘 <c>OnBeforeCompact</c> 钩子（扩展注册面；锁内换引用）。</summary>
+    /// <param name="hook">切点算完、真压之前的裁决回调；<c>null</c> = 摘钩。</param>
+    /// <remarks>钩子只看到一份 <see cref="CompactProposal"/> 快照（不改切点）；返回 <c>null</c> 或 <c>Allow = true</c> = 照常压，
+    /// <c>Allow = false</c> = 否决这一次。</remarks>
+    internal void SetBeforeCompactHook(Func<CompactProposal, CancellationToken, Task<CompactDecision?>>? hook)
+    {
+        lock (_lock) _beforeCompact = hook;
+    }
+
     /// <summary>建一个链接调用方 token 的取消源并登记进 pending 集合（<c>AgentLoop.CompactAsync</c> 等门用）。</summary>
     /// <param name="ct">调用方 token（压缩请求的外部取消）。</param>
     /// <returns>已登记的新 CTS；用完必须交给 <see cref="EndPending"/>。</returns>
@@ -162,6 +183,10 @@ internal sealed class Compactor
     /// <para><b>写 entry 的字段</b>：<c>Summary</c> / <c>FirstKeptEntryId</c>（输出为空则回退 plan 的）/
     /// <c>TokensBefore</c> = plan 的 / <c>SystemMessage</c> = 快照 / <c>FromHook = false</c> /
     /// <c>Details</c> = 输出的 / <c>UsageStats</c> = 输出的。</para>
+    /// <para><b><c>OnBeforeCompact</c> 否决</b>：不进压缩态、无事件、无 entry，返回 <see cref="CompactionStatus.Cancelled"/>
+    /// + <see cref="CompactDecision.Reason"/>；钩子抛 <see cref="OperationCanceledException"/> 或钩子返回后 <c>ct</c> 已取消
+    /// 同样返回 <see cref="CompactionStatus.Cancelled"/>（无事件）。钩子只在计划非空之后才被问（<c>AlreadyCompacted</c> /
+    /// <c>NothingToCompact</c> 不问）。</para>
     /// </remarks>
     internal async Task<CompactionResult> RunAsync(CompactionMode mode, CompactionParameters? p, CancellationToken ct)
     {
@@ -216,6 +241,37 @@ internal sealed class Compactor
                 plan.TokensBefore, plan.TokensBefore,
                 0, 0, TimeSpan.Zero, null, null);
         }
+
+        // 4.5 OnBeforeCompact：切点算完、真压之前问钩子（阻断型，只否决这一次）；否决 / 取消不进压缩态、无事件。
+        var proposal = new CompactProposal
+        {
+            EntriesToCompact = plan.EntriesToCompact,
+            FirstKeptEntryId = plan.FirstKeptEntryId,
+            TokensBefore = plan.TokensBefore,
+            CurrentSummary = lastCompaction?.Summary,
+            Mode = mode,
+            CustomInstructions = p?.CustomInstructions,
+        };
+        Func<CompactProposal, CancellationToken, Task<CompactDecision?>>? hook;
+        lock (_lock) hook = _beforeCompact;
+        CompactDecision? decision = null;
+        if (hook is not null)
+        {
+            try
+            {
+                decision = await hook(proposal, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return new CompactionResult(CompactionStatus.Cancelled, null, 0, 0, 0, 0, TimeSpan.Zero, null, null);
+            }
+        }
+
+        if (ct.IsCancellationRequested)
+            return new CompactionResult(CompactionStatus.Cancelled, null, 0, 0, 0, 0, TimeSpan.Zero, null, null);
+
+        if (decision is { Allow: false })
+            return new CompactionResult(CompactionStatus.Cancelled, null, 0, 0, 0, 0, TimeSpan.Zero, null, decision.Reason);
 
         // 5. 进入压缩态：登记 linked CTS / 收口信号（锁内），默认策略注自定义要求（锁外）。
         _state.SetIsCompacting(true);

@@ -1001,3 +1001,134 @@ public sealed class LoopCompactionTests
         Assert.Contains("不能在 run 内调 CompactAsync", captured!.Message);
     }
 }
+
+public sealed class CompactorHookTests
+{
+    private static (Compactor Compactor, SessionFacts Facts, SessionState State, EventDispatcher Events, FauxProvider Faux) Make(
+        Func<CompactProposal, CancellationToken, Task<CompactDecision?>>? hook = null)
+    {
+        var faux = new FauxProvider();
+        var port = new FauxModelPort(faux);
+        var facts = SessionFacts.Create(null, "w", "k", null);
+        var events = new EventDispatcher("k");
+        var state = new SessionState("k", events);
+        state.SetModel("faux-1", "faux", 128_000);
+        var options = new AgentSessionOptions("k", "sys", Array.Empty<ITool>());
+        var controller = new ModelController(facts, state, events, options, port);
+        var compactor = new Compactor(facts, state, events, options, port, controller,
+            () => new SystemMessage { Content = MessageContent.From("快照"), Timestamp = 1 },
+            () => Task.FromResult<int?>(42),
+            () => { });
+        if (hook is not null) compactor.SetBeforeCompactHook(hook);
+        return (compactor, facts, state, events, faux);
+    }
+
+    private static async Task SeedAsync(SessionFacts facts)
+    {
+        await facts.AppendAsync(new MessageEntry { Message = new UserMessage { Content = MessageContent.From(new string('a', 40)), Timestamp = 1 } }, CancellationToken.None);
+        await facts.AppendAsync(new MessageEntry { Message = Faux.AssistantMessage(new string('b', 40)) }, CancellationToken.None);
+        await facts.AppendAsync(new MessageEntry { Message = new UserMessage { Content = MessageContent.From(new string('c', 40)), Timestamp = 3 } }, CancellationToken.None);
+        await facts.AppendAsync(new MessageEntry { Message = Faux.AssistantMessage(new string('d', 40)) }, CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task Veto_returns_Cancelled_with_no_state_change_no_events_and_no_entry()
+    {
+        CompactProposal? seen = null;
+        var (compactor, facts, state, events, faux) = Make((proposal, _) =>
+        {
+            seen = proposal;
+            return Task.FromResult<CompactDecision?>(CompactDecision.Veto("别压"));
+        });
+        await SeedAsync(facts);
+        faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("摘要")) });
+        var eventsSeen = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(eventsSeen.Add, null);
+
+        var result = await compactor.RunAsync(
+            CompactionMode.AfterRun,
+            new CompactionParameters(CustomInstructions: "加要点", TargetRatio: 0.0001f),
+            CancellationToken.None);
+        while (events.Drain(64) > 0) { }
+
+        Assert.Equal(CompactionStatus.Cancelled, result.Status);
+        Assert.Equal("别压", result.ErrorMessage);
+        Assert.Null(result.SummaryEntryId);
+        Assert.Equal(0, result.TokensBefore);
+        Assert.Equal(0, result.EntriesSummarized);
+        Assert.False(state.Status.IsCompacting);
+        Assert.IsNotType<CompactionEntry>(facts.Index.Path[^1]);
+        Assert.Empty(eventsSeen);
+        Assert.Equal(0, faux.State.CallCount);
+        Assert.NotNull(seen);
+        Assert.Equal(CompactionMode.AfterRun, seen!.Mode);
+        Assert.Equal("加要点", seen.CustomInstructions);
+        Assert.Null(seen.CurrentSummary);
+        Assert.NotEmpty(seen.EntriesToCompact);
+        Assert.False(string.IsNullOrEmpty(seen.FirstKeptEntryId));
+    }
+
+    [Fact]
+    public async Task Hook_is_not_asked_for_AlreadyCompacted_or_NothingToCompact()
+    {
+        var calls = 0;
+        var (compactor, facts, _, _, _) = Make((_, _) =>
+        {
+            calls++;
+            return Task.FromResult<CompactDecision?>(CompactDecision.Approve());
+        });
+
+        // 空 path → AlreadyCompacted，不问 hook
+        Assert.Equal(CompactionStatus.AlreadyCompacted,
+            (await compactor.RunAsync(CompactionMode.AfterRun, null, CancellationToken.None)).Status);
+        Assert.Equal(0, calls);
+
+        // 策略给空计划 → NothingToCompact，不问 hook
+        await facts.AppendAsync(new MessageEntry
+        {
+            Message = new UserMessage { Content = MessageContent.From("hi"), Timestamp = 1 },
+        }, CancellationToken.None);
+        compactor.SetStrategy(new HookStrategy());
+        var none = await compactor.RunAsync(CompactionMode.AfterRun, null, CancellationToken.None);
+        Assert.Equal(CompactionStatus.NothingToCompact, none.Status);
+        Assert.Equal(0, calls);
+    }
+
+    [Fact]
+    public async Task Approve_runs_normally()
+    {
+        var calls = 0;
+        var (compactor, facts, _, events, faux) = Make((_, _) =>
+        {
+            calls++;
+            return Task.FromResult<CompactDecision?>(CompactDecision.Approve());
+        });
+        await SeedAsync(facts);
+        faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("摘要")) });
+
+        var ok = await compactor.RunAsync(CompactionMode.AfterRun, new CompactionParameters(TargetRatio: 0.0001f), CancellationToken.None);
+
+        Assert.Equal(CompactionStatus.Completed, ok.Status);
+        Assert.Equal(1, calls);
+        while (events.Drain(64) > 0) { }
+    }
+
+    [Fact]
+    public void CurrentStrategy_returns_the_registered_strategy()
+    {
+        var (compactor, _, _, _, _) = Make();
+        var before = compactor.CurrentStrategy;
+        Assert.IsType<DefaultCompactionStrategy>(before);
+        var custom = new HookStrategy();
+        compactor.SetStrategy(custom);
+        Assert.Same(custom, compactor.CurrentStrategy);
+        compactor.SetStrategy(before);
+        Assert.Same(before, compactor.CurrentStrategy);
+    }
+
+    private sealed class HookStrategy : ICompactionStrategy
+    {
+        public CompactionPlan Plan(CompactionInput input) => new() { FirstKeptEntryId = string.Empty };
+        public Task<CompactionOutput> SummarizeAsync(CompactionPlan plan, CancellationToken ct) => Task.FromResult(new CompactionOutput());
+    }
+}
