@@ -1,8 +1,12 @@
+using System.Text;
 using System.Text.Json.Nodes;
 using PiUnityAgent.Ai.Types;
 using PiUnityAgent.Core.Agent;
 using PiUnityAgent.Core.Tools;
 using PiUnityAgent.Runtime.Contracts;
+using PiUnityAgent.Runtime.Entries;
+using PiUnityAgent.Runtime.Events;
+using PiUnityAgent.Runtime.Facts;
 using PiUnityAgent.Runtime.Host.Assembly;
 using PiUnityAgent.Runtime.Types;
 
@@ -113,5 +117,873 @@ public sealed class ToolAdapterTests
     {
         Assert.Equal(200 + 1, ToolAdapter.Summarize(new string('b', 201)).Length);
         Assert.Equal(new string('b', 200) + "…", ToolAdapter.Summarize(new string('b', 201)));
+    }
+}
+
+// 工具运行时下半（P5.5 Task 9 起）：Guard 链 / RunToolAsync / ToolContext / 嵌套调用。
+// 文件内私有便利类（同一文件的测试共用）。
+file sealed class DelegateTool : ITool
+{
+    private readonly Func<ToolInvocation, CancellationToken, Task<AgentToolResult>> _execute;
+
+    internal DelegateTool(string name, Func<ToolInvocation, CancellationToken, Task<AgentToolResult>> execute)
+    {
+        Name = name;
+        _execute = execute;
+    }
+
+    public string Name { get; }
+    public string Description => string.Empty;
+    public JsonObject Parameters { get; } = new JsonObject();
+    public SideEffectKind SideEffect => SideEffectKind.Idempotent;
+    public ToolExecutionMode ExecutionMode => ToolExecutionMode.Sequential;
+
+    public JsonNode? PrepareArguments(JsonObject raw) => null;
+
+    public Task<AgentToolResult> ExecuteAsync(ToolInvocation invocation, IToolContext ctx, CancellationToken ct)
+        => _execute(invocation, ct);
+}
+
+file sealed class RecordingGuard : IToolGuard
+{
+    private readonly ToolGuardDecision?[] _decisions;
+    private int _next;
+
+    internal RecordingGuard(List<string> calls, params ToolGuardDecision?[] decisions)
+    {
+        Calls = calls;
+        _decisions = decisions;
+    }
+
+    internal List<string> Calls { get; }
+
+    public ValueTask<ToolGuardDecision?> CheckAsync(ToolInvocation invocation, IToolContext ctx, CancellationToken ct)
+    {
+        Calls.Add(invocation.Name);
+        var decision = _next < _decisions.Length ? _decisions[_next] : null;
+        _next++;
+        return new ValueTask<ToolGuardDecision?>(decision);
+    }
+}
+
+file static class ToolRegistryFixtures
+{
+    internal static (ToolRegistry Registry, SessionFacts Facts, SessionState State, EventDispatcher Events) Create(
+        ITool[] tools, IToolGuard[]? guards = null)
+    {
+        const string key = "k";
+        var facts = SessionFacts.Create(null, "w1", key, null);
+        var events = new EventDispatcher(key);
+        var state = new SessionState(key, events);
+        var registry = new ToolRegistry(
+            Array.Empty<ITool>(),
+            tools,
+            facts,
+            state,
+            events,
+            guards ?? Array.Empty<IToolGuard>(),
+            key);
+        return (registry, facts, state, events);
+    }
+}
+
+public sealed class ToolRuntimeTests
+{
+    private static AgentToolResult Ok(string text) => new AgentToolResult
+    {
+        Content = new ContentBlock[] { new TextContent { Text = text } },
+    };
+
+    private static List<AgentSessionEvent> DrainAll(EventDispatcher events)
+    {
+        var drained = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(drained.Add, null);
+        events.Drain(64);
+        return drained;
+    }
+
+    [Fact]
+    public async Task RunToolAsync_runs_the_guard_chain_and_emits_events_without_touching_history()
+    {
+        var calls = new List<string>();
+        var guard = new RecordingGuard(calls, new ToolGuardDecision { Reason = "blocked" });
+        var echoCalled = 0;
+        var echo = new DelegateTool("echo", (_, _) => { echoCalled++; return Task.FromResult(Ok("echoed")); });
+        var (registry, facts, state, events) = ToolRegistryFixtures.Create(
+            tools: new ITool[] { echo }, guards: new IToolGuard[] { guard });
+
+        var result = await registry.RunToolAsync("echo", new JsonObject { ["x"] = 1 }, CancellationToken.None);
+        var drained = DrainAll(events);
+
+        Assert.True(result.IsError);
+        Assert.Equal("blocked", ToolAdapter.TextOf(result.Content));
+        Assert.Equal(0, echoCalled);
+        Assert.Single(guard.Calls);
+        var started = drained.Single(e => e.Kind == AgentSessionEventKind.ToolStarted).Payload as ToolStartedPayload;
+        var ended = drained.Single(e => e.Kind == AgentSessionEventKind.ToolEnded).Payload as ToolEndedPayload;
+        Assert.False(string.IsNullOrEmpty(started!.CallId));
+        Assert.Null(started.ParentCallId);
+        Assert.True(ended!.IsError);
+        Assert.Equal(started.CallId, ended.CallId);
+        Assert.Empty(state.Messages);
+        Assert.Empty(facts.Index.Path);
+        Assert.Null(state.Status.CurrentTool);
+        Assert.Equal(AgentPhase.Idle, state.Status.Phase);
+    }
+
+    [Fact]
+    public async Task RunToolAsync_passes_through_when_a_guard_allows()
+    {
+        var calls = new List<string>();
+        var guard = new RecordingGuard(calls);
+        var echo = new DelegateTool("echo", (_, _) => Task.FromResult(Ok("echoed")));
+        var (registry, facts, state, events) = ToolRegistryFixtures.Create(
+            tools: new ITool[] { echo }, guards: new IToolGuard[] { guard });
+
+        var result = await registry.RunToolAsync("echo", new JsonObject { ["x"] = 1 }, CancellationToken.None);
+        var drained = DrainAll(events);
+
+        Assert.False(result.IsError);
+        Assert.Equal("echoed", ToolAdapter.TextOf(result.Content));
+        Assert.Equal(new[] { "echo" }, calls);
+        Assert.Equal(2, drained.Count);
+        Assert.Equal(AgentSessionEventKind.ToolStarted, drained[0].Kind);
+        Assert.Equal(AgentSessionEventKind.ToolEnded, drained[1].Kind);
+        var started = Assert.IsType<ToolStartedPayload>(drained[0].Payload);
+        var ended = Assert.IsType<ToolEndedPayload>(drained[1].Payload);
+        Assert.StartsWith("run-", started.CallId);
+        Assert.Equal(12, started.CallId.Length);
+        Assert.Equal(started.CallId, ended.CallId);
+        Assert.Equal("echo", started.ToolName);
+        Assert.Equal("echo", ended.ToolName);
+        Assert.Null(started.ParentCallId);
+        Assert.Null(ended.ParentCallId);
+        Assert.False(ended.IsError);
+        Assert.True(ended.DurationMs >= 0);
+        Assert.Contains("x", started.ArgsSummary);
+        Assert.Equal("echoed", ended.ResultSummary);
+        Assert.Empty(state.Messages);
+        Assert.Empty(facts.Index.Path);
+        Assert.Null(state.Status.CurrentTool);
+        Assert.Equal(AgentPhase.Idle, state.Status.Phase);
+    }
+
+    [Fact]
+    public async Task Unknown_tool_or_bad_arguments_returns_an_error()
+    {
+        var echoCalled = 0;
+        var echo = new DelegateTool("echo", (_, _) => { echoCalled++; return Task.FromResult(Ok("echoed")); });
+        var (registry, facts, state, events) = ToolRegistryFixtures.Create(tools: new ITool[] { echo });
+
+        var missing = await registry.RunToolAsync("missing", new JsonObject(), CancellationToken.None);
+        Assert.True(missing.IsError);
+        Assert.Equal("Tool missing not found", ToolAdapter.TextOf(missing.Content));
+
+        var scalar = await registry.RunToolAsync("echo", JsonValue.Create(1)!, CancellationToken.None);
+        Assert.True(scalar.IsError);
+        Assert.Equal("tool arguments must be a JSON object", ToolAdapter.TextOf(scalar.Content));
+
+        var none = await registry.RunToolAsync("echo", null!, CancellationToken.None);
+        Assert.True(none.IsError);
+        Assert.Equal("tool arguments must be a JSON object", ToolAdapter.TextOf(none.Content));
+
+        await Assert.ThrowsAsync<ArgumentNullException>(
+            () => registry.RunToolAsync(null!, new JsonObject(), CancellationToken.None));
+
+        Assert.Equal(0, echoCalled);
+        Assert.Empty(DrainAll(events));
+        Assert.Empty(state.Messages);
+        Assert.Empty(facts.Index.Path);
+
+        registry.Dispose();
+        await Assert.ThrowsAsync<ObjectDisposedException>(
+            () => registry.RunToolAsync("echo", new JsonObject(), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Guard_chain_runs_in_order_and_short_circuits()
+    {
+        var firstCalls = new List<string>();
+        var secondCalls = new List<string>();
+        var thirdCalls = new List<string>();
+        var first = new RecordingGuard(firstCalls);                                            // null = 放行
+        var second = new RecordingGuard(secondCalls, new ToolGuardDecision { Reason = "denied-by-second" });
+        var third = new RecordingGuard(thirdCalls, new ToolGuardDecision { Reason = "should-not-run" });
+        var echoCalled = 0;
+        var echo = new DelegateTool("echo", (_, _) => { echoCalled++; return Task.FromResult(Ok("echoed")); });
+        var (registry, facts, _, _) = ToolRegistryFixtures.Create(
+            tools: new ITool[] { echo }, guards: new IToolGuard[] { first, second, third });
+
+        var result = await registry.RunToolAsync("echo", new JsonObject(), CancellationToken.None);
+
+        Assert.True(result.IsError);
+        Assert.Equal("denied-by-second", ToolAdapter.TextOf(result.Content));
+        Assert.Equal(0, echoCalled);
+        Assert.Equal(new[] { "echo" }, firstCalls);
+        Assert.Equal(new[] { "echo" }, secondCalls);
+        Assert.Empty(thirdCalls);
+        Assert.Empty(facts.Diagnostics);
+
+        // 第一个就拒绝 → 后面的 Guard 不再被调。
+        var denyFirstCalls = new List<string>();
+        var afterCalls = new List<string>();
+        var denyFirst = new RecordingGuard(denyFirstCalls, new ToolGuardDecision { Reason = "first-denied" });
+        var after = new RecordingGuard(afterCalls);
+        var (registry2, _, _, _) = ToolRegistryFixtures.Create(
+            tools: new ITool[] { echo }, guards: new IToolGuard[] { denyFirst, after });
+
+        var result2 = await registry2.RunToolAsync("echo", new JsonObject(), CancellationToken.None);
+
+        Assert.True(result2.IsError);
+        Assert.Equal("first-denied", ToolAdapter.TextOf(result2.Content));
+        Assert.Equal(new[] { "echo" }, denyFirstCalls);
+        Assert.Empty(afterCalls);
+        Assert.Equal(0, echoCalled);
+    }
+
+    [Fact]
+    public async Task RequireUserConfirmation_is_denied_with_a_diagnostic()
+    {
+        var calls = new List<string>();
+        var guard = new RecordingGuard(calls, new ToolGuardDecision { Reason = "needs-confirm", RequireUserConfirmation = true });
+        var echoCalled = 0;
+        var echo = new DelegateTool("echo", (_, _) => { echoCalled++; return Task.FromResult(Ok("echoed")); });
+        var (registry, facts, _, events) = ToolRegistryFixtures.Create(
+            tools: new ITool[] { echo }, guards: new IToolGuard[] { guard });
+
+        var result = await registry.RunToolAsync("echo", new JsonObject(), CancellationToken.None);
+        var drained = DrainAll(events);
+
+        Assert.True(result.IsError);
+        Assert.Equal("needs-confirm", ToolAdapter.TextOf(result.Content));
+        Assert.Equal(0, echoCalled);
+        var diagnostic = Assert.Single(facts.Diagnostics);
+        Assert.Contains("echo", diagnostic.Message);
+        Assert.Contains("要求用户确认", diagnostic.Message);
+        Assert.Contains("按拒绝处理", diagnostic.Message);
+        var ended = Assert.IsType<ToolEndedPayload>(drained.Single(e => e.Kind == AgentSessionEventKind.ToolEnded).Payload);
+        Assert.True(ended.IsError);
+    }
+
+    [Fact]
+    public async Task RunToolAsync_accounts_tool_usage_into_session_state()
+    {
+        var echo = new DelegateTool("echo", (_, _) => Task.FromResult(new AgentToolResult
+        {
+            Content = new ContentBlock[] { new TextContent { Text = "used" } },
+            Usage = new Usage { Input = 7, Output = 3, TotalTokens = 10 },
+        }));
+        var (registry, _, state, _) = ToolRegistryFixtures.Create(tools: new ITool[] { echo });
+        Assert.Equal(0, state.Usage.TotalTokens);
+
+        var result = await registry.RunToolAsync("echo", new JsonObject(), CancellationToken.None);
+
+        Assert.False(result.IsError);
+        Assert.NotNull(result.Usage);
+        Assert.Equal(7, state.Usage.Input);
+        Assert.Equal(3, state.Usage.Output);
+        Assert.Equal(10, state.Usage.TotalTokens);
+    }
+
+    [Fact]
+    public async Task ToolContext_exposes_snapshots_and_serializes_custom_entries()
+    {
+        IToolContext? captured = null;
+        string? probeId = null;
+        string? otherId = null;
+        string? emptyId = null;
+        IReadOnlyList<CustomEntrySnapshot>? notes = null;
+        IReadOnlyList<CustomEntrySnapshot>? capped = null;
+        IReadOnlyList<CustomEntrySnapshot>? others = null;
+        IReadOnlyList<CustomEntrySnapshot>? none = null;
+        string? currentToolDuring = null;
+
+        var probe = new StubTool("probe")
+        {
+            OnExecute = (_, ctx, _) =>
+            {
+                captured = ctx;
+                currentToolDuring = ctx.Status.CurrentTool;
+                probeId = ctx.AppendEntry("probe.note", new { Text = "你好", Count = 2 });
+                otherId = ctx.AppendEntry("probe.other", new JsonObject { ["k"] = 1 });
+                emptyId = ctx.AppendEntry("probe.note");
+                notes = ctx.GetCustomEntries("probe.note");
+                capped = ctx.GetCustomEntries("probe.note", max: 1);
+                others = ctx.GetCustomEntries("probe.other");
+                none = ctx.GetCustomEntries("probe.note", max: 0);
+                return Task.FromResult(Ok("probed"));
+            },
+        };
+
+        var (registry, facts, state, events) = ToolRegistryFixtures.Create(tools: new ITool[] { probe });
+        state.SetModel("model-x", "provider-y", 128000);
+        state.PublishMessages(new Message[]
+        {
+            new UserMessage { Content = MessageContent.From("hi"), Timestamp = 1 },
+        });
+
+        var result = await registry.RunToolAsync("probe", new JsonObject(), CancellationToken.None);
+        var drained = DrainAll(events);
+
+        Assert.False(result.IsError);
+        Assert.NotNull(captured);
+        Assert.Equal("k", captured!.SessionKey);
+        Assert.Same(state.Status, captured.Status);
+        Assert.Equal("provider-y", captured.Status.ProviderName);
+        Assert.Equal("model-x", captured.Status.ModelName);
+        Assert.Equal("probe", currentToolDuring);
+        Assert.Null(state.Status.CurrentTool);
+        Assert.Same(state.Messages, captured.RecentMessages);
+        Assert.Single(captured.RecentMessages);
+        Assert.NotNull(captured.Documents);
+
+        // AppendEntry：8-hex id、序列化成 JsonNode、立刻进 Path；别 type 隔离；max 生效；max <= 0 为空。
+        Assert.NotNull(probeId);
+        Assert.Equal(8, probeId!.Length);
+        Assert.All(probeId, ch => Assert.True(Uri.IsHexDigit(ch)));
+        Assert.NotEqual(probeId, otherId);
+        Assert.NotEqual(probeId, emptyId);
+        Assert.Equal(3, facts.Index.Path.Count);
+        Assert.All(facts.Index.Path, e => Assert.IsType<CustomEntry>(e));
+
+        Assert.NotNull(notes);
+        Assert.Equal(new[] { probeId, emptyId }, notes!.Select(n => n.EntryId));
+        var data = Assert.IsType<JsonObject>(notes[0].Data);
+        Assert.Equal("你好", data["text"]!.GetValue<string>());
+        Assert.Equal(2, data["count"]!.GetValue<int>());
+        Assert.Null(notes[1].Data);
+        Assert.Equal(facts.Get(probeId)!.TimestampUtcTicks, notes[0].TimestampUtcTicks);
+
+        Assert.NotNull(capped);
+        Assert.Equal(new[] { emptyId }, capped!.Select(n => n.EntryId));
+        Assert.NotNull(others);
+        Assert.Equal(new[] { otherId }, others!.Select(n => n.EntryId));
+        Assert.Equal(1, ((JsonObject)others[0].Data!)["k"]!.GetValue<int>());
+        Assert.NotNull(none);
+        Assert.Empty(none!);
+
+        // AppendEntry 不发 EntryAppended（这里只有 RunToolAsync 的两条工具事件）。
+        Assert.DoesNotContain(drained, e => e.Kind == AgentSessionEventKind.EntryAppended);
+        Assert.Equal(2, drained.Count);
+    }
+
+    [Fact]
+    public async Task AppendEntry_lands_in_the_branch_without_EntryAppended()
+    {
+        var files = new MemoryFileStore();
+        var store = new JsonlSessionStore(files, "sessions/tool-context.jsonl");
+        var facts = SessionFacts.Create(store, "w1", "k", files);
+        var events = new EventDispatcher("k");
+        var state = new SessionState("k", events);
+        var registry = new ToolRegistry(
+            Array.Empty<ITool>(), Array.Empty<ITool>(), facts, state, events, Array.Empty<IToolGuard>(), "k");
+        var invocation = new ToolInvocation("call-1", "call-1", "probe", new JsonObject());
+        var ctx = new ToolContext(facts, state, "k", invocation, new NestedCallRecorder("call-1"), registry);
+
+        // 还没对话：AppendEntry 只进索引与 _pendingSetup，不建文件（懒创建）。
+        var beforeId = ctx.AppendEntry("probe.note", new { Phase = "before" });
+        Assert.False(store.Exists);
+        Assert.Null(facts.SessionFile);
+        Assert.Contains(facts.Index.Path, e => e.Id == beforeId);
+
+        // 令会话已有 header：一条 user 消息触发首写（header → 排队的 custom → 这条消息）。
+        await facts.AppendAsync(new MessageEntry
+        {
+            Message = new UserMessage { Content = MessageContent.From("hi"), Timestamp = 1 },
+        }, CancellationToken.None);
+        Assert.True(store.Exists);
+
+        // 已建 header：立刻进 Path（leaf 末尾），Flush 后能在文件里读回。
+        var afterId = ctx.AppendEntry("probe.note", new { Phase = "after" });
+        Assert.Equal(8, afterId.Length);
+        var entry = Assert.Single(facts.Index.Path.OfType<CustomEntry>(), c => c.Id == afterId);
+        Assert.Equal("probe.note", entry.CustomType);
+        Assert.Equal("after", ((JsonObject)entry.Data!)["phase"]!.GetValue<string>());
+        Assert.Same(entry, facts.Index.Path[facts.Index.Path.Count - 1]);
+
+        await facts.FlushAsync(CancellationToken.None);
+        var read = await store.ReadAllAsync(CancellationToken.None);
+        Assert.Contains(read.OfType<CustomEntry>(), c => c.Id == afterId && c.CustomType == "probe.note");
+        Assert.Contains(read.OfType<CustomEntry>(), c => c.Id == beforeId && c.CustomType == "probe.note");
+
+        // 读回按分支顺序（旧→新）。
+        var notes = ctx.GetCustomEntries("probe.note");
+        Assert.Equal(new[] { beforeId, afterId }, notes.Select(n => n.EntryId));
+
+        // 不发 EntryAppended。
+        var drained = DrainAll(events);
+        Assert.DoesNotContain(drained, e => e.Kind == AgentSessionEventKind.EntryAppended);
+
+        Assert.Throws<ArgumentNullException>(() => ctx.AppendEntry(null!));
+    }
+
+    [Fact]
+    public async Task InjectMessageAsync_is_a_P5_8_placeholder()
+    {
+        var (registry, facts, state, _) = ToolRegistryFixtures.Create(tools: Array.Empty<ITool>());
+        var ctx = new ToolContext(
+            facts, state, "k",
+            new ToolInvocation("call-1", "call-1", "probe", new JsonObject()),
+            new NestedCallRecorder("call-1"), registry);
+
+        var ex = await Assert.ThrowsAsync<NotImplementedException>(
+            () => ctx.InjectMessageAsync(new InjectedMessage("hi", "test.type"), CancellationToken.None));
+
+        Assert.Contains("P5.8", ex.Message);
+    }
+
+    [Fact]
+    public async Task Agent_tool_snapshots_follow_registration_order_and_active_set()
+    {
+        var (registry, _, _, _) = ToolRegistryFixtures.Create(tools: new ITool[]
+        {
+            new DelegateTool("a", (_, _) => Task.FromResult(Ok("a"))),
+            new DelegateTool("b", (_, _) => Task.FromResult(Ok("b"))),
+        });
+
+        Assert.Equal(new[] { "a", "b" }, registry.AllAgentTools.Select(t => t.Name));
+        Assert.Equal(new[] { "a", "b" }, registry.ActiveAgentTools.Select(t => t.Name));
+        Assert.Same(registry.AllAgentTools[0], registry.ActiveAgentTools[0]);
+        var initialActive = registry.ActiveAgentTools;
+        Assert.Same(initialActive, registry.ActiveAgentTools);
+
+        registry.SetActiveTools(new[] { "b" });
+        Assert.NotSame(initialActive, registry.ActiveAgentTools);
+        Assert.Equal(new[] { "b" }, registry.ActiveAgentTools.Select(t => t.Name));
+        Assert.Same(registry.AllAgentTools[1], registry.ActiveAgentTools[0]);   // 适配器缓存：同一次注册同一实例
+        Assert.Equal(new[] { "a", "b" }, registry.AllAgentTools.Select(t => t.Name));
+
+        registry.SetActiveTools(Array.Empty<string>());
+        Assert.Empty(registry.ActiveAgentTools);
+        Assert.Equal(new[] { "a", "b" }, registry.AllAgentTools.Select(t => t.Name));
+    }
+
+    [Fact]
+    public async Task Nested_calls_run_through_the_pipeline_and_record_results()
+    {
+        var guardCalls = new List<string>();
+        var guard = new RecordingGuard(guardCalls);
+        var innerCalled = 0;
+        IToolContext? innerCtx = null;
+        var inner = new StubTool("inner")
+        {
+            Prepare = raw => raw,       // “不加工”以原参数返回（StubTool 的默认 Prepare 返回 null 会被 Core 归一成空对象）
+            OnExecute = (inv, ctx, _) =>
+            {
+                innerCalled++;
+                innerCtx = ctx;
+                return Task.FromResult(Ok("inner-ok:" + inv.Arguments!["x"]!.GetValue<int>()));
+            },
+        };
+        var (registry, facts, state, events) = ToolRegistryFixtures.Create(
+            tools: new ITool[] { inner }, guards: new IToolGuard[] { guard });
+
+        var parent = new ToolInvocation("call-parent", "call-parent", "outer", new JsonObject());
+        var recorder = new NestedCallRecorder(parent.ToolCallId);
+        var args = new JsonObject { ["x"] = 7 };
+
+        var outcome = await registry.ExecuteNestedAsync(parent, recorder, "inner", args, CancellationToken.None);
+        var drained = DrainAll(events);
+
+        Assert.False(outcome.IsError);
+        Assert.Equal("inner-ok:7", ToolAdapter.TextOf(outcome.Result.Content));
+        Assert.Equal(1, innerCalled);
+        Assert.Equal(new[] { "inner" }, guardCalls);
+        Assert.Equal("inner", outcome.ToolCall.Name);
+        Assert.StartsWith("nst-", outcome.ToolCall.Id);
+        Assert.Equal(12, outcome.ToolCall.Id.Length);
+        Assert.Equal(7, outcome.ToolCall.Arguments["x"]!.GetValue<int>());
+        Assert.NotNull(innerCtx);
+        Assert.Equal("k", innerCtx!.SessionKey);
+
+        var argsBytes = Encoding.UTF8.GetByteCount(args.ToJsonString());
+        Assert.Equal(1, recorder.CallCount);
+        Assert.Equal(argsBytes, recorder.TotalArgsBytes);
+        Assert.True(recorder.Complete);
+        var snapshot = recorder.Snapshot();
+        Assert.NotNull(snapshot);
+        Assert.True(snapshot!.Complete);
+        var record = Assert.Single(snapshot.Calls);
+        Assert.Equal(outcome.ToolCall.Id, record.Id);
+        Assert.Equal("inner", record.Name);
+        Assert.Equal(NestedToolCallStatus.Ok, record.Status);
+        Assert.NotNull(record.DurationMs);
+        Assert.True(record.DurationMs >= 0);
+        Assert.Null(record.Error);
+        Assert.Equal(7, record.Arguments!["x"]!.GetValue<int>());
+        Assert.Null(record.ArgumentsBytes);
+
+        Assert.Equal(2, drained.Count);
+        var started = Assert.IsType<ToolStartedPayload>(drained[0].Payload);
+        var ended = Assert.IsType<ToolEndedPayload>(drained[1].Payload);
+        Assert.Equal(AgentSessionEventKind.ToolStarted, drained[0].Kind);
+        Assert.Equal(AgentSessionEventKind.ToolEnded, drained[1].Kind);
+        Assert.Equal(outcome.ToolCall.Id, started.CallId);
+        Assert.Equal(outcome.ToolCall.Id, ended.CallId);
+        Assert.Equal("inner", started.ToolName);
+        Assert.Equal("inner", ended.ToolName);
+        Assert.Equal(parent.ToolCallId, started.ParentCallId);
+        Assert.Equal(parent.ToolCallId, ended.ParentCallId);
+        Assert.False(ended.IsError);
+        Assert.Equal("inner-ok:7", ended.ResultSummary);
+        Assert.Contains("x", started.ArgsSummary);
+
+        // 局部递归器不登记进暂存表（只有顶层递归器进表）。
+        Assert.Null(registry.TryTakeNestedCalls(outcome.ToolCall.Id));
+        Assert.Null(registry.TryTakeNestedCalls(parent.ToolCallId));
+        Assert.Empty(state.Messages);
+        Assert.Empty(facts.Index.Path);
+        Assert.Equal(AgentPhase.Idle, state.Status.Phase);
+        Assert.Null(state.Status.CurrentTool);
+    }
+
+    [Fact]
+    public async Task Nested_unknown_tool_and_failing_tool_are_recorded_as_errors()
+    {
+        var failing = new DelegateTool("fail", (_, _) => Task.FromResult(AgentToolResult.FromError("boom")));
+        var throwing = new DelegateTool("throws", (_, _) => throw new InvalidOperationException("kaput"));
+        var (registry, _, _, events) = ToolRegistryFixtures.Create(tools: new ITool[] { failing, throwing });
+        var parent = new ToolInvocation("call-p", "call-p", "outer", new JsonObject());
+        var recorder = new NestedCallRecorder("call-p");
+
+        var missing = await registry.ExecuteNestedAsync(parent, recorder, "missing", null, CancellationToken.None);
+        Assert.True(missing.IsError);
+        Assert.Equal("Tool missing not found", ToolAdapter.TextOf(missing.Result.Content));
+        Assert.StartsWith("nst-", missing.ToolCall.Id);
+
+        var badArgs = await registry.ExecuteNestedAsync(parent, recorder, "fail", JsonValue.Create("x"), CancellationToken.None);
+        Assert.True(badArgs.IsError);
+        Assert.Equal("tool arguments must be a JSON object", ToolAdapter.TextOf(badArgs.Result.Content));
+
+        var failed = await registry.ExecuteNestedAsync(parent, recorder, "fail", new JsonObject(), CancellationToken.None);
+        Assert.True(failed.IsError);
+        Assert.Equal("boom", ToolAdapter.TextOf(failed.Result.Content));
+
+        var threw = await registry.ExecuteNestedAsync(parent, recorder, "throws", new JsonObject(), CancellationToken.None);
+        Assert.True(threw.IsError);
+        Assert.Contains("kaput", ToolAdapter.TextOf(threw.Result.Content));
+
+        var snapshot = recorder.Snapshot();
+        Assert.NotNull(snapshot);
+        Assert.True(snapshot!.Complete);
+        Assert.Equal(4, snapshot.Calls.Count);
+        Assert.All(snapshot.Calls, c => Assert.Equal(NestedToolCallStatus.Error, c.Status));
+        Assert.Equal("Tool missing not found", snapshot.Calls[0].Error);
+        Assert.Equal("tool arguments must be a JSON object", snapshot.Calls[1].Error);
+        Assert.Equal("boom", snapshot.Calls[2].Error);
+        Assert.Contains("kaput", snapshot.Calls[3].Error!);
+        Assert.Equal(4, recorder.CallCount);
+
+        // 未知工具与非对象参数不进管线（不发事件）；后两个走了管线。
+        Assert.Equal(4, DrainAll(events).Count);
+    }
+
+    [Fact]
+    public async Task Nested_quota_rejections_mark_unfinished_and_truncate_error()
+    {
+        var innerCalled = 0;
+        var inner = new DelegateTool("inner", (_, _) => { innerCalled++; return Task.FromResult(Ok("ok")); });
+        var (registry, _, _, events) = ToolRegistryFixtures.Create(tools: new ITool[] { inner });
+        var parent = new ToolInvocation("call-parent", "call-parent", "outer", new JsonObject());
+
+        // 1) 第 257 次被拒（前 256 次照常执行）。
+        var countRecorder = new NestedCallRecorder("call-parent");
+        for (var i = 0; i < NestedCallRecorder.MaxCalls; i++)
+        {
+            var ok = await registry.ExecuteNestedAsync(parent, countRecorder, "inner", new JsonObject(), CancellationToken.None);
+            Assert.False(ok.IsError);
+        }
+
+        Assert.Equal(NestedCallRecorder.MaxCalls, countRecorder.CallCount);
+        Assert.Equal(NestedCallRecorder.MaxCalls, innerCalled);
+        Assert.True(countRecorder.Complete);
+
+        var eventsBefore = events.Count;
+        var overCount = await registry.ExecuteNestedAsync(parent, countRecorder, "inner", new JsonObject(), CancellationToken.None);
+        var overCountText = ToolAdapter.TextOf(overCount.Result.Content);
+
+        Assert.True(overCount.IsError);
+        Assert.StartsWith("nested call limit exceeded", overCountText);
+        Assert.True(overCountText.Length <= NestedCallRecorder.MaxErrorChars);
+        Assert.Equal(NestedCallRecorder.MaxCalls, innerCalled);       // 不执行
+        Assert.Equal(eventsBefore, events.Count);                      // 不发事件
+        Assert.False(countRecorder.Complete);
+        Assert.Equal(NestedCallRecorder.MaxCalls, countRecorder.CallCount);
+        Assert.StartsWith("nst-", overCount.ToolCall.Id);
+
+        var countSnapshot = countRecorder.Snapshot();
+        Assert.NotNull(countSnapshot);
+        Assert.False(countSnapshot!.Complete);
+        Assert.Equal(NestedCallRecorder.MaxCalls + 1, countSnapshot.Calls.Count);
+        var rejected = countSnapshot.Calls[countSnapshot.Calls.Count - 1];
+        Assert.Equal(overCount.ToolCall.Id, rejected.Id);
+        Assert.Equal("inner", rejected.Name);
+        Assert.Equal(NestedToolCallStatus.Unfinished, rejected.Status);
+        Assert.StartsWith("nested call limit exceeded", rejected.Error!);
+        Assert.Equal(Encoding.UTF8.GetByteCount(new JsonObject().ToJsonString()), rejected.ArgumentsBytes!.Value);
+        Assert.Null(rejected.Arguments);
+
+        // 2) 单次参数 > 8KB。
+        var calledBeforeBig = innerCalled;
+        var bigRecorder = new NestedCallRecorder("call-parent");
+        var big = new JsonObject { ["s"] = new string('a', NestedCallRecorder.MaxArgsBytes) };
+        var bigBytes = Encoding.UTF8.GetByteCount(big.ToJsonString());
+        Assert.True(bigBytes > NestedCallRecorder.MaxArgsBytes);
+
+        var tooBig = await registry.ExecuteNestedAsync(parent, bigRecorder, "inner", big, CancellationToken.None);
+
+        Assert.True(tooBig.IsError);
+        Assert.StartsWith("nested call limit exceeded", ToolAdapter.TextOf(tooBig.Result.Content));
+        Assert.Equal(calledBeforeBig, innerCalled);
+        Assert.False(bigRecorder.Complete);
+        Assert.Equal(0, bigRecorder.CallCount);
+        var bigSnapshot = bigRecorder.Snapshot();
+        Assert.NotNull(bigSnapshot);
+        Assert.False(bigSnapshot!.Complete);
+        var bigRecord = Assert.Single(bigSnapshot.Calls);
+        Assert.Equal(NestedToolCallStatus.Unfinished, bigRecord.Status);
+        Assert.Equal(bigBytes, bigRecord.ArgumentsBytes!.Value);
+        Assert.Null(bigRecord.Arguments);
+
+        // 3) 累计参数 > 32KB（每次都在 8KB 以内）。
+        var calledBeforeTotal = innerCalled;
+        var totalRecorder = new NestedCallRecorder("call-parent");
+        var chunk = new JsonObject { ["s"] = new string('b', 7000) };
+        var chunkBytes = Encoding.UTF8.GetByteCount(chunk.ToJsonString());
+        Assert.True(chunkBytes <= NestedCallRecorder.MaxArgsBytes);
+
+        var accepted = 0;
+        while (totalRecorder.TotalArgsBytes + chunkBytes <= NestedCallRecorder.MaxTotalArgsBytes)
+        {
+            var ok = await registry.ExecuteNestedAsync(parent, totalRecorder, "inner", chunk, CancellationToken.None);
+            Assert.False(ok.IsError);
+            accepted++;
+        }
+
+        Assert.Equal(4, accepted);
+        Assert.Equal(calledBeforeTotal + 4, innerCalled);
+        var overTotal = await registry.ExecuteNestedAsync(parent, totalRecorder, "inner", chunk, CancellationToken.None);
+
+        Assert.True(overTotal.IsError);
+        Assert.StartsWith("nested call limit exceeded", ToolAdapter.TextOf(overTotal.Result.Content));
+        Assert.False(totalRecorder.Complete);
+        Assert.Equal(4, totalRecorder.CallCount);
+        Assert.Equal(calledBeforeTotal + 4, innerCalled);
+        var totalSnapshot = totalRecorder.Snapshot();
+        Assert.NotNull(totalSnapshot);
+        Assert.False(totalSnapshot!.Complete);
+        var totalRejected = totalSnapshot.Calls[totalSnapshot.Calls.Count - 1];
+        Assert.Equal(NestedToolCallStatus.Unfinished, totalRejected.Status);
+        Assert.Equal(chunkBytes, totalRejected.ArgumentsBytes!.Value);
+
+        // 4) 错误文本截断到 500 字符。
+        var longError = new DelegateTool("loud", (_, _) => Task.FromResult(AgentToolResult.FromError(new string('e', 2000))));
+        var (registry2, _, _, _) = ToolRegistryFixtures.Create(tools: new ITool[] { inner, longError });
+        var loudRecorder = new NestedCallRecorder("call-parent");
+        var loud = await registry2.ExecuteNestedAsync(parent, loudRecorder, "loud", new JsonObject(), CancellationToken.None);
+
+        Assert.True(loud.IsError);
+        var loudSnapshot = loudRecorder.Snapshot();
+        Assert.NotNull(loudSnapshot);
+        var loudRecord = Assert.Single(loudSnapshot!.Calls);
+        Assert.Equal(NestedToolCallStatus.Error, loudRecord.Status);
+        Assert.Equal(NestedCallRecorder.MaxErrorChars, loudRecord.Error!.Length);
+        Assert.Equal(new string('e', NestedCallRecorder.MaxErrorChars), loudRecord.Error);
+
+        // 5) 超长工具名触发的配额拒绝也截断到 500。
+        var longName = "very-long-tool-" + new string('n', 600);
+        var longNameRecorder = new NestedCallRecorder("call-parent");
+        var rejectedLong = await registry2.ExecuteNestedAsync(parent, longNameRecorder, longName, big, CancellationToken.None);
+
+        Assert.True(rejectedLong.IsError);
+        var rejectedLongText = ToolAdapter.TextOf(rejectedLong.Result.Content);
+        Assert.Equal(NestedCallRecorder.MaxErrorChars, rejectedLongText.Length);
+        Assert.StartsWith("nested call limit exceeded", rejectedLongText);
+        var longNameSnapshot = longNameRecorder.Snapshot();
+        Assert.NotNull(longNameSnapshot);
+        var longNameRecord = Assert.Single(longNameSnapshot!.Calls);
+        Assert.Equal(NestedToolCallStatus.Unfinished, longNameRecord.Status);
+        Assert.Equal(NestedCallRecorder.MaxErrorChars, longNameRecord.Error!.Length);
+        Assert.Equal(rejectedLongText, longNameRecord.Error);
+    }
+
+    [Fact]
+    public async Task Nested_calls_use_parent_call_id_chain()
+    {
+        AgentToolCallOutcome? innerOutcome = null;
+        var inner = new DelegateTool("inner", (_, _) => Task.FromResult(Ok("inner-done")));
+        var outer = new StubTool("outer")
+        {
+            OnExecute = async (_, ctx, ct) =>
+            {
+                innerOutcome = await ctx.ExecuteToolAsync("inner", new JsonObject { ["k"] = 1 }, ct);
+                return Ok("outer-done");
+            },
+        };
+        var (registry, facts, state, events) = ToolRegistryFixtures.Create(tools: new ITool[] { outer, inner });
+
+        var result = await registry.RunToolAsync("outer", new JsonObject(), CancellationToken.None);
+        var drained = DrainAll(events);
+
+        Assert.False(result.IsError);
+        Assert.Equal("outer-done", ToolAdapter.TextOf(result.Content));
+        Assert.NotNull(innerOutcome);
+        Assert.False(innerOutcome!.IsError);
+        Assert.Equal("inner-done", ToolAdapter.TextOf(innerOutcome.Result.Content));
+
+        Assert.Equal(4, drained.Count);
+        var outerStarted = Assert.IsType<ToolStartedPayload>(drained[0].Payload);
+        var innerStarted = Assert.IsType<ToolStartedPayload>(drained[1].Payload);
+        var innerEnded = Assert.IsType<ToolEndedPayload>(drained[2].Payload);
+        var outerEnded = Assert.IsType<ToolEndedPayload>(drained[3].Payload);
+        Assert.Equal(AgentSessionEventKind.ToolStarted, drained[0].Kind);
+        Assert.Equal(AgentSessionEventKind.ToolStarted, drained[1].Kind);
+        Assert.Equal(AgentSessionEventKind.ToolEnded, drained[2].Kind);
+        Assert.Equal(AgentSessionEventKind.ToolEnded, drained[3].Kind);
+
+        Assert.Equal("outer", outerStarted.ToolName);
+        Assert.Null(outerStarted.ParentCallId);
+        Assert.StartsWith("run-", outerStarted.CallId);
+        Assert.Equal(12, outerStarted.CallId.Length);
+
+        Assert.Equal("inner", innerStarted.ToolName);
+        Assert.Equal(outerStarted.CallId, innerStarted.ParentCallId);
+        Assert.StartsWith("nst-", innerStarted.CallId);
+        Assert.NotEqual(outerStarted.CallId, innerStarted.CallId);
+
+        Assert.Equal(innerStarted.CallId, innerEnded.CallId);
+        Assert.Equal(outerStarted.CallId, innerEnded.ParentCallId);
+        Assert.Equal("inner", innerEnded.ToolName);
+        Assert.False(innerEnded.IsError);
+        Assert.Equal("inner-done", innerEnded.ResultSummary);
+
+        Assert.Equal(outerStarted.CallId, outerEnded.CallId);
+        Assert.Null(outerEnded.ParentCallId);
+        Assert.Equal("outer", outerEnded.ToolName);
+        Assert.False(outerEnded.IsError);
+        Assert.Equal("outer-done", outerEnded.ResultSummary);
+
+        Assert.Empty(state.Messages);
+        Assert.Empty(facts.Index.Path);
+        Assert.Null(state.Status.CurrentTool);
+        Assert.Equal(AgentPhase.Idle, state.Status.Phase);
+
+        // RunToolAsync 结束后自己把顶层递归器取走（不悬挂）。
+        Assert.Null(registry.TryTakeNestedCalls(outerStarted.CallId));
+    }
+
+    [Fact]
+    public async Task Grandchild_calls_are_dropped_and_only_direct_children_attach()
+    {
+        var cCalled = 0;
+        var c = new DelegateTool("c", (_, _) => { cCalled++; return Task.FromResult(Ok("c-done")); });
+        var b = new StubTool("b")
+        {
+            OnExecute = async (_, ctx, ct) =>
+            {
+                var inner = await ctx.ExecuteToolAsync("c", new JsonObject(), ct);
+                Assert.False(inner.IsError);
+                Assert.Equal("c-done", ToolAdapter.TextOf(inner.Result.Content));
+                return Ok("b-done");
+            },
+        };
+        var a = new StubTool("a")
+        {
+            OnExecute = async (_, ctx, ct) =>
+            {
+                var inner = await ctx.ExecuteToolAsync("b", new JsonObject(), ct);
+                Assert.False(inner.IsError);
+                Assert.Equal("b-done", ToolAdapter.TextOf(inner.Result.Content));
+                return Ok("a-done");
+            },
+        };
+        var (registry, _, _, events) = ToolRegistryFixtures.Create(tools: new ITool[] { a, b, c });
+
+        // 顶层 A（走 Core 的那条路：调适配器 Execute）→ B → C。
+        var adapterA = registry.AllAgentTools.Single(t => t.Name == "a");
+        var resultA = await adapterA.Execute("call-a", new JsonObject(), CancellationToken.None, null);
+
+        Assert.False(resultA.IsError);
+        Assert.Equal("a-done", ToolAdapter.TextOf(resultA.Content));
+        Assert.Equal(1, cCalled);
+
+        // A 的 Snapshot 只有直接子调用 B（C 不挂上来）。
+        var nestedA = registry.TryTakeNestedCalls("call-a");
+        Assert.NotNull(nestedA);
+        Assert.True(nestedA!.Complete);
+        var onlyB = Assert.Single(nestedA.Calls);
+        Assert.Equal("b", onlyB.Name);
+        Assert.Equal(NestedToolCallStatus.Ok, onlyB.Status);
+        Assert.DoesNotContain(nestedA.Calls, r => r.Name == "c");
+
+        var drained = DrainAll(events);
+        var bStarted = drained
+            .Where(e => e.Kind == AgentSessionEventKind.ToolStarted)
+            .Select(e => Assert.IsType<ToolStartedPayload>(e.Payload))
+            .Single(p => p.ToolName == "b");
+        Assert.Equal("call-a", bStarted.ParentCallId);
+        var cStarted = drained
+            .Where(e => e.Kind == AgentSessionEventKind.ToolStarted)
+            .Select(e => Assert.IsType<ToolStartedPayload>(e.Payload))
+            .Single(p => p.ToolName == "c");
+        Assert.Equal(bStarted.CallId, cStarted.ParentCallId);
+
+        // B 的局部递归器随 B 结束丢弃：不登记进暂存表。
+        Assert.Null(registry.TryTakeNestedCalls(bStarted.CallId));
+
+        // 当 B 自己就是顶层调用时，它的 Snapshot 里有直接子调用 C（每层只挂直接子调用）。
+        var adapterB = registry.AllAgentTools.Single(t => t.Name == "b");
+        var resultB = await adapterB.Execute("call-b", new JsonObject(), CancellationToken.None, null);
+        Assert.False(resultB.IsError);
+        var nestedB = registry.TryTakeNestedCalls("call-b");
+        Assert.NotNull(nestedB);
+        var onlyC = Assert.Single(nestedB!.Calls);
+        Assert.Equal("c", onlyC.Name);
+        Assert.Equal(NestedToolCallStatus.Ok, onlyC.Status);
+        Assert.Equal(2, cCalled);
+    }
+
+    [Fact]
+    public async Task Top_level_tool_records_multiple_nested_calls_in_order()
+    {
+        var leafCalled = 0;
+        var leaf = new DelegateTool("leaf", (_, _) => { leafCalled++; return Task.FromResult(Ok("leaf")); });
+        var side = new DelegateTool("side", (_, _) => Task.FromResult(Ok("side")));
+        var middle = new StubTool("middle")
+        {
+            OnExecute = async (_, ctx, ct) =>
+            {
+                var r = await ctx.ExecuteToolAsync("leaf", new JsonObject(), ct);
+                Assert.False(r.IsError);
+                return Ok("middle");
+            },
+        };
+        var outer = new StubTool("outer")
+        {
+            OnExecute = async (_, ctx, ct) =>
+            {
+                var first = await ctx.ExecuteToolAsync("middle", new JsonObject(), ct);
+                Assert.False(first.IsError);
+                var second = await ctx.ExecuteToolAsync("side", new JsonObject(), ct);
+                Assert.False(second.IsError);
+                var third = await ctx.ExecuteToolAsync("middle", new JsonObject(), ct);
+                Assert.False(third.IsError);
+                return Ok("outer");
+            },
+        };
+        var (registry, _, _, _) = ToolRegistryFixtures.Create(tools: new ITool[] { outer, middle, side, leaf });
+
+        var adapter = registry.AllAgentTools.Single(t => t.Name == "outer");
+        var result = await adapter.Execute("call-outer", new JsonObject(), CancellationToken.None, null);
+
+        Assert.False(result.IsError);
+        Assert.Equal(2, leafCalled);
+        var nested = registry.TryTakeNestedCalls("call-outer");
+        Assert.NotNull(nested);
+        Assert.True(nested!.Complete);
+        Assert.Equal(new[] { "middle", "side", "middle" }, nested.Calls.Select(c => c.Name));
+        Assert.All(nested.Calls, c => Assert.Equal(NestedToolCallStatus.Ok, c.Status));
+        Assert.DoesNotContain(nested.Calls, c => c.Name == "leaf");
+        Assert.Null(registry.TryTakeNestedCalls("call-outer"));
     }
 }

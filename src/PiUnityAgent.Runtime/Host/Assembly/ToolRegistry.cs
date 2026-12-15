@@ -1,8 +1,15 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Text;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
+using PiUnityAgent.Ai.Types;
+using PiUnityAgent.Core.Agent;
+using PiUnityAgent.Core.Tools;
 using PiUnityAgent.Runtime.Contracts;
+using PiUnityAgent.Runtime.Events;
 using PiUnityAgent.Runtime.Types;
 
 namespace PiUnityAgent.Runtime.Host.Assembly;
@@ -24,10 +31,10 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 /// <para><b><see cref="Dispose"/> 不清依赖引用</b>：它没有非托管资源；清空只会把"关闭超时后仍在飞的 run"变成 NRE
 /// （<c>spec</c> §4.9）。销毁后外部入口（<see cref="SetActiveTools"/> / <see cref="GetCatalogAsync"/>）抛
 /// <see cref="ObjectDisposedException"/>。</para>
-/// <para><b>本 task（Task 8）只交上半</b>：注册 / 合并 / active / <see cref="ToolInfo"/>。<c>ActiveAgentTools</c> /
-/// <c>AllAgentTools</c> / <c>CheckGuardAsync</c> / <c>RunToolAsync</c> / <c>ExecuteNestedAsync</c> /
-/// <c>TryTakeNestedCalls</c> 归 Task 9；构造函数的 <c>events</c> / <c>guards</c> / <c>sessionKey</c> 本 task 先不存字段
-/// （避免 CS0414；Task 9 加 <c>_events</c> / <c>_guards</c> / <c>_sessionKey</c>）。</para>
+/// <para><b>下半（Task 9）</b>：适配器缓存（<see cref="AllAgentTools"/> / <see cref="ActiveAgentTools"/>）、
+/// Guard 链（<see cref="CheckGuardAsync"/>）、程序化调用（<see cref="RunToolAsync"/>）、嵌套调用
+/// （<see cref="ExecuteNestedAsync"/> / <see cref="TryTakeNestedCalls"/>）。嵌套调用走完整管线
+/// （<c>Core.Agent.ToolExecution.RunToolCallAsync</c>），事件由本类自己发（嵌套不经过 <c>AgentLoop</c> 的 emit）。</para>
 /// </remarks>
 internal sealed class ToolRegistry : IDisposable
 {
@@ -36,12 +43,35 @@ internal sealed class ToolRegistry : IDisposable
 
     private readonly SessionFacts _facts;
     private readonly SessionState _state;
+    private readonly EventDispatcher _events;
+    private readonly IReadOnlyList<IToolGuard> _guards;
+    private readonly string _sessionKey;
 
-    /// <summary>保护 <see cref="_active"/> 的换引用与 <c>Status.ActiveToolNames</c> 的同步写入（主线程写、loop 线程读）。</summary>
+    /// <summary>保护 <see cref="_active"/> / <see cref="_activeAgentTools"/> 的换引用与
+    /// <c>Status.ActiveToolNames</c> 的同步写入（主线程写、loop 线程读）。</summary>
     private readonly object _gate = new object();
 
     /// <summary>当前 active 的 <see cref="ITool"/> 快照（注册序）。只换引用、不原地改。</summary>
     private ITool[] _active;
+
+    /// <summary>适配器缓存：<b>按 <see cref="ITool"/> 引用相等</b>（同一次注册只 <c>ToAgentTool</c> 一次）。构造后只读。</summary>
+    private readonly Dictionary<ITool, AgentTool> _adapters;
+
+    /// <summary>全注册表的适配器快照（注册序）。构造后只读。</summary>
+    private readonly AgentTool[] _allAgentTools;
+
+    /// <summary>当前 active 的适配器快照（注册序）；<see cref="SetActiveTools"/> 换引用。</summary>
+    private AgentTool[] _activeAgentTools;
+
+    /// <summary>暂存表的锁：只护 <see cref="_pendingNested"/> 的增删（不跨 <c>await</c>、锁内不发布事件）。</summary>
+    private readonly object _pendingGate = new object();
+
+    /// <summary>顶层调用的递归器暂存表（<c>ToolCallId</c> → 递归器）；loop / <see cref="RunToolAsync"/> 执行完取走。</summary>
+    private readonly Dictionary<string, NestedCallRecorder> _pendingNested =
+        new Dictionary<string, NestedCallRecorder>(StringComparer.Ordinal);
+
+    /// <summary>当前正在执行的父递归器（<c>AsyncLocal</c>：流向异步子调用，嵌套调用靠它决定记到哪个递归器）。</summary>
+    private readonly AsyncLocal<NestedCallRecorder?> _currentNested = new AsyncLocal<NestedCallRecorder?>();
 
     private bool _disposed;
 
@@ -49,11 +79,11 @@ internal sealed class ToolRegistry : IDisposable
     /// <param name="builtin">内置工具（在前；本阶段传空表）。</param>
     /// <param name="user">用户工具（<c>options.Tools</c>；同名原位覆盖内置，仅 user 有的追加）。</param>
     /// <param name="facts">事实底座（未注册名诊断的落点）。</param>
-    /// <param name="state">会话状态（<c>ActiveToolNames</c> 的落点；装配链提前造好，与 <see cref="AgentLoop"/> 共用一份）。</param>
-    /// <param name="events">事件分发器（Task 9 的工具事件用；本 task 不存）。</param>
-    /// <param name="guards">写保护链（Task 9 的 Guard 链用；本 task 不存）。</param>
-    /// <param name="sessionKey">业务键（Task 9 的适配器 / 事件用；本 task 不存）。</param>
-    /// <exception cref="ArgumentNullException">任一列表、<paramref name="facts"/> 或 <paramref name="state"/> 为 <c>null</c>。</exception>
+    /// <param name="state">会话状态（<c>ActiveToolNames</c> / <c>CurrentTool</c> / 用量的落点；装配链提前造好，与 <see cref="AgentLoop"/> 共用一份）。</param>
+    /// <param name="events">事件分发器（工具事件 <c>ToolStarted</c> / <c>ToolEnded</c> 的落点）。</param>
+    /// <param name="guards">写保护链（注册顺序 = 调用顺序）。</param>
+    /// <param name="sessionKey">业务键（<c>ToolContext.SessionKey</c>）。</param>
+    /// <exception cref="ArgumentNullException">任一列表、<paramref name="facts"/>、<paramref name="state"/>、<paramref name="events"/> 或 <paramref name="sessionKey"/> 为 <c>null</c>。</exception>
     /// <exception cref="ArgumentException">列表里含 <c>null</c> 元素（早失败；null 工具没有可调用的成员）。</exception>
     internal ToolRegistry(IReadOnlyList<ITool> builtin, IReadOnlyList<ITool> user,
         SessionFacts facts, SessionState state, EventDispatcher events,
@@ -63,15 +93,34 @@ internal sealed class ToolRegistry : IDisposable
         if (user is null) throw new ArgumentNullException(nameof(user));
         if (facts is null) throw new ArgumentNullException(nameof(facts));
         if (state is null) throw new ArgumentNullException(nameof(state));
+        if (events is null) throw new ArgumentNullException(nameof(events));
+        if (guards is null) throw new ArgumentNullException(nameof(guards));
+        if (sessionKey is null) throw new ArgumentNullException(nameof(sessionKey));
 
         _facts = facts;
         _state = state;
+        _events = events;
+        _guards = guards;
+        _sessionKey = sessionKey;
 
         // 同一张表按顺序吃两个列表：同名查回原槽位换成后一条（保持注册序），新名字追加。
         var merged = new List<Entry>(builtin.Count + user.Count);
         Merge(merged, builtin, ToolSource.Builtin, nameof(builtin));
         Merge(merged, user, ToolSource.Custom, nameof(user));
         _entries = merged.ToArray();
+
+        // 适配器按 ITool 缓存（引用相等）：每个注册项只 ToAgentTool 一次。
+        _adapters = new Dictionary<ITool, AgentTool>(_entries.Length, ReferenceComparer.Instance);
+        var allAdapters = new AgentTool[_entries.Length];
+        for (var i = 0; i < _entries.Length; i++)
+        {
+            var tool = _entries[i].Tool;
+            var adapter = ToolAdapter.ToAgentTool(tool, ExecuteFromCoreAsync);
+            _adapters[tool] = adapter;
+            allAdapters[i] = adapter;
+        }
+
+        _allAgentTools = allAdapters;
 
         // 初始 active = 全部注册项（18 §三之一：注册即激活）；构造结尾先把快照与 Status 一起立起来。
         var active = new ITool[_entries.Length];
@@ -83,12 +132,20 @@ internal sealed class ToolRegistry : IDisposable
         }
 
         _active = active;
+        _activeAgentTools = allAdapters;
         _state.SetActiveToolNames(names);
     }
 
     /// <summary>当前 active 的 <see cref="ITool"/> 快照（注册序）。</summary>
     /// <remarks>返回的是换引用后的不可变数组：旧快照不会在下一次 <see cref="SetActiveTools"/> 时被改。</remarks>
     internal IReadOnlyList<ITool> Active => Volatile.Read(ref _active);
+
+    /// <summary>当前 active 的适配器快照（注册序）：loop 的 <c>context.Tools</c> 与嵌套调用的上下文用。</summary>
+    /// <remarks>只在 <see cref="SetActiveTools"/> 时换引用（旧快照不变）；读侧用 <see cref="Volatile.Read{T}(ref T)"/>，不抛（已销毁也照常读）。</remarks>
+    internal IReadOnlyList<AgentTool> ActiveAgentTools => Volatile.Read(ref _activeAgentTools);
+
+    /// <summary>全注册表的适配器快照（注册序）：<see cref="RunToolAsync"/> 与嵌套调用的解析范围 = 全注册表。</summary>
+    internal IReadOnlyList<AgentTool> AllAgentTools => _allAgentTools;
 
     /// <summary>改这一轮的工具集（传工具名）；返回实际生效的集合（未注册的名字被忽略并产一条 diagnostic）。</summary>
     /// <param name="names">期望激活的工具名；顺序与重复都不影响结果（生效集按注册序输出）。</param>
@@ -146,10 +203,13 @@ internal sealed class ToolRegistry : IDisposable
 
         var effectiveNames = effective.ToArray();
         var activeTools = active.ToArray();
+        var activeAdapters = new AgentTool[activeTools.Length];
+        for (var i = 0; i < activeTools.Length; i++) activeAdapters[i] = _adapters[activeTools[i]];
 
         lock (_gate)
         {
             _active = activeTools;
+            Volatile.Write(ref _activeAgentTools, activeAdapters);   // 每次调用换新引用（旧快照不变）
             _state.SetActiveToolNames(effectiveNames);
         }
 
@@ -201,6 +261,355 @@ internal sealed class ToolRegistry : IDisposable
 
         return Task.FromResult<IReadOnlyList<ToolInfo>>(catalog);
     }
+
+    /// <summary>Guard 链 → Core 的 <c>BeforeToolCall</c>（spec §4.11）：按注册顺序问每个 Guard，首个非 <c>null</c> 裁决即短路。</summary>
+    /// <param name="c">Core 交来的调用上下文（<c>ToolCall</c> / 已校验参数）。</param>
+    /// <param name="ct">取消。</param>
+    /// <returns><c>null</c> = 放行；否则 <see cref="BeforeToolCallResult"/>（<c>Block = true</c>、<c>Terminate = null</c>）。</returns>
+    /// <remarks>
+    /// <para><b>Guard 为空 → 直接放行</b>（不建上下文、不分配）。</para>
+    /// <para><b><c>RequireUserConfirmation = true</c></b>：P5.5 没有确认通道（24 种事件里没有"请求确认"）→ 与普通拒绝
+    /// 同路径 + 一条诊断（<c>spec</c> §7.7）。</para>
+    /// <para><b>Guard 自己抛</b>：不在这里 catch——让 Core 的 <c>PrepareToolCall catch-all</c> 归一
+    /// （该工具的 toolResult 是异常文本；不是 Guard 的职责去 catch）。</para>
+    /// </remarks>
+    internal async Task<BeforeToolCallResult?> CheckGuardAsync(BeforeToolCallContext c, CancellationToken ct)
+    {
+        if (_guards.Count == 0) return null;
+
+        var invocation = new ToolInvocation(
+            c.ToolCall.Id, ToolAdapter.InputIdOf(c.ToolCall.Id), c.ToolCall.Name, c.Args);
+        var recorder = _currentNested.Value ?? new NestedCallRecorder(invocation.ToolCallId);
+        var ctx = new ToolContext(_facts, _state, _sessionKey, invocation, recorder, this);
+
+        for (var i = 0; i < _guards.Count; i++)
+        {
+            var decision = await _guards[i].CheckAsync(invocation, ctx, ct).ConfigureAwait(false);
+            if (decision is null) continue;     // null = 放行
+
+            if (decision.RequireUserConfirmation)
+            {
+                _facts.ReportDiagnostic(
+                    "工具 " + c.ToolCall.Name + " 要求用户确认，本阶段无确认通道 → 按拒绝处理");
+            }
+
+            return new BeforeToolCallResult(Block: true, Reason: decision.Reason, Terminate: null);
+        }
+
+        return null;
+    }
+
+    /// <summary>程序化调用一个工具（spec §4.13）：不跑模型、不进对话历史；走完整管线（准备 / 校验 / Guard / 执行 / 归一）。</summary>
+    /// <param name="name">工具名（解析范围 = 全注册表，不受 <see cref="SetActiveTools"/> 约束）。</param>
+    /// <param name="args">工具参数（必须是 <see cref="JsonObject"/>）。</param>
+    /// <param name="ct">取消（直接作 Core 的 <c>signal</c>：取消变成 <c>IsError</c> 的结果，不抛）。</param>
+    /// <returns>工具结果（<see cref="AgentToolResult.IsError"/> 等原样）；未知工具 / 非对象参数也是 <c>IsError</c> 结果，不抛。</returns>
+    /// <remarks>
+    /// <para><b>自己发事件</b>（不经过 Core 的循环 <c>emit</c>）：<c>ToolStarted</c> 在调 <c>RunToolCallAsync</c> 之前
+    /// （与 Core 的 <c>ExecuteOne</c> 同序）→ 执行 → <c>ToolEnded</c>（<c>finally</c>，含异常路径，保证与
+    /// <c>ToolStarted</c> 的 <c>CallId</c> 配对）。两者 <c>ParentCallId</c> 恒 <c>null</c>（顶层）。</para>
+    /// <para><b>不改对话历史 / Phase</b>：不 <c>AppendMessage</c>、不写 entry、不 <c>SetPhase</c>；
+    /// 只在执行期间 <c>SetCurrentTool(name)</c>，<c>finally</c> 清回 <c>null</c>；<c>Usage</c> 非空时计入 <c>state</c> 总账。</para>
+    /// <para><b>不做 <c>ThrowIfDisposed</c> 之外的锁</b>：与 run 内的工具执行不共享锁（与 <c>spec</c> §4.13 一致）。</para>
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="name"/> 为 <c>null</c>。</exception>
+    /// <exception cref="ObjectDisposedException">已 <see cref="Dispose"/>。</exception>
+    internal async Task<AgentToolResult> RunToolAsync(string name, JsonNode args, CancellationToken ct)
+    {
+        ThrowIfDisposed();
+        if (name is null) throw new ArgumentNullException(nameof(name));
+        if (!Contains(name)) return AgentToolResult.FromError("Tool " + name + " not found");
+        if (args is not JsonObject argsObject) return AgentToolResult.FromError("tool arguments must be a JSON object");
+
+        var toolCall = new ToolCall
+        {
+            Id = "run-" + Guid.NewGuid().ToString("N").Substring(0, 8),
+            Name = name,
+            Arguments = argsObject,
+        };
+        var status = _state.Status;
+        var syntheticAssistant = new AssistantMessage
+        {
+            Content = new ContentBlock[] { toolCall },
+            Api = string.Empty,
+            Provider = status.ProviderName,
+            Model = status.ModelName,
+            Usage = new Usage(),
+            StopReason = StopReason.ToolUse,
+            Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+        };
+        var context = new AgentContext
+        {
+            Messages = new List<Message>(_state.Messages),
+            Tools = ActiveAgentTools,
+        };
+        var config = CreateConfig();
+        var argsSummary = ToolAdapter.Summarize(argsObject.ToJsonString());
+
+        _state.SetCurrentTool(name);
+        _events.Publish(AgentSessionEventKind.ToolStarted, new ToolStartedPayload
+        {
+            CallId = toolCall.Id,
+            ToolName = name,
+            ArgsSummary = argsSummary,
+            ParentCallId = null,
+        });
+
+        // 兜底占位：RunToolCallAsync 对工具失败/取消不抛（归一成 IsError outcome）；若基础设施真抛了，
+        // finally 仍能发一条配对的 ToolEnded（异常照常向外传播）。
+        var outcome = new AgentToolCallOutcome(toolCall, AgentToolResult.FromError("tool execution failed"), true);
+        try
+        {
+            outcome = await ToolExecution.RunToolCallAsync(
+                toolCall, AllAgentTools, syntheticAssistant, context, config, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _state.SetCurrentTool(null);
+            _events.Publish(AgentSessionEventKind.ToolEnded, new ToolEndedPayload
+            {
+                CallId = toolCall.Id,
+                ToolName = name,
+                IsError = outcome.IsError,
+                DurationMs = outcome.DurationMs ?? 0,
+                ResultSummary = ToolAdapter.Summarize(ToolAdapter.TextOf(outcome.Result.Content)),
+                ParentCallId = null,
+            });
+            _ = TryTakeNestedCalls(toolCall.Id);
+        }
+
+        if (outcome.Result.Usage is { } usage) _state.AddUsage(usage);
+        return outcome.Result;
+    }
+
+    /// <summary>工具内部调另一个工具（spec §4.12 的 2–6；走完整管线）。失败不抛——一律返回 <c>IsError</c> 的 outcome。</summary>
+    /// <param name="parent">发起嵌套调用的父工具调用（<c>ToolCallId</c> 成为子事件的 <c>ParentCallId</c>）。</param>
+    /// <param name="parentRecorder">父调用的递归器（配额与记录都记在它上面）。</param>
+    /// <param name="name">要调的工具名（解析范围 = 全注册表）。</param>
+    /// <param name="args">参数；<c>null</c> = 空对象；非 <c>JsonObject</c> 且非 <c>null</c> → 错误 outcome。</param>
+    /// <param name="ct">取消。</param>
+    /// <returns>子调用的 outcome（<c>toolCall</c> 是合成的子调用）。</returns>
+    /// <remarks>
+    /// <para><b>配额先于一切</b>：<c>TryReserve</c> 失败 → 记一条 <c>Unfinished</c>（<c>ArgumentsBytes</c> 记大小）、
+    /// 不执行、不发事件，返回文本以 <c>"nested call limit exceeded"</c> 开头的 <c>IsError</c> outcome。</para>
+    /// <para><b>局部递归器</b>：执行期间 <c>AsyncLocal</c> 指向本次调用的局部递归器（子工具拿它当上下文里的递归器，
+    /// 它自己的子调用记进它）；<c>finally</c> 还原。局部递归器<b>不登记进 <c>_pendingNested</c></b>、结束即弃——
+    /// 所以只保留直接子调用（A→B→C 时 A 只看到 B）。</para>
+    /// <para><b>事件</b>：<c>RunToolCallAsync</c> 不发事件，所以这里自己发 <c>ToolStarted</c> / <c>ToolEnded</c>
+    /// （<c>ParentCallId = parent.ToolCallId</c>，直接父）。</para>
+    /// </remarks>
+    internal async ValueTask<AgentToolCallOutcome> ExecuteNestedAsync(
+        ToolInvocation parent, NestedCallRecorder parentRecorder, string name, JsonNode? args, CancellationToken ct)
+    {
+        var childId = "nst-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+
+        int argsBytes;
+        try
+        {
+            argsBytes = args is null ? 0 : Encoding.UTF8.GetByteCount(args.ToJsonString());
+        }
+        catch (Exception ex)
+        {
+            // 参数序列化失败（极端节点）：不抛、不执行，按错误结果返回并记一条 Error。
+            var text = Truncate(ex.Message, NestedCallRecorder.MaxErrorChars);
+            parentRecorder.Add(new NestedToolCallRecord
+            {
+                Id = childId,
+                Name = name,
+                Status = NestedToolCallStatus.Error,
+                DurationMs = 0,
+                Error = text,
+            });
+            return ErrorOutcome(new ToolCall { Id = childId, Name = name, Arguments = new JsonObject() }, text);
+        }
+
+        if (!parentRecorder.TryReserve(argsBytes))
+        {
+            var message = Truncate("nested call limit exceeded: " + name, NestedCallRecorder.MaxErrorChars);
+            parentRecorder.Add(new NestedToolCallRecord
+            {
+                Id = childId,
+                Name = name,
+                Status = NestedToolCallStatus.Unfinished,
+                ArgumentsBytes = argsBytes,
+                Error = message,
+            });
+            return ErrorOutcome(new ToolCall { Id = childId, Name = name, Arguments = new JsonObject() }, message);
+        }
+
+        if (!Contains(name))
+        {
+            return RecordNestedError("Tool " + name + " not found");
+        }
+
+        if (args is not null && args is not JsonObject)
+        {
+            return RecordNestedError("tool arguments must be a JSON object");
+        }
+
+        var toolCall = new ToolCall
+        {
+            Id = childId,
+            Name = name,
+            Arguments = args as JsonObject ?? new JsonObject(),
+        };
+        var status = _state.Status;
+        var syntheticAssistant = new AssistantMessage
+        {
+            Content = new ContentBlock[] { toolCall },
+            Api = string.Empty,
+            Provider = status.ProviderName,
+            Model = status.ModelName,
+            Usage = new Usage(),
+            StopReason = StopReason.ToolUse,
+            Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+        };
+        var context = new AgentContext
+        {
+            Messages = new List<Message>(_state.Messages),
+            Tools = ActiveAgentTools,
+        };
+        var config = CreateConfig();
+        var argsSummary = ToolAdapter.Summarize(toolCall.Arguments.ToJsonString());
+
+        var localRecorder = new NestedCallRecorder(childId);
+        var previous = _currentNested.Value;
+        _currentNested.Value = localRecorder;
+
+        AgentToolCallOutcome outcome;
+        try
+        {
+            _events.Publish(AgentSessionEventKind.ToolStarted, new ToolStartedPayload
+            {
+                CallId = childId,
+                ToolName = name,
+                ArgsSummary = argsSummary,
+                ParentCallId = parent.ToolCallId,
+            });
+
+            outcome = await ToolExecution.RunToolCallAsync(
+                toolCall, AllAgentTools, syntheticAssistant, context, config, ct).ConfigureAwait(false);
+
+            _events.Publish(AgentSessionEventKind.ToolEnded, new ToolEndedPayload
+            {
+                CallId = childId,
+                ToolName = name,
+                IsError = outcome.IsError,
+                DurationMs = outcome.DurationMs ?? 0,
+                ResultSummary = ToolAdapter.Summarize(ToolAdapter.TextOf(outcome.Result.Content)),
+                ParentCallId = parent.ToolCallId,
+            });
+        }
+        finally
+        {
+            _currentNested.Value = previous;
+        }
+
+        parentRecorder.Add(new NestedToolCallRecord
+        {
+            Id = childId,
+            Name = name,
+            Arguments = args as JsonObject,
+            Status = outcome.IsError ? NestedToolCallStatus.Error : NestedToolCallStatus.Ok,
+            DurationMs = (int)(outcome.DurationMs ?? 0),
+            Error = outcome.IsError
+                ? Truncate(ToolAdapter.TextOf(outcome.Result.Content), NestedCallRecorder.MaxErrorChars)
+                : null,
+        });
+
+        return outcome;
+
+        AgentToolCallOutcome RecordNestedError(string message)
+        {
+            var text = Truncate(message, NestedCallRecorder.MaxErrorChars);
+            parentRecorder.Add(new NestedToolCallRecord
+            {
+                Id = childId,
+                Name = name,
+                Arguments = args as JsonObject,
+                ArgumentsBytes = args is null || args is JsonObject ? (int?)null : argsBytes,
+                Status = NestedToolCallStatus.Error,
+                DurationMs = 0,
+                Error = text,
+            });
+            return ErrorOutcome(
+                new ToolCall { Id = childId, Name = name, Arguments = args as JsonObject ?? new JsonObject() },
+                text);
+        }
+    }
+
+    /// <summary>取出并删掉某个顶层调用的嵌套记录快照（loop 在 <c>MessageEnd</c> 遇 <c>ToolResultMessage</c> 时调）。</summary>
+    /// <param name="toolCallId">顶层工具调用的 <c>CallId</c>。</param>
+    /// <returns>有记录 → 快照；没有 / 已被取走 / <paramref name="toolCallId"/> 为 <c>null</c> → <c>null</c>。不抛。</returns>
+    internal NestedToolCalls? TryTakeNestedCalls(string toolCallId)
+    {
+        if (toolCallId is null) return null;
+
+        NestedCallRecorder? recorder;
+        lock (_pendingGate)
+        {
+            if (!_pendingNested.TryGetValue(toolCallId, out recorder)) return null;
+            _pendingNested.Remove(toolCallId);
+        }
+
+        // 锁外取快照（锁只护字典）。
+        return recorder.Snapshot();
+    }
+
+    /// <summary>适配器 Execute 的落点（spec §4.10 / §4.12）：拿到 <see cref="ToolInvocation"/> 后按是否嵌套建上下文并调工具。</summary>
+    private Task<AgentToolResult> ExecuteFromCoreAsync(ITool tool, ToolInvocation invocation, CancellationToken ct)
+    {
+        var inherited = _currentNested.Value;
+        if (inherited is not null)
+        {
+            // 嵌套子工具：ExecuteNestedAsync 已把局部递归器设进 AsyncLocal → 直接用它建上下文。
+            var nestedCtx = new ToolContext(_facts, _state, _sessionKey, invocation, inherited, this);
+            return tool.ExecuteAsync(invocation, nestedCtx, ct);
+        }
+
+        // 顶层调用：建递归器并按自己的 ToolCallId 登记进暂存表；调用期间设进 AsyncLocal，结束（含异常）还原。
+        var recorder = new NestedCallRecorder(invocation.ToolCallId);
+        lock (_pendingGate) _pendingNested[invocation.ToolCallId] = recorder;
+        _currentNested.Value = recorder;
+        try
+        {
+            var ctx = new ToolContext(_facts, _state, _sessionKey, invocation, recorder, this);
+            return tool.ExecuteAsync(invocation, ctx, ct);
+        }
+        finally
+        {
+            _currentNested.Value = null;
+        }
+    }
+
+    /// <summary>嵌套 / 程序化调用共用的 Core 循环配置：占位模型（<c>RunToolCallAsync</c> 不读它）、恒等 <c>ConvertToLlm</c>、顺序、Guard。</summary>
+    private AgentLoopConfig CreateConfig() => new AgentLoopConfig
+    {
+        Model = PlaceholderModel(),
+        ConvertToLlm = messages => Task.FromResult(messages),
+        ToolExecution = ToolExecutionMode.Sequential,
+        BeforeToolCall = CheckGuardAsync,
+    };
+
+    /// <summary>占位 <see cref="Model"/>：与当前 <c>Status</c> 同 provider / model 字符串（<c>RunToolCallAsync</c> 不读它，spec §7.10）。</summary>
+    private Model PlaceholderModel()
+    {
+        var status = _state.Status;
+        return new Model
+        {
+            Id = status.ModelName,
+            Name = status.ModelName,
+            Api = string.Empty,
+            Provider = status.ProviderName,
+            BaseUrl = string.Empty,
+        };
+    }
+
+    private static AgentToolCallOutcome ErrorOutcome(ToolCall toolCall, string message)
+        => new AgentToolCallOutcome(toolCall, AgentToolResult.FromError(message), true);
+
+    private static string Truncate(string text, int max)
+        => text.Length <= max ? text : text.Substring(0, max);
 
     /// <summary>幂等（重复调用不抛）：置 <c>_disposed</c>，<b>不清任何依赖引用</b>。</summary>
     /// <remarks>
@@ -255,6 +664,16 @@ internal sealed class ToolRegistry : IDisposable
             else
                 merged.Add(new Entry(tool, source));       // 新名：按候选顺序追加
         }
+    }
+
+    /// <summary>适配器缓存的键比较器：<b>引用相等</b>（工具是普通类也可能是 record，值相等不能当同一个工具）。</summary>
+    private sealed class ReferenceComparer : IEqualityComparer<ITool>
+    {
+        internal static readonly ReferenceComparer Instance = new ReferenceComparer();
+
+        public bool Equals(ITool? x, ITool? y) => ReferenceEquals(x, y);
+
+        public int GetHashCode(ITool obj) => RuntimeHelpers.GetHashCode(obj);
     }
 
     /// <summary>一个注册项：工具实例 + 它从哪来（<see cref="ToolSource"/>）。</summary>
