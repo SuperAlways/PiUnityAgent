@@ -15,7 +15,7 @@ using PiUnityAgent.Runtime.Types;
 namespace PiUnityAgent.Runtime.Host.Assembly;
 
 // 六步里的第 ④ 步（18 §二）：ToolRegistry(DefaultTools, options.Tools) 的落点。
-// 本阶段 builtin 传 Array.Empty<ITool>()（内置 6 个文件工具是 P5.5 的产物）；内部件，不进公共 API。
+// 本阶段 builtin 传 Array.Empty<ITool>()（内置 5 个文件工具 = 28 v1.4，归 P6——39 §三之三）；内部件，不进公共 API。
 
 /// <summary>工具册（<c>18</c> §二 第 ④ 步：<c>new ToolRegistry(DefaultTools, options.Tools)</c>）。</summary>
 /// <remarks>

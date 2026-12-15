@@ -32,7 +32,7 @@ public sealed record AgentSessionOptions(
     // —— 1–3 必填：位置参数，编译器检查 ——
     string SessionKey,                                 // 1  会话标识，GetOrCreate 的键（业务键，D-256）
     string SystemPrompt,                               // 2  人设正文，不是路径
-    IReadOnlyList<ITool> Tools)                        // 3  与内置 6 个合并，同名覆盖（D-045）
+    IReadOnlyList<ITool> Tools)                        // 3  与内置 5 个合并，同名覆盖（D-045；内置 5 个 = 28 v1.4，归 P6，39 §三之三）
 {
     // —— 4–11 可选：init 属性，null = 不指定（18 §二）——
 

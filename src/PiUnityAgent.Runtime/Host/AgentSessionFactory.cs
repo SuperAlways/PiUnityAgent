@@ -104,7 +104,7 @@ internal static class AgentSessionFactory
             var context = new ContextAssembler(facts, options.Resources);
             created.Add(context);
 
-            // "tools" —— 18 §二 第 ④ 步：内置 6 个是 P5.5 的产物，本阶段传空；合并规则（D-045：同名原位覆盖）在 ToolRegistry 里。
+            // "tools" —— 18 §二 第 ④ 步：内置 5 个文件工具（28 v1.4）归 P6（39 §三之三），P5.5 不内置、这里传空；合并规则（D-045：同名原位覆盖）在 ToolRegistry 里。
             // guards 是第 ④' 步的列表（只是列表、没有可 Dispose 的东西，不进 created），但 ToolRegistry 的 ctor 要它，
             // 所以在这里先算；"guards" 的 trace 仍记在它自己的位置上（名字与顺序不变）。
             trace?.Step("tools");
