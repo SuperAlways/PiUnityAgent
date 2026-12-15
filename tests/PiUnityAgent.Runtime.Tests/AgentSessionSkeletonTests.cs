@@ -10,7 +10,8 @@ namespace PiUnityAgent.Runtime.Tests;
 
 // 对外收口对象（P5.1 Task 4）：这一阶段它只有形状——55 个成员里绝大多数 throw，真行为是 DisposeAsync（P5.1）
 // 与 7 个 facts 成员（P5.2 转发到 SessionFacts）+ Subscribe（P5.3 转发到 EventDispatcher）+ 运行面 13 个成员
-// （P5.4 转发到 AgentLoop / SessionState / TriggerQueue）。
+// （P5.4 转发到 AgentLoop / SessionState / TriggerQueue）+ 模型 / 工具面 13 个成员（P5.5 转发到 ModelRuntime /
+// AgentLoop / ToolRegistry）。
 // 三件断言：① 四个面都实现了、且对外成员正好 55 个（23 + 23 + 9）；② 每个<b>还没接线</b>的 throw 都写明归属阶段——
 // 否则 P5.3–P5.8 会把"还没轮到"当成 bug 修；③ DisposeAsync 幂等、且真把五个部件释放了。
 public sealed class AgentSessionSkeletonTests
@@ -43,7 +44,8 @@ public sealed class AgentSessionSkeletonTests
     [Fact]
     public void Every_member_throws_with_its_owning_stage()
     {
-        // P5.2 接线的 7 个 + P5.3 的 Subscribe + P5.4 的 13 个运行面成员 + 唯一有真行为的 DisposeAsync = 22 个不抛的成员。
+        // P5.2 接线的 7 个 + P5.3 的 Subscribe + P5.4 的 13 个运行面成员 + P5.5 的 13 个模型 / 工具成员
+        // + 唯一有真行为的 DisposeAsync = 35 个不抛的成员。
         var implemented = new[]
         {
             nameof(IAgentSessionRead.SessionFile),              // P5.2 → SessionFacts.SessionFile
@@ -68,14 +70,27 @@ public sealed class AgentSessionSkeletonTests
             nameof(IAgentSessionControl.RunAsync),              // P5.4 → AgentLoop.RunAsync
             nameof(IAgentSessionControl.AbortAsync),            // P5.4 → AgentLoop.AbortAsync
             nameof(IAgentSessionControl.WaitForIdleAsync),      // P5.4 → AgentLoop.WaitForIdleAsync
+            nameof(IAgentSessionRead.ListAvailableModelsAsync), // P5.5 → ModelRuntime.GetAvailableAsync
+            nameof(IAgentSessionRead.GetToolCatalogAsync),      // P5.5 → ToolRegistry.GetCatalogAsync
+            nameof(IAgentSessionRead.GetAvailableThinkingLevels), // P5.5 → AgentLoop.GetAvailableThinkingLevels
+            nameof(IAgentSessionRead.ModelCatalog),             // P5.5 → ModelRuntime
+            nameof(IAgentSessionRead.LlmGateway),               // P5.5 → ModelRuntime
+            nameof(IAgentSessionControl.SetActiveTools),        // P5.5 → ToolRegistry.SetActiveTools
+            nameof(IAgentSessionControl.RunToolAsync),          // P5.5 → ToolRegistry.RunToolAsync
+            nameof(IAgentSessionControl.SetModel),              // P5.5 → AgentLoop.SetModel
+            nameof(IAgentSessionControl.SetThinkingLevel),      // P5.5 → AgentLoop.SetThinkingLevel
+            nameof(IAgentSessionControl.SetGenerationParams),   // P5.5 → AgentLoop.SetGenerationParams
+            nameof(IAgentSessionControl.SetModelScope),         // P5.5 → AgentLoop.SetModelScope
+            nameof(IAgentSessionAdmin.Credentials),             // P5.5 → ModelRuntime
+            nameof(IAgentSessionAdmin.ModelCatalogAdmin),       // P5.5 → ModelRuntime
         };
 
         var members = PublicMembers(typeof(AgentSession))
             .Where(m => !implemented.Contains(MemberName(m), StringComparer.Ordinal))
             .ToArray();
 
-        // 55 减掉 22 个已接线 = 33 个 throw。这个数字变了只有两种可能：接了一个（该改台账）或漏了一个（该红）。
-        Assert.Equal(33, members.Length);
+        // 55 减掉 35 个已接线 = 20 个 throw（P5.6 8 / P5.7 3 / P5.8 9）。这个数字变了只有两种可能：接了一个（该改台账）或漏了一个（该红）。
+        Assert.Equal(20, members.Length);
         foreach (var m in members)
         {
             var ex = Assert.Throws<TargetInvocationException>(() => m.Invoke(NewSkeleton(), BuildArgs(m)));
@@ -86,7 +101,7 @@ public sealed class AgentSessionSkeletonTests
             Assert.Contains(MemberName(m), inner.Message, StringComparison.Ordinal);
         }
 
-        // 反过来钉一次台账：22 个已接线的名字必须真的在 55 个成员里（否则除名写错一个字母，
+        // 反过来钉一次台账：35 个已接线的名字必须真的在 55 个成员里（否则除名写错一个字母，
         // 那一条就会被当成"已经接好"而永远不再被这条测试看到）。
         var all = PublicMembers(typeof(AgentSession)).Select(MemberName).ToArray();
         foreach (var name in implemented)
@@ -104,7 +119,7 @@ public sealed class AgentSessionSkeletonTests
         var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>(), facts, state, events, Array.Empty<IToolGuard>(), "k");
         var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), AgentSessionOptions.Minimal("k"), host, events, models: null, state);
         var ext = new ExtensionHost(facts, ctx, tools, events);
-        var session = new AgentSession("k", facts, ctx, tools, loop, ext, events, new AgentSessionOptions("k", "", Array.Empty<ITool>()));
+        var session = new AgentSession("k", facts, ctx, tools, loop, ext, events, new AgentSessionOptions("k", "", Array.Empty<ITool>()), TestModelRuntime.Create());
 
         await session.DisposeAsync();
         await session.DisposeAsync();   // 幂等：第二次直接 return，不抛也不重拆
@@ -137,7 +152,7 @@ public sealed class AgentSessionSkeletonTests
         var tools = new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>(), facts, state, events, Array.Empty<IToolGuard>(), "k");
         var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), AgentSessionOptions.Minimal("k"), new TestHost(), events, models: null, state);
         var ext = new ExtensionHost(facts, ctx, tools, events);
-        var session = new AgentSession("k", facts, ctx, tools, loop, ext, events, new AgentSessionOptions("k", "", Array.Empty<ITool>()));
+        var session = new AgentSession("k", facts, ctx, tools, loop, ext, events, new AgentSessionOptions("k", "", Array.Empty<ITool>()), TestModelRuntime.Create());
 
         // 先把 header 写出去：没落过盘的会话 FlushAsync 直接返回（"flush 不建文件"），那就测不到这条路。
         await facts.AppendAsync(
@@ -222,6 +237,6 @@ public sealed class AgentSessionSkeletonTests
         var loop = new AgentLoop(facts, ctx, tools, Array.Empty<IToolGuard>(), AgentSessionOptions.Minimal("k"), host, events, models: null, state);
         var ext = new ExtensionHost(facts, ctx, tools, events);
         var opts = new AgentSessionOptions("k", "", Array.Empty<ITool>());
-        return (new AgentSession("k", facts, ctx, tools, loop, ext, events, opts), opts);
+        return (new AgentSession("k", facts, ctx, tools, loop, ext, events, opts, TestModelRuntime.Create()), opts);
     }
 }

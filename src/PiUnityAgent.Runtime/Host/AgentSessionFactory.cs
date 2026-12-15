@@ -48,9 +48,10 @@ internal static class AgentSessionFactory
     /// 应该在造对象<b>之前</b>生效——造到一半再取消，只能白造五个件再拆掉。</para>
     /// <para><b>失败仍是"倒序释放已造的件"</b>：<c>finally</c> 里的语义与 async 化之前逐字一致——
     /// <c>handedOff</c> 只在 <see cref="AgentSession"/> 构造成功之后才置位（那一行之前任何一步抛，五个件都还在工厂手里）。</para>
-    /// <para><b><paramref name="models"/> 可选</b>（spec §4.10）：模型端口由调用方注入（<c>SessionHost</c> 的 ctor）；
-    /// 生产路径传 <c>null</c> 让 <c>RunAsync</c> 在 ④ fail-closed（spec §7.5），测试传 <c>FauxModelPort</c>，
-    /// P5.5 的 <c>ModelCatalog</c> 从这里接进去。放在末位且带默认值：只测装配（不跑 run）的既有调用点不必改。</para>
+    /// <para><b><paramref name="models"/> 可选</b>（spec §4.2 / §4.10）：模型运行时由调用方注入（<c>SessionHost</c> 每容器一份）；
+    /// 没注入（<c>null</c>）时工厂自建 <c>new ModelRuntime(host)</c>——P5.5 起装配链上没有"没有模型端口"的状态了，
+    /// 但 options 缺 <c>ModelOptions.Default</c> 时 <c>Resolve(null)</c> 仍是 <c>null</c>，<c>RunAsync</c> 仍在 ④ fail-closed（spec §7.5）。
+    /// 放在末位且带默认值：只测装配（不跑 run）的既有调用点不必改。</para>
     /// </remarks>
     internal static async Task<IAgentSession> BuildAsync(
         string key,
@@ -59,7 +60,7 @@ internal static class AgentSessionFactory
         IPiUnityHost host,
         AssemblyTrace? trace,
         CancellationToken ct,
-        IModelPort? models = null)
+        ModelRuntime? models = null)
     {
         ct.ThrowIfCancellationRequested();
 
@@ -117,10 +118,13 @@ internal static class AgentSessionFactory
 
             // "loop" —— 18 §二：Loop 依赖前四个（facts / context / tools / guards）+ 环境接口。
             // 第 5 个参数是整份 options（loop 要 SystemPrompt 与 ThinkingLevel，不只是模型）；第 8 个是 IModelPort——
-            // 由调用方注入（生产路径传 null 让 RunAsync 在 ④ fail-closed，spec §7.5 / §4.10；测试传 FauxModelPort；
-            // P5.5 的 ModelCatalog 从这里接进去）；第 9 个是 SessionState——与 ToolRegistry 共用同一份（不再自己 new）。
+            // P5.5 起传的是 ModelRuntime（调用方注入的优先，没有就是这里新建的一份）；第 9 个是 SessionState——
+            // 与 ToolRegistry 共用同一份（不再自己 new）。
+            // 同一个 runtime 实例交给 loop（IModelPort 接缝）与 AgentSession（13 个成员的转发目标），不是两份。
+            var runtime = models ?? new ModelRuntime(host);
+
             trace?.Step("loop");
-            var loop = new AgentLoop(facts, context, tools, guards, options, host, events, models, state);
+            var loop = new AgentLoop(facts, context, tools, guards, options, host, events, runtime, state);
             created.Add(loop);
 
             // "extensions" —— 18 §二 第 ⑤ 步：注册扩展。
@@ -138,7 +142,7 @@ internal static class AgentSessionFactory
 
             // "agent" —— 18 §二 第 ⑥ 步：收口。mod 唯一能看到的对象。
             trace?.Step("agent");
-            var agent = new AgentSession(key, facts, context, tools, loop, extensions, events, options);
+            var agent = new AgentSession(key, facts, context, tools, loop, extensions, events, options, runtime);
 
             // 所有权移交：这六件此后由 agent.DisposeAsync 倒序释放，工厂的 finally 不再碰。
             handedOff = true;

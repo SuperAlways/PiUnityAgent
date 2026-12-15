@@ -45,10 +45,11 @@ public sealed class SessionHost : ISessionHost
     // 生产路径为 null（零开销）：关闭五步的 ①②③ 只往这里记名字，没有别的观测口（spec §4.1）。
     private readonly AssemblyTrace? _trace;
 
-    // 模型端口（spec §4.10）：P5.4 没有生产实现，生产 ctor 传 null（RunAsync 在 ④ fail-closed，spec §7.5）；
-    // 测试经 internal 5 参 ctor 注入 FauxModelPort；P5.5 的 ModelCatalog 从这里接进去。
-    // 与 _trace 同一口径：它是装配参数、按容器一份，GetOrCreateSessionAsync 把它原样转给工厂。
-    private readonly IModelPort? _models;
+    // 模型运行时（spec §4.2）：P5.5 起每容器一份、恒非 null——生产 ctor 自建 new ModelRuntime(host)，
+    // 测试经 internal 5 参 ctor 注入 TestModelRuntime。它同时是 IModelPort（loop 的 ④ 解析）与四个窄口
+    // （ModelCatalog / Credentials / ModelCatalogAdmin / LlmGateway）的宿主；GetOrCreateSessionAsync 把它原样转给工厂。
+    // 与 _trace 同一口径：它是装配参数、按容器一份。
+    private readonly ModelRuntime _models;
 
     // 容器。key 是业务键（"yaolao/chat"，D-257），不是存储路径；同 key 必须同对象——两体会同时写同一个 entries 文件。
     private readonly ConcurrentDictionary<string, Lazy<Task<IAgentSession>>> _live =
@@ -61,13 +62,13 @@ public sealed class SessionHost : ISessionHost
     private string _worldId;
     private bool _disposed;
 
-    /// <summary>生产入口：不接装配 trace（零开销）、不接模型端口（<c>null</c>，spec §4.10）。</summary>
+    /// <summary>生产入口：不接装配 trace（零开销）、自建 <c>new ModelRuntime(host)</c>（spec §4.2 / §4.10）。</summary>
     public SessionHost(IPiUnityHost host, PiSettings settings, string worldId)
         : this(host, settings, worldId, null)
     {
     }
 
-    /// <summary>测试入口：接一个 <see cref="AssemblyTrace"/>，用它数"装配了几次"与"关闭五步走到了哪一步"；模型端口传 <c>null</c>。</summary>
+    /// <summary>测试入口：接一个 <see cref="AssemblyTrace"/>，用它数"装配了几次"与"关闭五步走到了哪一步"；模型运行时自建。</summary>
     /// <remarks>
     /// <para><paramref name="trace"/> 可空：它只是观测口，不是运行必需。生产路径走上面那个 <c>public</c> 构造（传 <c>null</c>）。</para>
     /// <para><b>三个引用参数在门口校验</b>：它们没有合法默认值——<c>host</c> 为 <c>null</c> 会在 P5.2 读盘时炸成
@@ -79,15 +80,17 @@ public sealed class SessionHost : ISessionHost
     {
     }
 
-    /// <summary>测试入口：接 <see cref="AssemblyTrace"/> + 模型端口（spec §4.10；走 <c>FauxModelPort</c> 端到端跑 run）。</summary>
-    /// <remarks>重载而不是改 4 参签名：既有测试的 4 参调用点一个字不动。参数顺序沿用 4 参 ctor，新参数追加在末位。</remarks>
-    internal SessionHost(IPiUnityHost host, PiSettings settings, string worldId, AssemblyTrace? trace, IModelPort? models)
+    /// <summary>测试入口：接 <see cref="AssemblyTrace"/> + 模型运行时（spec §4.2 / §4.10；走 <c>TestModelRuntime.ForFaux</c> 端到端跑 run）。</summary>
+    /// <remarks>重载而不是改 4 参签名：既有测试的 4 参调用点一个字不动。参数顺序沿用 4 参 ctor，新参数追加在末位。
+    /// <paramref name="models"/> 传 <c>null</c> = 自建 <c>new ModelRuntime(_host)</c>（与生产入口同口径）。</remarks>
+    internal SessionHost(IPiUnityHost host, PiSettings settings, string worldId, AssemblyTrace? trace, ModelRuntime? models)
     {
         _host = host ?? throw new ArgumentNullException(nameof(host));
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
         _worldId = worldId ?? throw new ArgumentNullException(nameof(worldId));
         _trace = trace;
-        _models = models;
+        // 顺序：先判空赋值 _host，再拿它建运行时（new ModelRuntime(null) 的 ArgumentNullException 会指向 models 而不是 host）。
+        _models = models ?? new ModelRuntime(_host);
     }
 
     /// <inheritdoc />

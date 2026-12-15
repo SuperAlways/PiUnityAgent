@@ -18,7 +18,11 @@ namespace PiUnityAgent.Runtime.Host;
 // P5.1 交付形状（55 个成员一句 throw + DisposeAsync 真释放）；P5.2 把事实层的 7 个成员接上 SessionFacts——
 // 它们此后是真实的读面 / 写面（一句话转发，本类不做判断）；P5.3 再接 Subscribe（转发 EventDispatcher）；
 // P5.4 把运行面的 13 个成员接上 AgentLoop（State / Queue / RunAsync / AbortAsync / WaitForIdleAsync /
-// ClearQueue / SetQueuePolicy），另加 internal BeginClosing——剩下的 33 个仍是带阶段号的 throw。
+// ClearQueue / SetQueuePolicy），另加 internal BeginClosing；P5.5 把模型面与工具面的 13 个成员接上
+// ModelRuntime（ListAvailableModelsAsync / ModelCatalog / LlmGateway / Credentials / ModelCatalogAdmin）与
+// AgentLoop / ToolRegistry（GetAvailableThinkingLevels / SetModel / SetThinkingLevel / SetGenerationParams /
+// SetModelScope / GetToolCatalogAsync / SetActiveTools / RunToolAsync）——剩下的 20 个仍是带阶段号的 throw
+// （P5.6 8 / P5.7 3 / P5.8 9）。
 // 每个 throw 的 message 形如 "P5.4: RunAsync / 19 A.4"——阶段号取自 39 的归属表（spec §4.3 明写"x 是该成员在 39 里的
 // 归属阶段"），斜杠后是文档坐标，给 P5.3–P5.8 的 implementer 当入口索引。
 // 每个未接线的成员体只有一句 throw：不留待办标记、不返回默认值、不写空实现（反目标 §2.3——"看起来能跑"比"明确没写"贵得多）。
@@ -36,11 +40,16 @@ namespace PiUnityAgent.Runtime.Host;
 /// <see cref="AgentLoop"/>（刷新 <c>Status</c> 与 <c>SignalIdle</c> 在 loop 那一侧，本类不碰队列字段）；<see cref="RunAsync"/> /
 /// <see cref="AbortAsync"/> / <see cref="WaitForIdleAsync"/> 转发 loop；<see cref="SessionId"/> → <see cref="SessionFacts.SessionId"/>；
 /// <see cref="DisplayName"/> → <see cref="Options"/>；关闸 <c>internal</c> <see cref="BeginClosing"/> 转发 loop。
-/// <b>其余 33 个仍 <c>throw</c></b>（P5.5–P5.8）。</para>
+/// <b>P5.5 的接线面</b>：<see cref="ListAvailableModelsAsync"/> / <see cref="ModelCatalog"/> / <see cref="LlmGateway"/> /
+/// <see cref="Credentials"/> / <see cref="ModelCatalogAdmin"/> 转发 <see cref="ModelRuntime"/>（四个窄口返回同一个实例）；
+/// <see cref="GetAvailableThinkingLevels"/> / <see cref="SetModel"/> / <see cref="SetThinkingLevel"/> /
+/// <see cref="SetGenerationParams"/> / <see cref="SetModelScope"/> 转发 <see cref="AgentLoop"/>；
+/// <see cref="GetToolCatalogAsync"/> / <see cref="SetActiveTools"/> / <see cref="RunToolAsync"/> 转发 <see cref="ToolRegistry"/>。
+/// <b>其余 20 个仍 <c>throw</c></b>（P5.6 8 / P5.7 3 / P5.8 9）。</para>
 /// <para><b>message 里的阶段号是契约，不是注释</b>（spec §4.3）：P5.3–P5.8 的 implementer 靠它分清"这里还没轮到"
 /// 与"这里写错了"。裸的 <see cref="NotImplementedException"/> 会被当成 bug 修，带阶段号的会被当成进度。</para>
 /// <para><b>构造函数 <c>internal</c></b>（spec §7.3）：<c>public</c> 类不给 mod 开构造口——mod 只能经
-/// <see cref="ISessionHost"/> 拿实例。装配的八个入参这一阶段还是"猜的形状"，一公开就成了要记账的契约；
+/// <see cref="ISessionHost"/> 拿实例。装配的九个入参（P5.5 第 9 个是 <see cref="ModelRuntime"/>）仍是内部形状，一公开就成了要记账的契约；
 /// 而 <c>internal</c> 构造函数配 <c>public</c> 类不触发 CS0051，正好是"外部看得见类型、看不见入口"。</para>
 /// <para><b>本类只声明这 55 个成员</b>：多一个 public 成员就多一条冻结的对外承诺（<c>19</c> A.9b 的账只能在
 /// P5.2–P5.8 里逐个还，不许在收口对象上开旁路）。四个 <c>internal</c> 属性（<see cref="Key"/> / <see cref="Options"/> /
@@ -55,6 +64,7 @@ public sealed class AgentSession : IAgentSession
     private readonly ToolRegistry _tools;
     private readonly AgentLoop _loop;
     private readonly ExtensionHost _extensions;
+    private readonly ModelRuntime _models;
 
     // 装配序列第 2 步的件（P5.3，紧跟 store）：与传给 loop / extensions 的是同一个实例。本类只做两件事——
     // 把 Subscribe / Publish 转发给它，以及在 DisposeAsync 里作废它（订阅随会话走）。
@@ -63,7 +73,7 @@ public sealed class AgentSession : IAgentSession
     /// <summary>销毁状态：<c>0</c> = 未拆，<c>1</c> = 已拆（<see cref="Interlocked.Exchange(ref int, int)"/> 原子置位，终审 Finding D）。</summary>
     private int _disposeState;
 
-    /// <summary>第 ⑦ 步的唯一入口：只存引用，一个都不解引用、不校验。</summary>
+    /// <summary>第 ⑦ 步的唯一入口：只存引用、不解析；只有 <paramref name="models"/> 在门口判空（13 个转发的目标，恒非空）。</summary>
     /// <remarks><c>internal</c> 的理由见类型 remarks（spec §7.3）；测试靠 <c>InternalsVisibleTo</c> 进来。</remarks>
     internal AgentSession(
         string key,
@@ -73,7 +83,8 @@ public sealed class AgentSession : IAgentSession
         AgentLoop loop,
         ExtensionHost extensions,
         EventDispatcher dispatcher,
-        AgentSessionOptions options)
+        AgentSessionOptions options,
+        ModelRuntime models)
     {
         Key = key;
         _facts = facts;
@@ -83,6 +94,7 @@ public sealed class AgentSession : IAgentSession
         _extensions = extensions;
         _dispatcher = dispatcher;
         Options = options;
+        _models = models ?? throw new ArgumentNullException(nameof(models));
     }
 
     /// <summary>业务键（<c>GetOrCreate</c> 的键，D-257）；<c>SessionHost</c> 用它断言"同 key 同对象"。</summary>
@@ -150,8 +162,9 @@ public sealed class AgentSession : IAgentSession
     // —— 查询 · async（19 A.3）——
 
     /// <inheritdoc />
+    /// <remarks>委托目标是 <see cref="IModelCatalog.GetAvailableAsync"/>（D-248）：合并 + 凭据过滤都在 <see cref="ModelRuntime"/>，本类只交 <paramref name="ct"/>。</remarks>
     public Task<IReadOnlyList<ModelInfo>> ListAvailableModelsAsync(CancellationToken ct)
-        => throw new NotImplementedException("P5.5: ListAvailableModelsAsync / 19 A.3");
+        => _models.GetAvailableAsync(ct);
 
     /// <inheritdoc />
     /// <remarks><b>纯转发</b>（spec §4.6）：翻的是<b>当前分支</b>、游标不含自己、末页 <c>NextCursor == null</c>
@@ -170,8 +183,9 @@ public sealed class AgentSession : IAgentSession
         => throw new NotImplementedException("P5.6: GetResourceCatalogAsync / 19 A.3");
 
     /// <inheritdoc />
+    /// <remarks><b>纯转发</b>：快照构造、<c>IsActive</c> 与 <c>Source</c> 的口径都在 <see cref="ToolRegistry.GetCatalogAsync"/>。</remarks>
     public Task<IReadOnlyList<ToolInfo>> GetToolCatalogAsync(CancellationToken ct)
-        => throw new NotImplementedException("P5.5: GetToolCatalogAsync / 19 A.3");
+        => _tools.GetCatalogAsync(ct);
 
     /// <inheritdoc />
     /// <remarks><b>纯内存读</b>（<see cref="SessionFacts.ForkPoints"/> 不碰 IO）：<paramref name="ct"/> 在门口检查一次，
@@ -209,8 +223,9 @@ public sealed class AgentSession : IAgentSession
         => throw new NotImplementedException("P5.8: GetCrashesAsync / 19 B.6.10");
 
     /// <inheritdoc />
+    /// <remarks><b>纯转发</b>：恒六档（<c>Minimal → Max</c>）、不因当前模型而变——口径在 <see cref="AgentLoop.GetAvailableThinkingLevels"/>。</remarks>
     public IReadOnlyList<ThinkingLevel> GetAvailableThinkingLevels()
-        => throw new NotImplementedException("P5.5: GetAvailableThinkingLevels / 19 A.4b");
+        => _loop.GetAvailableThinkingLevels();
 
     // —— 听 · 唯一有副作用的读面成员（19 A.3b）——
 
@@ -235,10 +250,12 @@ public sealed class AgentSession : IAgentSession
     // —— 窄接口 · 能力不是零件（19 A.3）——
 
     /// <inheritdoc />
-    public IModelCatalog ModelCatalog => throw new NotImplementedException("P5.5: ModelCatalog / 19 A.3");
+    /// <remarks><b>同一个宿主</b>：与 <see cref="ModelCatalogAdmin"/> / <see cref="Credentials"/> / <see cref="LlmGateway"/> 返回的是同一个
+    /// <see cref="ModelRuntime"/> 实例（一个类实现四个窄口，spec §4.3）——另造一个对象会分裂目录与凭据状态。</remarks>
+    public IModelCatalog ModelCatalog => _models;
 
     /// <inheritdoc />
-    public ILlmGateway LlmGateway => throw new NotImplementedException("P5.5: LlmGateway / 19 A.3");
+    public ILlmGateway LlmGateway => _models;
 
     // —— 运行（19 A.4）——
 
@@ -279,30 +296,33 @@ public sealed class AgentSession : IAgentSession
     // —— 工具集（19 A.4）——
 
     /// <inheritdoc />
+    /// <remarks><b>纯转发</b>：未注册名字忽略 + 诊断、<c>Status.ActiveToolNames</c> 刷新、active 快照换引用都在 <see cref="ToolRegistry.SetActiveTools"/>。</remarks>
     public IReadOnlyList<string> SetActiveTools(IReadOnlyList<string> names)
-        => throw new NotImplementedException("P5.5: SetActiveTools / 19 A.4");
+        => _tools.SetActiveTools(names);
 
     /// <inheritdoc />
+    /// <remarks><b>纯转发</b>：Guard 链、解析范围（全注册表）、事件与 usage 记账都在 <see cref="ToolRegistry.RunToolAsync"/>。</remarks>
     public Task<AgentToolResult> RunToolAsync(string name, JsonNode args, CancellationToken ct)
-        => throw new NotImplementedException("P5.5: RunToolAsync / 19 A.4");
+        => _tools.RunToolAsync(name, args, ct);
 
     // —— 模型与推理（19 A.4b）——
 
     /// <inheritdoc />
+    /// <remarks><b>纯转发</b>：「空闲立刻生效 / run 在跑则排队 / 被拒」的判定与三槽都在 <see cref="AgentLoop.SetModel"/>。</remarks>
     public ModelChangeOutcome SetModel(ModelRef model)
-        => throw new NotImplementedException("P5.5: SetModel / 19 A.4b");
+        => _loop.SetModel(model);
 
     /// <inheritdoc />
     public ThinkingLevel SetThinkingLevel(ThinkingLevel level)
-        => throw new NotImplementedException("P5.5: SetThinkingLevel / 19 A.4b");
+        => _loop.SetThinkingLevel(level);
 
     /// <inheritdoc />
     public GenerationParams SetGenerationParams(GenerationParams p)
-        => throw new NotImplementedException("P5.5: SetGenerationParams / 19 A.4b");
+        => _loop.SetGenerationParams(p);
 
     /// <inheritdoc />
     public IReadOnlyList<ModelRef> SetModelScope(IReadOnlyList<ModelRef> scope)
-        => throw new NotImplementedException("P5.5: SetModelScope / 19 A.4b");
+        => _loop.SetModelScope(scope);
 
     /// <inheritdoc />
     /// <remarks><b>经 loop 的 <see cref="AgentLoop.SetQueuePolicy"/></b>（控制裁决，Task 8 移交）：不许直接写 <c>_loop.Queue.Policy</c>——
@@ -403,11 +423,10 @@ public sealed class AgentSession : IAgentSession
     // —— 两个窄接口 · 写 key / 改目录（19 A.5b）——
 
     /// <inheritdoc />
-    public ICredentialStore Credentials => throw new NotImplementedException("P5.5: Credentials / 19 A.5b");
+    public ICredentialStore Credentials => _models;
 
     /// <inheritdoc />
-    public IModelCatalogAdmin ModelCatalogAdmin
-        => throw new NotImplementedException("P5.5: ModelCatalogAdmin / 19 A.5b");
+    public IModelCatalogAdmin ModelCatalogAdmin => _models;
 
     // —— 销毁（23 附二）——
 

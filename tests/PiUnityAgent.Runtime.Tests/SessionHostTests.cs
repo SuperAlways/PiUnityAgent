@@ -214,17 +214,30 @@ public sealed class SessionHostTests
 
     // —— P5.4 Task 9：AgentSession 的 13 个成员 + BeginClosing + IModelPort 注入 ——
 
-    // 模型端口经 internal 5 参 ctor 注入（生产 3 参 ctor 传 null，见 Production_ctor_has_no_model_port_and_run_fails_closed）。
+    // 模型运行时（P5.5 起的生产实现）经 internal 5 参 ctor 注入（生产 3 参 ctor 自建 new ModelRuntime(host)，
+    // 见 Production_ctor_has_no_model_port_and_run_fails_closed）。
     // 每个用例都经 GetOrCreateSessionAsync 走完整装配链：装配 → AgentSession 转发 → AgentLoop。
     private static SessionHost NewModelHost(FauxModelPort port, IFileStore? files = null, string world = "w1")
-        => new SessionHost(new TestHost(files), new PiSettings(), world, null, port);
+    {
+        var host = new TestHost(files);
+        return new SessionHost(host, new PiSettings(), world, null, TestModelRuntime.ForFaux(port.Faux, host));
+    }
+
+    // Faux 默认模型的引用：ModelRuntime.Resolve(null) 恒 null（T1 / spec §7.5）——与 P5.4 的 FauxModelPort（null = 取第一个模型）
+    // 不同。所以经 ModelRuntime 跑 run 的用例必须在 options 里显式给 ModelOptions.Default（"全局默认模型"是调用方的事）。
+    private static readonly ModelRef FauxDefaultModel = new(Faux.DefaultProvider, Faux.DefaultModelId);
+
+    /// <summary>带 <c>ModelOptions.Default = faux/faux-1</c> 的最小 options（经 <c>ModelRuntime</c> 跑 run 的用例共用）。</summary>
+    private static AgentSessionOptions FauxOptions(string key, string prompt = "")
+        => new(key, prompt, Array.Empty<ITool>()) { Model = new ModelOptions { Default = FauxDefaultModel } };
 
     private static FauxResponseStep[] Reply(string text)
         => new[] { new FauxResponseStep.Response(Faux.AssistantMessage(text)) };
 
     private const string SessionPath = "World_w1/sessions/k.jsonl";
 
-    /// <summary>生产 ctor 不接端口：装配链传 <c>null</c>，<c>RunAsync</c> 在 ④ fail-closed（spec §7.5 / §4.10）。</summary>
+    /// <summary>生产 ctor 现在建了 <c>ModelRuntime</c>，但 options 没有 <c>ModelOptions.Default</c> → <c>Resolve(null)</c> 仍 null
+    /// → <c>RunAsync</c> 在 ④ fail-closed（spec §7.5 / §4.10；原因换成了 Default 为空）。</summary>
     [Fact]
     public async Task Production_ctor_has_no_model_port_and_run_fails_closed()
     {
@@ -235,14 +248,26 @@ public sealed class SessionHostTests
             () => session.RunAsync(new UserTrigger("hi"), CancellationToken.None));
     }
 
+    /// <summary>T52：生产 <c>SessionHost</c> 的会话暴露四个窄口（同一个 <c>ModelRuntime</c> 宿主）；无 <c>ModelOptions.Default</c> 时 run 仍 fail-closed。</summary>
+    [Fact]
+    public async Task Production_host_exposes_the_four_narrow_ports_on_its_sessions()
+    {
+        await using var h = NewHost();
+        var session = await h.GetOrCreateSessionAsync("k", null, default);
+        Assert.NotNull(session.ModelCatalog);
+        Assert.NotNull(session.ModelCatalogAdmin);
+        Assert.NotNull(session.Credentials);
+        Assert.NotNull(session.LlmGateway);
+        Assert.Same(session.ModelCatalog, session.ModelCatalogAdmin);  // 同一个 ModelRuntime 宿主
+    }
+
     /// <summary>T6：<c>Status</c> / <c>Messages</c> 是 <c>_loop.State</c> 的转发——跑一轮后 Status 有真值、Messages 3 条。</summary>
     [Fact]
     public async Task Status_and_Messages_come_from_the_loop()
     {
         var port = new FauxModelPort();
         await using var h = NewModelHost(port);
-        var session = await h.GetOrCreateSessionAsync(
-            "k", new AgentSessionOptions("k", "你是药老", Array.Empty<ITool>()), default);
+        var session = await h.GetOrCreateSessionAsync("k", FauxOptions("k", "你是药老"), default);
 
         Assert.Equal(AgentPhase.Idle, session.Status.Phase);
         Assert.Equal("k", session.Status.SessionKey);
@@ -272,7 +297,7 @@ public sealed class SessionHostTests
         var files = new MemoryFileStore();
         var port = new FauxModelPort();
         await using var h = NewModelHost(port, files);
-        var session = await h.GetOrCreateSessionAsync("k", null, default);
+        var session = await h.GetOrCreateSessionAsync("k", FauxOptions("k"), default);
 
         var before = session.SessionId;
         Assert.False(string.IsNullOrEmpty(before));
@@ -403,7 +428,7 @@ public sealed class SessionHostTests
 
         var session = await h.GetOrCreateSessionAsync(
             "yaolao/chat",
-            new AgentSessionOptions("yaolao/chat", "你是药老", Array.Empty<ITool>()),
+            FauxOptions("yaolao/chat", "你是药老"),
             default);
 
         var result = await session.RunAsync(new UserTrigger("药老，在吗？"), CancellationToken.None);
@@ -426,7 +451,7 @@ public sealed class SessionHostTests
     {
         var port = new FauxModelPort();
         await using var h = NewModelHost(port);
-        var session = await h.GetOrCreateSessionAsync("k", null, default);
+        var session = await h.GetOrCreateSessionAsync("k", FauxOptions("k"), default);
 
         Assert.Equal(0, session.Status.WorldGeneration);           // 跑之前
 
@@ -449,7 +474,7 @@ public sealed class SessionHostTests
         await using var h = NewModelHost(port);
         port.Faux.SetResponses(Reply(new string('a', 60)));
 
-        var session = await h.GetOrCreateSessionAsync("k", null, default);
+        var session = await h.GetOrCreateSessionAsync("k", FauxOptions("k"), default);
         var run = session.RunAsync(new UserTrigger("hi"), CancellationToken.None);
 
         // 轮询到第一段非空文本（TextStart 的空 partial 不算）：慢流每块之间有真实延迟，轮询能稳稳抓到。
@@ -497,7 +522,7 @@ public sealed class SessionHostTests
         var files = new MemoryFileStore();
         var port = SlowPort();
         await using var h = NewModelHost(port, files);
-        var session = await h.GetOrCreateSessionAsync("k", null, default);
+        var session = await h.GetOrCreateSessionAsync("k", FauxOptions("k"), default);
 
         // 先跑完一轮（落过盘、有内容）再在空闲时导出：照常成功
         port.Faux.SetResponses(Reply("ok"));
@@ -542,7 +567,7 @@ public sealed class SessionHostTests
         var port = SlowPort();
         var store = new RecordingStore(new JsonlSessionStore(files, SessionPath));
         await using var h = NewModelHost(port, files);
-        var opts = new AgentSessionOptions("k", string.Empty, Array.Empty<ITool>()) { Store = store };
+        var opts = FauxOptions("k") with { Store = store };
         var session = await h.GetOrCreateSessionAsync("k", opts, default);
         store.PhaseAtFlushProbe = () => session.Status.Phase;
 
@@ -592,7 +617,7 @@ public sealed class SessionHostTests
         var files = new MemoryFileStore();
         var port = SlowPort();
         await using var h = NewModelHost(port, files);
-        var session = await h.GetOrCreateSessionAsync("k", null, default);
+        var session = await h.GetOrCreateSessionAsync("k", FauxOptions("k"), default);
         port.Faux.SetResponses(Reply(new string('t', 200)));
 
         var run1 = session.RunAsync(new UserTrigger("first"), CancellationToken.None);
@@ -623,7 +648,7 @@ public sealed class SessionHostTests
         var port = new FauxModelPort();
         var store = new RecordingStore(new JsonlSessionStore(files, SessionPath));
         await using var h = NewModelHost(port, files);
-        var opts = new AgentSessionOptions("k", string.Empty, Array.Empty<ITool>()) { Store = store };
+        var opts = FauxOptions("k") with { Store = store };
         var session = await h.GetOrCreateSessionAsync("k", opts, default);
 
         port.Faux.SetResponses(Reply("ok"));
@@ -650,7 +675,7 @@ public sealed class SessionHostTests
             var port = new FauxModelPort();
             var store = new RecordingStore(new JsonlSessionStore(files, SessionPath));
             await using var h = NewModelHost(port, files);
-            var opts = new AgentSessionOptions("k", string.Empty, Array.Empty<ITool>()) { Store = store };
+            var opts = FauxOptions("k") with { Store = store };
             var session = await h.GetOrCreateSessionAsync("k", opts, default);
 
             port.Faux.SetResponses(Reply("ok"));
@@ -678,7 +703,7 @@ public sealed class SessionHostTests
         var files = new MemoryFileStore();
         var port = SlowPort();
         await using var h = NewModelHost(port, files);
-        var session = (AgentSession)await h.GetOrCreateSessionAsync("k", null, default);
+        var session = (AgentSession)await h.GetOrCreateSessionAsync("k", FauxOptions("k"), default);
 
         port.Faux.SetResponses(Reply(new string('s', 200)));
         var run = session.RunAsync(new UserTrigger("old"), CancellationToken.None);

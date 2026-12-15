@@ -221,6 +221,6 @@ public sealed class FactPagingTests
         var loop = new AgentLoop(facts, context, tools, Array.Empty<IToolGuard>(), AgentSessionOptions.Minimal("k"), new TestHost(), events, models: null, state);
         var extensions = new ExtensionHost(facts, context, tools, events);
         var options = new AgentSessionOptions("yaolao/chat", string.Empty, Array.Empty<ITool>());
-        return new AgentSession("yaolao/chat", facts, context, tools, loop, extensions, events, options);
+        return new AgentSession("yaolao/chat", facts, context, tools, loop, extensions, events, options, TestModelRuntime.Create());
     }
 }
