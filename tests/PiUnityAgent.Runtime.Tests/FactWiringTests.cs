@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using PiUnityAgent.Ai.Types;
@@ -1072,5 +1073,36 @@ public class FactWiringTests
         await facts.FlushAsync(CancellationToken.None);
         var all = await store.ReadAllAsync(CancellationToken.None);
         Assert.Contains(all, e => e is LabelEntry l && l.Id == label.Id && l.ParentId == u1.Id);
+    }
+}
+
+public sealed class CustomEntryReadTests
+{
+    private static async Task<SessionFacts> SeedAsync()
+    {
+        var facts = SessionFacts.Create(null, "w1", "k", null);
+        await facts.AppendAsync(new CustomEntry { CustomType = "mymod.state", Data = new JsonObject { ["a"] = 1 } }, CancellationToken.None);
+        await facts.AppendAsync(new CustomEntry { CustomType = "other", Data = new JsonObject { ["x"] = 1 } }, CancellationToken.None);
+        await facts.AppendAsync(new CustomEntry { CustomType = "mymod.state", Data = new JsonObject { ["a"] = 2 } }, CancellationToken.None);
+        await facts.AppendAsync(new CustomEntry { CustomType = "mymod.state", Data = new JsonObject { ["a"] = 3 } }, CancellationToken.None);
+        return facts;
+    }
+
+    [Fact]
+    public async Task Returns_last_max_matching_custom_entries_old_to_new_with_id_and_timestamp()
+    {
+        var facts = await SeedAsync();
+
+        var all = facts.GetCustomEntries("mymod.state", 50);
+        Assert.Equal(new[] { 1, 2, 3 }, all.Select(s => s.Data!["a"]!.GetValue<int>()));
+        var customs = facts.Index.Path.OfType<CustomEntry>().Where(c => c.CustomType == "mymod.state").ToArray();
+        Assert.Equal(customs[0].Id, all[0].EntryId);
+        Assert.Equal(customs[0].TimestampUtcTicks, all[0].TimestampUtcTicks);
+
+        Assert.Equal(new[] { 2, 3 }, facts.GetCustomEntries("mymod.state", 2).Select(s => s.Data!["a"]!.GetValue<int>()));
+        Assert.Single(facts.GetCustomEntries("other", 10));
+        Assert.Empty(facts.GetCustomEntries("unknown", 10));
+        Assert.Empty(facts.GetCustomEntries("mymod.state", 0));
+        Assert.Empty(facts.GetCustomEntries(null!, 10));   // null customType 无匹配、不抛
     }
 }

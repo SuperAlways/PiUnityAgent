@@ -486,3 +486,49 @@ public sealed class EventQueueTests
     }
 }
 
+public sealed class ExtensionSubscriptionTests
+{
+    [Fact]
+    public void HasExtensionSubscriber_counts_only_live_extension_subscriptions_for_the_kind()
+    {
+        var d = new EventDispatcher("k");
+        Assert.False(d.HasExtensionSubscriber(AgentSessionEventKind.ToolEnded));
+        var mod = d.Subscribe(_ => { }, new[] { AgentSessionEventKind.ToolEnded });
+        Assert.False(d.HasExtensionSubscriber(AgentSessionEventKind.ToolEnded));   // mod 的 Subscribe 不算
+        var ext = d.Subscribe(_ => { }, new[] { AgentSessionEventKind.ToolEnded }, isExtension: true);
+        Assert.True(d.HasExtensionSubscriber(AgentSessionEventKind.ToolEnded));
+        Assert.False(d.HasExtensionSubscriber(AgentSessionEventKind.RunStarted));
+        ext.Dispose();
+        Assert.False(d.HasExtensionSubscriber(AgentSessionEventKind.ToolEnded));
+        mod.Dispose();
+    }
+
+    [Fact]
+    public void Extension_subscription_auto_unsubscribes_after_five_consecutive_failures()
+    {
+        var d = new EventDispatcher("k");
+        var calls = 0;
+        var handle = d.Subscribe(
+            _ => { calls++; throw new InvalidOperationException("boom"); },
+            new[] { AgentSessionEventKind.ToolEnded },
+            isExtension: true);
+        for (var i = 0; i < 6; i++)
+        {
+            d.Publish(AgentSessionEventKind.ToolEnded, new object());
+            d.Drain();
+        }
+
+        Assert.Equal(5, calls);
+        Assert.False(d.HasExtensionSubscriber(AgentSessionEventKind.ToolEnded));
+        handle.Dispose();   // 幂等
+    }
+
+    [Fact]
+    public void Disposed_dispatcher_reports_no_extension_subscribers()
+    {
+        var d = new EventDispatcher("k");
+        d.Subscribe(_ => { }, null, isExtension: true);
+        d.Dispose();
+        Assert.False(d.HasExtensionSubscriber(AgentSessionEventKind.ToolEnded));
+    }
+}

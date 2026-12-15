@@ -80,29 +80,7 @@ internal sealed class ToolContext : IToolContext
 
     /// <inheritdoc />
     public IReadOnlyList<CustomEntrySnapshot> GetCustomEntries(string customType, int max = 50)
-    {
-        if (max <= 0) return Array.Empty<CustomEntrySnapshot>();
-
-        var branch = _facts.Index.Path;
-        var matches = new List<CustomEntry>();
-        foreach (var entry in branch)
-        {
-            if (entry is CustomEntry custom && string.Equals(custom.CustomType, customType, StringComparison.Ordinal))
-                matches.Add(custom);
-        }
-
-        if (matches.Count == 0) return Array.Empty<CustomEntrySnapshot>();
-
-        var start = matches.Count > max ? matches.Count - max : 0;   // 最后 max 条（分支顺序，旧→新）
-        var snapshots = new CustomEntrySnapshot[matches.Count - start];
-        for (var i = 0; i < snapshots.Length; i++)
-        {
-            var custom = matches[start + i];
-            snapshots[i] = new CustomEntrySnapshot(custom.Id, custom.TimestampUtcTicks, custom.Data);
-        }
-
-        return snapshots;
-    }
+        => _facts.GetCustomEntries(customType, max);
 
     /// <inheritdoc />
     public Task InjectMessageAsync(InjectedMessage msg, CancellationToken ct = default)

@@ -243,6 +243,44 @@ internal sealed class SessionFacts : IDisposable
     /// <param name="kinds">要哪几类；<b><c>null</c> 不等于"不过滤"</b>（<c>19</c> v5.32 收口）。</param>
     internal IReadOnlyList<SessionEntry> Tail(int max, IReadOnlyCollection<EntryKind>? kinds) => _index.Tail(max, kinds);
 
+    /// <summary>当前分支上最近 <paramref name="max"/> 条指定类型的 <see cref="CustomEntry"/>（旧→新）。</summary>
+    /// <param name="customType">要匹配的 <see cref="CustomEntry.CustomType"/>（序数比较）；<c>null</c> 无匹配、不抛。</param>
+    /// <param name="max">最多几条；<c>&lt;= 0</c> → 空。</param>
+    /// <remarks>
+    /// <para><b>翻的是当前分支</b>（<see cref="EntryIndex.Path"/>，root→leaf）：与 <see cref="HistoryAsync"/> 同口径，
+    /// 被放弃的分支不返回。</para>
+    /// <para><b>最后 <paramref name="max"/> 条</b>：只要最新的那么多，仍按分支顺序（旧→新）交出。</para>
+    /// </remarks>
+    internal IReadOnlyList<CustomEntrySnapshot> GetCustomEntries(string customType, int max)
+    {
+        if (max <= 0) return Array.Empty<CustomEntrySnapshot>();
+
+        // Path 每次 get 都重走父链，取一次快照（与 HistoryAsync 同理）。
+        var branch = _index.Path;
+        var matches = new List<CustomEntry>();
+        foreach (var entry in branch)
+        {
+            if (entry is CustomEntry custom
+                && customType is not null
+                && string.Equals(custom.CustomType, customType, StringComparison.Ordinal))
+            {
+                matches.Add(custom);
+            }
+        }
+
+        if (matches.Count == 0) return Array.Empty<CustomEntrySnapshot>();
+
+        var start = matches.Count > max ? matches.Count - max : 0;   // 最后 max 条（分支顺序，旧→新）
+        var snapshots = new CustomEntrySnapshot[matches.Count - start];
+        for (var i = 0; i < snapshots.Length; i++)
+        {
+            var custom = matches[start + i];
+            snapshots[i] = new CustomEntrySnapshot(custom.Id, custom.TimestampUtcTicks, custom.Data);
+        }
+
+        return snapshots;
+    }
+
     /// <summary>当前分支上的分叉点（root→leaf 顺序）。</summary>
     internal IReadOnlyList<ForkPoint> ForkPoints() => _index.ForkPoints();
 

@@ -64,22 +64,62 @@ internal sealed class EventDispatcher : IDisposable
     }
 
     /// <summary>订阅。<paramref name="kinds"/> 为 <c>null</c> = 全部；空集合 = 一条都不收（<c>21</c> §7.6）。</summary>
+    /// <param name="listener">回调。</param>
+    /// <param name="kinds">Kind 白名单；<c>null</c> = 全部。</param>
+    /// <param name="isExtension"><c>true</c> 表示这是扩展 <c>On</c> 的订阅，供 <c>HasExtensionHandlers</c> 判据
+    /// （mod 自己的 <see cref="Subscribe(Action{AgentSessionEvent}, IReadOnlyCollection{AgentSessionEventKind}?)"/> 不算）。</param>
     /// <exception cref="ArgumentNullException"><paramref name="listener"/> 为 <c>null</c>——在构造订阅之前判。</exception>
     /// <exception cref="ObjectDisposedException">分发器已作废。守卫在锁内：闭掉「读到未作废 → 别的线程清表 → 订进空表」的窗口。</exception>
     internal IDisposable Subscribe(
         Action<AgentSessionEvent> listener,
-        IReadOnlyCollection<AgentSessionEventKind>? kinds)
+        IReadOnlyCollection<AgentSessionEventKind>? kinds,
+        bool isExtension = false)
     {
         if (listener is null) throw new ArgumentNullException(nameof(listener));
 
         // 移除委托随订阅走：Subscription 只拿到「把自己摘掉」这一项能力，拿不到 dispatcher 的其余成员。
-        var sub = new Subscription(listener, kinds, RemoveFromTable);
+        var sub = new Subscription(listener, kinds, isExtension, RemoveFromTable);
         lock (_gate)
         {
             if (_disposed) throw new ObjectDisposedException(nameof(EventDispatcher));
             _subscriptions.Add(sub);
         }
         return sub;
+    }
+
+    /// <summary>指定 <paramref name="kind"/> 上是否还有<b>活着的</b>扩展订阅（<c>isExtension</c> 标记为真的那个）。</summary>
+    /// <param name="kind">要问的事件类型。</param>
+    /// <remarks>
+    /// <para><b>扩展 <c>On</c> 的订阅才计数</b>：mod 自己调的 <see cref="Subscribe(Action{AgentSessionEvent}, IReadOnlyCollection{AgentSessionEventKind}?)"/> 不算——
+    /// 否则 mod 订阅一个事件就会让自己"看起来有扩展处理器"，<c>HasExtensionHandlers</c> 的判据就被污染了。</para>
+    /// <para><b>过滤集合抛异常当不匹配</b>：与 <see cref="Drain"/> 的过滤同一口径（<c>21</c> §7.6 过滤在分发前），
+    /// 不许把 mod 集合的异常带给提问方。</para>
+    /// <para><b>已作废 → <c>false</c>，不抛</b>：<see cref="Dispose"/> 在锁内清表，本方法只遍历表，天然看不到任何订阅。</para>
+    /// </remarks>
+    internal bool HasExtensionSubscriber(AgentSessionEventKind kind)
+    {
+        lock (_gate)
+        {
+            foreach (var sub in _subscriptions)
+            {
+                if (!sub.IsExtension || sub.Disposed) continue;
+                if (sub.Kinds is null) return true;
+
+                bool matched;
+                try
+                {
+                    matched = sub.Kinds.Contains(kind);
+                }
+                catch
+                {
+                    continue;   // 过滤集合抛异常 = 不匹配（与 Drain 同口径）
+                }
+
+                if (matched) return true;
+            }
+
+            return false;
+        }
     }
 
     /// <summary>抽最多 <paramref name="max"/> 条（默认 64，<c>21</c> §7.5）并分发，返回<b>送达的事件条数</b>。</summary>
@@ -198,10 +238,12 @@ internal sealed class EventDispatcher : IDisposable
         internal Subscription(
             Action<AgentSessionEvent> listener,
             IReadOnlyCollection<AgentSessionEventKind>? kinds,
+            bool isExtension,
             Action<Subscription> remove)
         {
             Listener = listener;
             Kinds = kinds;
+            IsExtension = isExtension;
             _remove = remove;
         }
 
@@ -210,6 +252,9 @@ internal sealed class EventDispatcher : IDisposable
 
         /// <summary>Kind 白名单；<c>null</c> = 全部，空集合 = 一条都不收（<c>21</c> §7.6）。</summary>
         internal IReadOnlyCollection<AgentSessionEventKind>? Kinds { get; }
+
+        /// <summary><c>true</c> = 扩展 <c>On</c> 的订阅，供 <see cref="HasExtensionSubscriber"/> 判据（mod 自己的 <c>Subscribe</c> 不算）。</summary>
+        internal bool IsExtension { get; }
 
         /// <summary>连续失败次数。成功一次归零。</summary>
         internal int ConsecutiveFailures;
