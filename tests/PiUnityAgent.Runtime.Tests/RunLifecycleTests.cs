@@ -188,7 +188,7 @@ public sealed class RunLifecycleTests
 
         Assert.Equal(new[] { "system", "user", "assistant" }, messages.Select(m => m.Role));
         Assert.Equal(
-            "you are yaolao",
+            "[persona]\nyou are yaolao",
             Assert.IsType<MessageContent.Text>(Assert.IsType<SystemMessage>(messages[0]).Content).Value);
     }
 

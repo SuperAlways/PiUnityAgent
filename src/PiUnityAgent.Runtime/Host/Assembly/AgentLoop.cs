@@ -41,8 +41,10 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 /// <see cref="AbortAsync"/> <b>不接 ct、不持门</b>（门在正在跑的 run 手里，等它就是死锁）；
 /// <see cref="WaitForIdleAsync"/> 查全五项、它的 ct 只取消等待；
 /// <see cref="RunAsync"/> 的 ct 也<b>只取消等待</b>——能停 run 的只有 <see cref="AbortAsync"/>。</para>
-/// <para><b>七个依赖只存引用</b>：<see cref="ToolRegistry"/> 从 P5.5 起在 run 里用（工具快照 / Guard / 嵌套记录）；
-/// <see cref="ContextAssembler"/> / <c>guards</c> / <see cref="IPiUnityHost"/> 仍一个都不解引用；
+/// <para><b>依赖的用法</b>：<see cref="ToolRegistry"/> 从 P5.5 起在 run 里用（工具快照 / Guard / 嵌套记录）；
+/// P5.6 起 <see cref="ContextAssembler"/>（四段 system / 资源目录）与 <see cref="IPiUnityHost"/>.Files（建
+/// <see cref="ArtifactStore"/> 供 <see cref="ToolResultGate"/> 落 artifact）也在 run 里用，<see cref="Compactor"/>
+/// 在构造时建好（三回调指回本类）；<c>guards</c> 仍一个都不解引用；
 /// <paramref name="models"/> 可为 <c>null</c>——那时 ④ 抛（spec §7.5 的 fail-closed）。</para>
 /// </remarks>
 internal sealed class AgentLoop : IDisposable
@@ -69,7 +71,15 @@ internal sealed class AgentLoop : IDisposable
     private EventDispatcher? _dispatcher;
     private IModelPort? _models;
     private ModelController? _model;
+    private ArtifactStore? _artifacts;
+    private ToolResultGate? _resultGate;
+    private Compactor? _compactor;
     private volatile bool _closing;
+
+    /// <summary>本次 run 的嵌套深度（spec §4.13）：<see cref="RunCoreAsync"/> 入口 +1、外层 <c>finally</c> −1。</summary>
+    /// <remarks><see cref="AsyncLocal{T}"/>：只沿 run 的执行流（含 EmitAsync / Compactor 回调 / 轮次边界）可见，
+    /// 不回写调用方的上下文。</remarks>
+    private readonly AsyncLocal<int> _runDepth = new AsyncLocal<int>();
 
     /// <summary>销毁状态：<c>0</c> = 未拆，<c>1</c> = 已拆（<see cref="Interlocked.Exchange"/> 原子置位，终审 Finding D）。</summary>
     private int _disposed;
@@ -86,12 +96,12 @@ internal sealed class AgentLoop : IDisposable
 
     /// <summary>装配：只存引用（<paramref name="models"/> 可为 <c>null</c> = 没有模型来源）。</summary>
     /// <param name="facts">事实底座（索引 + 落盘）。</param>
-    /// <param name="context">上下文装配件（本段不解引用）。</param>
+    /// <param name="context">上下文装配件（P5.6 起：四段 system 与资源目录）。</param>
     /// <param name="tools">工具册：run 里用它的 active 适配器快照（<c>context.Tools</c> / <c>PrepareNextTurn</c>）、
     /// Guard 链（<c>BeforeToolCall</c>）与嵌套调用记录（<c>TryTakeNestedCalls</c>）；<c>RunCoreAsync</c> 顶部捕获局部引用。</param>
     /// <param name="guards">写保护链（本段不解引用）。</param>
     /// <param name="options">会话装配输入：本段要 <c>SessionKey</c>（状态）、<c>SystemPrompt</c> 与 <c>ThinkingLevel</c>（投影）。</param>
-    /// <param name="host">环境适配器（本段不解引用）。</param>
+    /// <param name="host">环境适配器（P5.6 起取 <see cref="IPiUnityHost.Files"/> 建 <see cref="ArtifactStore"/>）。</param>
     /// <param name="events">事件分发器：<see cref="SessionState"/> 的 <c>PhaseChanged</c> 由它发；与 <see cref="ExtensionHost"/> /
     /// <see cref="Host.AgentSession"/> 拿的是<b>同一个实例</b>。</param>
     /// <param name="models">模型端口；<c>null</c> = 没有（P5.4 的生产路径，<c>RunAsync</c> 会抛）。</param>
@@ -134,6 +144,16 @@ internal sealed class AgentLoop : IDisposable
         // 模型控制五成员 + 三槽（spec §4.6 / §4.7）：控制器自有锁，本类只在 _gate 内调它的 *Now 路径。
         // 构造当场扫一次分支（初值 = 分支最后一条 model_change / assistant 的物理模型），早于任何 run。
         _model = new ModelController(facts, state, events, options, models);
+
+        // P5.6 装配（spec §4.11 / §4.13）：工具结果闸门（host.Files 落 artifact）与压缩编排（三回调指回本类）。
+        // Compactor 依赖 _model，必须在它之后建。
+        _artifacts = new ArtifactStore(
+            (host ?? throw new ArgumentNullException(nameof(host))).Files,
+            facts.Store?.Location);
+        _resultGate = new ToolResultGate(_artifacts);
+        _compactor = new Compactor(
+            facts, state, events, options, models, _model,
+            SnapshotSystemMessage, MeasureTokensAsync, RefreshMessagesFromPath);
     }
 
     /// <summary>本会话的运行态：<c>Messages</c> / <c>Status</c> / <c>Partial</c>（spec §4.4）。</summary>
@@ -149,6 +169,10 @@ internal sealed class AgentLoop : IDisposable
     /// <summary>模型控制器（spec §4.6 / §4.7）：五个控制成员与三槽的落点。<c>Dispose</c> 后访问抛 <see cref="ObjectDisposedException"/>。</summary>
     /// <remarks>字段在 ctor 里建、在 <see cref="Dispose"/> 里置空；run 路径不读这个属性，而是在 <see cref="RunCoreAsync"/> 顶部捕获局部引用。</remarks>
     internal ModelController Model => _model ?? throw new ObjectDisposedException(nameof(AgentLoop));
+
+    /// <summary>压缩编排（spec §4.8）：<c>RunAsync</c> 的 11 步、<c>AbortAsync</c>、自动阈值与启用槽。<c>Dispose</c> 后访问抛 <see cref="ObjectDisposedException"/>。</summary>
+    /// <remarks>字段在 ctor 里建、在 <see cref="Dispose"/> 里置空；run 路径不读这个属性，而是在 <see cref="RunCoreAsync"/> 顶部捕获局部引用。</remarks>
+    internal Compactor Compactor => _compactor ?? throw new ObjectDisposedException(nameof(AgentLoop));
 
     /// <summary>换模型：空闲立刻生效（<c>AppliedNow</c>），run 在跑则排队（<c>Queued</c>）等下一个请求边界（spec §4.7）。</summary>
     /// <param name="model">目标模型。</param>
@@ -367,6 +391,80 @@ internal sealed class AgentLoop : IDisposable
         return new ContextUsage(total, window, percent, sections);
     }
 
+    /// <summary>压缩时刻现拼的 system 快照（<see cref="Compactor"/> 的 <c>snapshotSystemMessage</c> 回调，spec §7.16）。</summary>
+    /// <remarks>写进 <see cref="CompactionEntry.SystemMessage"/>；有压缩快照时先剥掉那条 system 再交给
+    /// <see cref="ContextAssembler.BuildSystemPrompt"/> 的 <c>recentMessages</c>。</remarks>
+    private SystemMessage SnapshotSystemMessage()
+    {
+        var path = _facts!.Index.Path;
+        var projection = Projector.Project(path, _options!.ThinkingLevel);
+        var recent = projection.HasCompactionSystemSnapshot
+            ? projection.Messages.Skip(1).ToArray()
+            : projection.Messages;
+        var text = _context!.BuildSystemPrompt(
+            _options.SystemPrompt ?? string.Empty,
+            State.Status,
+            recent,
+            CurrentSummary(path),
+            State.Status.ContextWindow);
+
+        return new SystemMessage
+        {
+            Content = MessageContent.From(text),
+            Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+        };
+    }
+
+    /// <summary><see cref="Compactor"/> 的 <c>measureTokens</c> 回调：与 <see cref="GetContextUsageAsync"/> 同口径的完整 Tokens。</summary>
+    private async Task<int?> MeasureTokensAsync()
+        => (await GetContextUsageAsync(CancellationToken.None).ConfigureAwait(false)).Tokens;
+
+    /// <summary><see cref="Compactor"/> 的 <c>refreshMessagesFromPath</c> 回调：写档后重投影 + <see cref="SessionState.PublishMessages"/>。</summary>
+    /// <remarks><c>_facts/_options/_context</c> 任一为 <c>null</c>（已 <see cref="Dispose"/>）直接返回：回调可能在拆卸期间被调。</remarks>
+    private void RefreshMessagesFromPath()
+    {
+        if (_facts is null || _options is null || _context is null) return;
+
+        var path = _facts.Index.Path;
+        var projection = Projector.Project(path, _options.ThinkingLevel);
+        State.PublishMessages(BuildPublished(projection, _options, _context, State, path));
+    }
+
+    /// <summary>⑤ / Refresh / Navigate 共用的「按 §4.7 规则组 published 消息列表」：有压缩快照 → 原样返回；否则 <c>[system] + projection.Messages</c>。</summary>
+    /// <param name="projection">当前投影。</param>
+    /// <param name="options">会话装配选项（人设文本）。</param>
+    /// <param name="context">上下文装配件（四段 system）。</param>
+    /// <param name="state">会话运行态（<c>Status</c> 的窗口 / 快照交给四段拼装）。</param>
+    /// <param name="path">当前分支（root→leaf，供 <see cref="CurrentSummary"/> 取最近摘要）。</param>
+    /// <remarks>有快照 → <b>不 prepend、不调 <see cref="ContextAssembler.BuildSystemPrompt"/></b>：快照就是那一刻的 system。</remarks>
+    private static IReadOnlyList<Message> BuildPublished(
+        ProjectionResult projection,
+        AgentSessionOptions options,
+        ContextAssembler context,
+        SessionState state,
+        IReadOnlyList<SessionEntry> path)
+    {
+        if (projection.HasCompactionSystemSnapshot) return projection.Messages;
+
+        var systemText = context.BuildSystemPrompt(
+            options.SystemPrompt ?? string.Empty,
+            state.Status,
+            projection.Messages,
+            CurrentSummary(path),
+            state.Status.ContextWindow);
+
+        var published = new List<Message>(projection.Messages.Count + 1)
+        {
+            new SystemMessage
+            {
+                Content = MessageContent.From(systemText),
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            },
+        };
+        published.AddRange(projection.Messages);
+        return published;
+    }
+
     /// <summary>入队一条要排的输入（steer / followUp），并同步 <c>Status.PendingMessageCount</c> 与空闲信号（spec §4.3 / §4.4 #29）。</summary>
     /// <param name="trigger">要排队的触发源。</param>
     /// <param name="slot">进哪条队列：<see cref="QueueSlot.Steer"/> / <see cref="QueueSlot.FollowUp"/>（<see cref="QueueSlot.Direct"/> 不进队列）。</param>
@@ -487,6 +585,8 @@ internal sealed class AgentLoop : IDisposable
     {
         // ① 守卫（顺序按 §4.2）：closing 早失败——此时还没占门，直接抛不会让后来者多等一个来回。
         if (_closing) throw new InvalidOperationException("session is closing");
+        if (_compactor is { IsCompacting: true })
+            throw new InvalidOperationException("P5.6: 压缩进行中，拒绝新 prompt（23 附四 §六）");
         if (trigger is null) throw new ArgumentNullException(nameof(trigger));
 
         // ② 等单 runner 锁。ct 的第一段作用到此为止（§4.11）：它取消的是"排队"，不是这次 run。
@@ -508,6 +608,8 @@ internal sealed class AgentLoop : IDisposable
     /// <remarks>所有异常（④ 的模型解析、emit 的落盘失败若没被接住）都从这个 task 的终态出去；门在 finally 里必放。</remarks>
     private async Task<RunResult> RunCoreAsync(IAgentTrigger trigger)
     {
+        // 本次 run 的嵌套深度（spec §4.13）：入口 +1、外层 finally（放门那一处）−1。
+        _runDepth.Value = _runDepth.Value + 1;
         try
         {
             // ★ 局部捕获（builder check Q3 / spec §4.8-10）：Dispose() 会把字段置 null；关闭超时后仍在飞的 run
@@ -518,6 +620,9 @@ internal sealed class AgentLoop : IDisposable
             var tools = _tools!;
             var models = _models;
             var modelController = _model!;
+            var contextAssembler = _context!;
+            var compactor = _compactor!;
+            var resultGate = _resultGate!;
 
             // ③ 本次 run 的活跃句柄（§4.2 ③ / §4.7）：AbortAsync 快照它、Cancel 它的 CTS、等它收口。
             //    不能拿调用方的 ct 当 signal（§4.11）：ct 只取消等待，传下去等于给调用方一个它不该有的 abort 权。
@@ -531,6 +636,7 @@ internal sealed class AgentLoop : IDisposable
                 //    边界应用会写 model_change / thinking_level_change entry，投影要扫到它们。写 entry 走
                 //    await AppendAsync(None)（不接调用方的 token，spec §4.8-5）。
                 await modelController.ApplyPendingAsync().ConfigureAwait(false);
+                compactor.ApplyPending();
 
                 // ⑤ 投影：当前分支 → 模型看得到的消息 + 状态旁路（§4.5）。纯函数，不认识 store，诊断由这里落账。
                 var projection = Projector.Project(facts.Index.Path, options.ThinkingLevel);
@@ -547,16 +653,21 @@ internal sealed class AgentLoop : IDisposable
                         : "投影跳过 " + kind + "：本阶段没有该 kind 的正文");
                 }
 
-                // system 一律给一条，空串也给（31 发现 2 / 20 §11.3）：provider 侧"没有 system"与"system 是空串"
-                // 是两种请求形状，后者才是 mod 说"我没有人设"时该发的那个。
-                var system = new SystemMessage
-                {
-                    Content = MessageContent.From(options.SystemPrompt ?? string.Empty),
-                    Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                };
+                // Status 的模型三件套 + 档位（§4.4 #12 / #13 / #21 / #14）。档位取控制器的有效值（§4.8-2：与分支同步，
+                // 初值 = 投影旁路；模型切换会按新模型 clamp 它）。SyncResolved 回写控制器的 _current（§4.6：不记账、不发事件）。
+                // ★ P5.6 起先于四段 system 拼装（spec §4.13-1）：BuildSystemPrompt 的窗口配额读的是 Status.ContextWindow。
+                State.SetModel(model.Id, model.Provider, model.ContextWindow);
+                modelController.SyncResolved(model);
+                State.SetThinkingLevel(modelController.EffectiveThinking);
 
-                var published = new List<Message>(projection.Messages.Count + 1) { system };
-                published.AddRange(projection.Messages);
+                // 资源目录诊断（spec §4.13-1）：只数非 Info（Warning / Error）进 Status.ResourceErrorCount；扫描走装配件的懒缓存。
+                var catalog = await contextAssembler.GetCatalogAsync(CancellationToken.None).ConfigureAwait(false);
+                State.SetResourceErrorCount(catalog.Diagnostics.Count(d => d.Severity != DiagnosticSeverity.Info));
+
+                // system 一律给一条，空串也给（31 发现 2 / 20 §11.3）：provider 侧"没有 system"与"system 是空串"
+                // 是两种请求形状，后者才是 mod 说"我没有人设"时该发的那个。有压缩快照 → 原样用快照（不 prepend、不重拼）。
+                var path = facts.Index.Path;
+                var published = BuildPublished(projection, options, contextAssembler, State, path);
 
                 // ★ 三个动作的次序与所有权（这是本方法的硬约束，不是风格）：
                 //   ① ResetTurns / SetPartial(null)：SessionState 的 setter 是「读—改—写」，不是原子操作——
@@ -578,12 +689,6 @@ internal sealed class AgentLoop : IDisposable
                     Messages = new List<Message>(published),
                     Tools = activeTools,   // DeclareToolChanges 据此写前导 ToolsAdded 系统消息
                 };
-
-                // Status 的模型三件套 + 档位（§4.4 #12 / #13 / #21 / #14）。档位取控制器的有效值（§4.8-2：与分支同步，
-                // 初值 = 投影旁路；模型切换会按新模型 clamp 它）。SyncResolved 回写控制器的 _current（§4.6：不记账、不发事件）。
-                State.SetModel(model.Id, model.Provider, model.ContextWindow);
-                modelController.SyncResolved(model);
-                State.SetThinkingLevel(modelController.EffectiveThinking);
 
                 // ⑥ RunStarted{Trigger, Slot=Direct} → PhaseChanged(Idle→Thinking)（§4.6 的第一行）。先发事件再迁移：
                 //    订阅者在 RunStarted 回调里读到的还是"开始之前"的 Idle，紧接着的 PhaseChanged 才宣告 Thinking。
@@ -611,6 +716,7 @@ internal sealed class AgentLoop : IDisposable
                 // 不挂 PrepareRequest（Q7：Core 在首个 PrepareRequest 之前就发 TurnStart，那样 TurnStartedPayload.Model 会过时）。
                 async Task<CoreAgent.AgentLoopTurnUpdate?> PrepareNextTurnAsync(CoreAgent.AgentTurnContext turn)
                 {
+                    compactor.ApplyPending();
                     var outcome = await modelController.ApplyPendingAsync().ConfigureAwait(false);
                     if (outcome.Model is not null) currentModel = outcome.Model;
 
@@ -641,6 +747,9 @@ internal sealed class AgentLoop : IDisposable
                     ToolExecution = ToolExecutionMode.Sequential,   // 17 §二之四：先定死（并发批归后续阶段）
                     // 写保护链（spec §4.11 / §4.8-4）：tools 是顶部捕获的局部引用，不是字段。
                     BeforeToolCall = (ctx, signal) => tools.CheckGuardAsync(ctx, signal),
+                    // 工具结果闸门（spec §4.11）：唯一 AfterToolCall delegate——超 16 KB 截断 + 落 artifact；
+                    // resultGate 是顶部捕获的局部引用，不是字段。
+                    AfterToolCall = (c, _) => Task.FromResult(resultGate.Apply(c)),
                     // 轮次边界：控制槽应用 + 工具集快照刷新（上面那个局部函数）。
                     PrepareNextTurn = PrepareNextTurnAsync,
                     StreamOptions = new SimpleStreamOptions
@@ -796,6 +905,10 @@ internal sealed class AgentLoop : IDisposable
                             // 会话总账（跨 run 累加）；本 run 的 RunResult.Usage 已在 assistant 的 MessageEnd 上累过，不在这里重复。
                             State.AddUsage(turnMessage.Usage);
 
+                            // 实测上下文 token（spec §4.4 / §4.13）：上一轮实际 usage → Status.ContextTokens（百分比由 Status 现算）。
+                            var contextTokens = TokenEstimator.CalculateContextTokens(turnMessage.Usage);
+                            if (contextTokens > 0) State.SetContextTokens((int)Math.Min(contextTokens, int.MaxValue));
+
                             // 先发 TurnEnded 再回 Thinking（§4.4：Streaming 的出口是 TurnEnd），与 ⑧ 的 RunEnded → Idle 同序。
                             dispatcher.Publish(
                                 AgentSessionEventKind.TurnEnded,
@@ -887,6 +1000,9 @@ internal sealed class AgentLoop : IDisposable
         }
         finally
         {
+            // 嵌套深度出栈（spec §4.13）：与入口的 +1 配对，放在放门之前/之后都不影响（AsyncLocal 只沿本执行流）。
+            _runDepth.Value = _runDepth.Value - 1;
+
             // 放门：**唯一一次** Release，且只有真拿到门才会执行到这里。
             // ④–⑦ 里任何一处抛——包括 emit 的落盘失败——都从这里走：门漏一次，这个会话此后再也跑不动。
             _gate.Release();
@@ -1123,7 +1239,7 @@ internal sealed class AgentLoop : IDisposable
         _ => null,
     };
 
-    /// <summary>幂等（重复调用不抛）：把八个字段置 <c>null</c>、置 <c>_disposed</c>，并<b>关闸</b>。</summary>
+    /// <summary>幂等（重复调用不抛）：把依赖字段置 <c>null</c>、置 <c>_disposed</c>，并<b>关闸</b>。</summary>
     /// <remarks>
     /// <para><b>不 <c>Dispose</c> 分发器</b>：它的生命周期归 <see cref="Host.AgentSession.DisposeAsync"/>（第 ③ 步），
     /// loop 只是三个持有者之一。<b>也不 <c>Dispose</c> 那把门</b>：正在跑的 run 还要 <c>Release</c> 它，
@@ -1148,6 +1264,9 @@ internal sealed class AgentLoop : IDisposable
         _dispatcher = null;
         _models = null;
         _model = null;
+        _artifacts = null;
+        _resultGate = null;
+        _compactor = null;
     }
 
     /// <summary>一次 run 的活跃句柄（spec §4.2 ③ / §4.7）：取消源 + 收口信号。</summary>

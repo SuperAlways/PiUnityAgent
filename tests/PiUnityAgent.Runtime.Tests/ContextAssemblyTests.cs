@@ -9,6 +9,7 @@ using PiUnityAgent.Ai.Types;
 using PiUnityAgent.Core.Tools;
 using PiUnityAgent.Runtime.Contracts;
 using PiUnityAgent.Runtime.Entries;
+using PiUnityAgent.Runtime.Facts;
 using PiUnityAgent.Runtime.Host.Assembly;
 using PiUnityAgent.Runtime.Types;
 using Xunit;
@@ -429,5 +430,90 @@ public sealed class PreviewAndUsageTests
         Assert.Equal(new[] { "b" }, preview.Tools.Select(t => t.Name));
         Assert.True(preview.Tools[0].IsActive);
         Assert.Empty(preview.Messages);
+    }
+}
+
+public sealed class LoopSystemWiringTests
+{
+    [Fact]
+    public async Task Run_counts_resource_warnings_into_status()
+    {
+        using var res = new TestResources();
+        res.Write("skills/c/SKILL.md", "没有 frontmatter\n");
+        res.Write("skills/a/SKILL.md", "---\nname: alpha\n---\n");
+        var (loop, port, _, _) = TestLoop.Create(resources: res.Source("skills"));
+        port.Faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("ok")) });
+
+        await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+
+        Assert.Equal(1, loop.State.Status.ResourceErrorCount);
+    }
+
+    [Fact]
+    public async Task Preview_matches_the_real_request_messages_when_there_are_no_tools()
+    {
+        var faux = new FauxProvider();
+        faux.SetResponses(new[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage("ok")),
+            new FauxResponseStep.Response(Faux.AssistantMessage("ok2")),
+        });
+        var port = new RecordingModelPort(new FauxModelPort(faux));
+        var (loop, _, _, _) = TestLoop.Create(models: port, systemPrompt: "你是药老");
+
+        await loop.RunAsync(new UserTrigger("你好"), CancellationToken.None);
+        var preview = await loop.BuildContextPreviewAsync(CancellationToken.None);
+        await loop.RunAsync(new InjectedTrigger("test"), CancellationToken.None);   // 空批次：请求里没有新 prompt
+
+        var request = port.Transcripts[1];
+        var system = Assert.IsType<SystemMessage>(request[0]);
+        Assert.Equal(preview.SystemPrompt, EntrySerializer.ExtractText(system.Content));
+        Assert.Equal(1 + preview.Messages.Count, request.Count);
+        for (var i = 0; i < preview.Messages.Count; i++) Assert.Same(preview.Messages[i], request[i + 1]);
+    }
+
+    [Fact]
+    public async Task Status_context_tokens_follow_turn_usage_and_recompute_on_model_change()
+    {
+        var faux = new FauxProvider(new FauxProviderOptions
+        {
+            Models = new[]
+            {
+                new FauxModelDefinition { Id = "small", ContextWindow = 1000 },
+                new FauxModelDefinition { Id = "big", ContextWindow = 2000 },
+            },
+        });
+        faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage(new string('b', 1000))) });
+        var (loop, _, _, _) = TestLoop.Create(models: new FauxModelPort(faux), systemPrompt: "");
+
+        await loop.RunAsync(new UserTrigger(new string('a', 1000)), CancellationToken.None);
+
+        // Faux 估算：input = 1000 字符 → 250；output = 1000 字符 → 250；TotalTokens = 500
+        Assert.Equal(500, loop.State.Status.ContextTokens);
+        Assert.Equal(1000, loop.State.Status.ContextWindow);
+        Assert.Equal(50, loop.State.Status.ContextPercent);
+
+        loop.SetModel(new ModelRef(Faux.DefaultProvider, "big"));
+        Assert.Equal(2000, loop.State.Status.ContextWindow);
+        Assert.Equal(500, loop.State.Status.ContextTokens);
+        Assert.Equal(25, loop.State.Status.ContextPercent);
+    }
+
+    [Fact]
+    public async Task Usage_after_a_run_uses_the_last_assistant_usage()
+    {
+        var (loop, port, _, _) = TestLoop.Create(systemPrompt: "s");
+        port.Faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("ok")) });
+
+        await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        var usage = await loop.GetContextUsageAsync(CancellationToken.None);
+
+        // "[persona]\ns" = 11 chars + "hi" = 2 → input ceil(13/4)=4；output "ok" → 1；TotalTokens = 5
+        Assert.Equal(5, usage.Tokens);
+        Assert.Equal(5, loop.State.Status.ContextTokens);
+        var messages = usage.Sections.Single(s => s.Name == "messages");
+        Assert.Equal(5, messages.Tokens);
+        Assert.False(messages.IsEstimated);
+        Assert.Equal(3, usage.Sections.Single(s => s.Name == "system").Tokens);
     }
 }

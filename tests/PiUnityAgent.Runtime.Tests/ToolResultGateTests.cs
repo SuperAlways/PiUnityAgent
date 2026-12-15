@@ -5,10 +5,13 @@ using System.Text;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
+using PiUnityAgent.Ai.Providers;
 using PiUnityAgent.Ai.Types;
 using PiUnityAgent.Core.Agent;
 using PiUnityAgent.Core.Tools;
 using PiUnityAgent.Runtime.Contracts;
+using PiUnityAgent.Runtime.Entries;
+using PiUnityAgent.Runtime.Events;
 using PiUnityAgent.Runtime.Host;
 using PiUnityAgent.Runtime.Host.Assembly;
 using PiUnityAgent.Runtime.Types;
@@ -168,5 +171,63 @@ public sealed class ToolResultGateTests
         var pointer = Assert.IsType<TextContent>(result.Content![1]).Text;
         Assert.Contains("first 16384 bytes shown", pointer);
         Assert.Contains("20480 bytes total", pointer);
+    }
+}
+
+public sealed class ToolResultGateLoopTests
+{
+    private sealed class BigTool : ITool
+    {
+        public string Name => "big";
+        public string Description => "返回超长结果";
+        public JsonObject Parameters => new JsonObject();
+        public SideEffectKind SideEffect => SideEffectKind.Idempotent;
+        public ToolExecutionMode ExecutionMode => ToolExecutionMode.Sequential;
+        public JsonNode? PrepareArguments(JsonObject raw) => null;
+        public Task<AgentToolResult> ExecuteAsync(ToolInvocation invocation, IToolContext ctx, CancellationToken ct)
+            => Task.FromResult(new AgentToolResult
+            {
+                // 两块：第一块 4 字节整块保留，第二块（20480 字节）整块放不下 → 只留第一块 + 指路块
+                Content = new ContentBlock[]
+                {
+                    new TextContent { Text = "head" },
+                    new TextContent { Text = new string('x', 20 * 1024) },
+                },
+                Details = new JsonObject { ["rows"] = 3 },
+            });
+    }
+
+    [Fact]
+    public async Task Model_initiated_tool_result_is_gated_and_the_truncated_copy_is_persisted()
+    {
+        var (loop, port, events, facts) = TestLoop.Create(tools: new ITool[] { new BigTool() });
+        port.Faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage(Faux.ToolCall("big", new JsonObject(), "call-big"), StopReason.ToolUse)),
+            new FauxResponseStep.Response(Faux.AssistantMessage("done")),
+        });
+        var seen = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(seen.Add, null);
+
+        var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        while (events.Drain(64) > 0) { }
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        var entry = facts.Tail(50, new[] { EntryKind.Message }).OfType<MessageEntry>()
+            .Select(e => e.Message).OfType<ToolResultMessage>().Single(m => m.ToolCallId == "call-big");
+        Assert.False(entry.IsError);
+        Assert.Equal(2, entry.Content.Count);
+        Assert.Equal("head", Assert.IsType<TextContent>(entry.Content[0]).Text);
+        var pointer = Assert.IsType<TextContent>(entry.Content[1]).Text;
+        Assert.Contains("[truncated: 20484 bytes total; first 4 bytes shown.", pointer);
+        Assert.Matches("read\\(path=\"artifact://[0-9a-f]{16}\"\\)", pointer);
+        var details = Assert.IsType<JsonObject>(entry.Details);
+        Assert.Equal("tool_result_limit_exceeded", details["code"]!.GetValue<string>());
+        Assert.Equal(3, details["rows"]!.GetValue<int>());
+
+        // ToolEnded 摘要来自截断后的内容（head + 指路块）→ 200 字符里能看见 "[truncated:"
+        var ended = Assert.IsType<ToolEndedPayload>(seen.Single(e => e.Kind == AgentSessionEventKind.ToolEnded).Payload);
+        Assert.Contains("[truncated:", ended.ResultSummary);
+        Assert.True(ended.ResultSummary.Length <= 201);
     }
 }
