@@ -865,18 +865,30 @@ internal sealed class AgentLoop : IDisposable
             }
 
             // ⑧ 重投影 + 状态同步：分支带模型线索且解析得出 → 换模型三件套并同步控制器；无线索 → 保留旧模型。
+            //    分支线索是已注册虚拟选择（物理 Resolve 恒 null）→ 同样同步虚拟选择：Status 三件套写虚拟 ref
+            //    （ContextWindow 取定义值）、档位按虚拟 ThinkingLevels clamp；下一轮 run 之前控制面即分支真实选择。
             var path = facts.Index.Path;
             var projection = Projector.Project(path, options.ThinkingLevel,
                 r => VirtualModelRouter.IsRegisteredVirtual(models, r));
             ModelRef? synced = null;
-            if (projection.Model is { } branchRef && models?.Resolve(branchRef) is { } resolved)
+            var syncThinking = projection.ThinkingLevel;
+            if (projection.Model is { } branchRef)
             {
-                State.SetModel(resolved.Id, resolved.Provider, resolved.ContextWindow);
-                synced = branchRef;
+                if (models?.Resolve(branchRef) is { } resolved)
+                {
+                    State.SetModel(resolved.Id, resolved.Provider, resolved.ContextWindow);
+                    synced = branchRef;
+                }
+                else if ((models as IVirtualModelPort)?.FindVirtualModel(branchRef) is { } virtualDef)
+                {
+                    State.SetModel(branchRef.ModelId, branchRef.Provider, virtualDef.ContextWindow ?? 0);
+                    synced = branchRef;
+                    syncThinking = VirtualModelRouter.ClampSelectionThinking(projection.ThinkingLevel, virtualDef);
+                }
             }
 
-            modelController.SyncBranch(projection.ThinkingLevel, synced);
-            State.SetThinkingLevel(projection.ThinkingLevel);
+            modelController.SyncBranch(syncThinking, synced);
+            State.SetThinkingLevel(syncThinking);
             State.SetContextTokens(null);
             State.PublishMessages(BuildPublished(projection, options, context, State, path));
             RefreshWriteCounts();   // 新分支上的 pending / quarantine 计数（P5.8 写保护）
@@ -2489,22 +2501,23 @@ internal sealed class AgentLoop : IDisposable
                             lastAssistantEntryId = null;
                             break;
                         }
-                        catch (OperationCanceledException ex)
+                        catch (OperationCanceledException)
                         {
                             attemptLink.Dispose();
                             attemptLink = null;
-                            lastAssistant = null;
-                            lastAssistantEntryId = null;
                             if (runToken.IsCancellationRequested)
                             {
+                                // runToken 取消：status 走 Aborted、LastError 不覆盖（abort 不是错误）。
                                 EndRetry(false, null);
+                                lastAssistant = null;
+                                lastAssistantEntryId = null;
                             }
                             else
                             {
-                                // AbortRetryAsync：与既有「中止重试 → run Failed」同口径。
+                                // AbortRetryAsync：与退避期中止同口径——run Failed，FinalError / LastError 都是模型上一次的
+                                // 失败文本（不是取消文案）；保留 lastAssistant 让 ⑧ 的 LastError 取它的 ErrorMessage。
                                 stoppedByRetryAbort = true;
-                                failure = ex;
-                                EndRetry(false, lastRetryError ?? ex.Message);
+                                EndRetry(false, lastRetryError);
                             }
 
                             break;

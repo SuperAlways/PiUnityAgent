@@ -16,9 +16,9 @@ using PiUnityAgent.Runtime.Types;
 
 namespace PiUnityAgent.Runtime.Host.Assembly;
 
-/// <summary>模型面的生产实现：<see cref="IModelPort"/> + 四个窄口 <see cref="IModelCatalog"/> / <see cref="ICredentialStore"/> / <see cref="IModelCatalogAdmin"/> / <see cref="ILlmGateway"/>（spec §4.3–§4.5）。</summary>
+/// <summary>模型面的生产实现：<see cref="IModelPort"/> + 五个端口 <see cref="IModelCatalog"/> / <see cref="ICredentialStore"/> / <see cref="IModelCatalogAdmin"/> / <see cref="ILlmGateway"/> / <see cref="IVirtualModelPort"/>（spec §4.3–§4.5 / §4.7）。</summary>
 /// <remarks>
-/// <para><b>一个类、四个窄口</b>：模型解析、目录查询、凭据管理、自定义目录与原始请求读的是同一份
+/// <para><b>一个类、五个端口</b>：模型解析、目录查询、凭据管理、自定义目录、原始请求与虚拟模型注册表读的是同一份
 /// <c>Ai.Providers.Models</c> 门面；拆成多个对象就要多处各自持有同一份状态。</para>
 /// <para><b>凭据只经 <see cref="CredentialStore"/></b>：<see cref="SetApiKeyAsync"/> 走 <c>ModifyAsync</c>、
 /// <see cref="ClearApiKeyAsync"/> 走 <c>DeleteAsync</c>，明文永远不穿过 Runtime 的读面（D-085）。</para>

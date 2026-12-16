@@ -2216,6 +2216,131 @@ public sealed class VirtualModelRoutingTests
         }
     }
 
+    [Fact]
+    public async Task NavigateTree_back_to_virtual_selection_syncs_status_and_next_run_routes()
+    {
+        var faux = new FauxProvider();
+        var virtualRef = new ModelRef("faux", "auto");
+        var physicalRef = new ModelRef(Faux.DefaultProvider, Faux.DefaultModelId);
+        var routes = new List<ModelRouteRequest>();
+        var def = Def(provider: "faux", id: "auto", route: (req, _) =>
+        {
+            routes.Add(req);
+            return Task.FromResult(new ModelRoute(physicalRef, ThinkingLevel.Low));
+        });
+        var (loop, events, facts, _) = NewVirtualLoop(faux, def, model: new ModelOptions { Default = physicalRef });
+        try
+        {
+            // 物理分支：u1 → a1 →（SetModel(物理) 写下的 model_change）；虚拟分支：u1 → model_change(virtual)。
+            var u1 = (MessageEntry)await facts.AppendAsync(new MessageEntry { Message = User("u1") }, CancellationToken.None);
+            var a1 = (MessageEntry)await facts.AppendAsync(new MessageEntry { Message = Faux.AssistantMessage("物理分支答") }, CancellationToken.None);
+            facts.Index.SetLeaf(u1.Id);
+            var virtualChange = await facts.AppendAsync(
+                new ModelChangeEntry { Provider = virtualRef.Provider, ModelId = virtualRef.ModelId }, CancellationToken.None);
+            facts.Index.SetLeaf(a1.Id);
+
+            // 当前在物理分支：控制面选择 = 物理模型。
+            Assert.Equal(ModelChangeStatus.AppliedNow, loop.SetModel(physicalRef).Status);
+            Assert.Equal(physicalRef.ModelId, loop.State.Status.ModelName);
+            Assert.False(loop.Model.TryGetVirtualSelection(out _, out _));
+
+            // 导航到以虚拟 model_change 结尾的分支：不等下一轮 run，Status / ModelController 就同步为虚拟选择。
+            await loop.NavigateTreeAsync(virtualChange.Id, new NavigateOptions(Summarize: false), CancellationToken.None)
+                .WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal(virtualChange.Id, facts.Index.LeafId);
+            Assert.Equal(def.Id, loop.State.Status.ModelName);
+            Assert.Equal(def.Provider, loop.State.Status.ProviderName);
+            Assert.Equal(def.ContextWindow ?? 0, loop.State.Status.ContextWindow);
+            Assert.Equal(ThinkingLevel.High, loop.State.Status.ThinkingLevel);   // 分支档位 Medium 按 def [Low, High] 向上 clamp
+            Assert.True(loop.Model.TryGetVirtualSelection(out var selected, out var selectedDef));
+            Assert.Equal(virtualRef, selected);
+            Assert.Same(def, selectedDef);
+
+            // 下一轮 run：首轮路由以该虚拟选择为 Selected，Status.ModelName 保持虚拟。
+            faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("路由后答")) });
+            var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+
+            Assert.Equal(RunStatus.Completed, result.Status);
+            var route = Assert.Single(routes);
+            Assert.Equal(virtualRef, route.Selected);
+            Assert.Equal(ModelRouteReason.User, route.Reason);
+            Assert.Equal(ThinkingLevel.High, route.ThinkingLevel);
+            Assert.Equal(def.Id, loop.State.Status.ModelName);
+            Assert.Equal(physicalRef.ModelId, loop.State.Status.LastUsedModel);
+            DrainAll(events);
+        }
+        finally
+        {
+            loop.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task AbortRetry_during_retry_virtual_route_keeps_model_error_for_LastError_and_RetryEnded()
+    {
+        var faux = new FauxProvider();
+        var virtualRef = new ModelRef("faux", "auto");
+        var physicalRef = new ModelRef(Faux.DefaultProvider, Faux.DefaultModelId);
+        var routes = new List<ModelRouteRequest>();
+        var retryRouteEntered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var def = Def(provider: "faux", id: "auto", route: async (req, ct) =>
+        {
+            routes.Add(req);
+            if (req.Reason == ModelRouteReason.Retry)
+            {
+                retryRouteEntered.TrySetResult(true);
+                await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
+            }
+
+            return new ModelRoute(physicalRef, ThinkingLevel.Low);
+        });
+        const string rateLimited = "429 rate limit exceeded";
+        faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage("", StopReason.Error, rateLimited)),
+            new FauxResponseStep.Response(Faux.AssistantMessage("never")),
+        });
+        var settings = new PiSettings
+        {
+            RetryPolicy = new RetryPolicy { MaxAttempts = 2, BaseDelayMs = 1, MaxDelayMs = 1 },
+        };
+        var (loop, events, facts, _) = NewVirtualLoop(faux, def, settings: settings, retryDelay: (_, _) => Task.CompletedTask);
+        try
+        {
+            Assert.Equal(ModelChangeStatus.AppliedNow, loop.SetModel(virtualRef).Status);
+            var seen = new List<AgentSessionEvent>();
+            using var sub = events.Subscribe(seen.Add, kinds: null);
+
+            var runTask = loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+            await retryRouteEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.True(loop.State.Status.IsRetrying);
+            await loop.AbortRetryAsync();
+            var result = await runTask.WaitAsync(TimeSpan.FromSeconds(10));
+            DrainAll(events);
+
+            Assert.Equal(RunStatus.Failed, result.Status);   // 重试路由被 AbortRetryAsync 中止 → Failed（不是 Aborted）
+            Assert.Equal(2, routes.Count);
+            Assert.Equal(ModelRouteReason.Retry, routes[1].Reason);
+            var ended = Assert.Single(seen, e => e.Kind == AgentSessionEventKind.RetryEnded);
+            var payload = Assert.IsType<RetryEndedPayload>(ended.Payload);
+            Assert.False(payload.Success);
+            Assert.Equal(rateLimited, payload.FinalError);
+            Assert.Equal(rateLimited, loop.State.Status.LastError);   // 与退避中止同口径：模型错误原文，不是取消文案
+            Assert.Equal(1, loop.State.Status.ConsecutiveFailures);
+            Assert.False(loop.State.Status.IsRetrying);
+            Assert.Equal(0, loop.State.Status.RetryAttempt);
+            Assert.Null(loop.State.Status.NextRetryAtTicks);
+            Assert.Equal(1, faux.State.CallCount);
+            Assert.Empty(await loop.GetCrashesAsync(CancellationToken.None));
+            _ = facts;
+        }
+        finally
+        {
+            loop.Dispose();
+        }
+    }
+
     /// <summary>第 <paramref name="failOnCall"/> 次 <c>AppendAsync</c> 抛 <see cref="IOException"/> 的 store。</summary>
     private sealed class FailOnAppendStore : ISessionStore
     {
