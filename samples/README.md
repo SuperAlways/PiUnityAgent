@@ -4,8 +4,12 @@
 `samples/PiUnityAgent.Samples.csproj`，也不要在示例之间 `using` 对方的类型。示例只依赖 `PiUnityAgent.Runtime`（以及它传递的
 `Ai` / `Core` 契约），与 mod 作者拿到的视角一致。
 
-> 目录落点：本目录在**仓库根** `samples/`（`39` P5.9 产出 / `26` 的 `samples/<Name>`），不是 `25` §三 早期稿写的 `src/PiUnityAgent.Samples/`。
-> `25` / `26` 已按此口径收口。
+> 每个样例目录**自包含**：只复制那个目录就够。`L3_UiProjector/` 里带一份 `IsExternalInit.cs` 垫片（netstandard2.1 编译
+> C# 9 位置 record 用；`L1_Encyclopedia/` 与 `L2_ToolPolicy/` 不需要垫片）。如果你的工程已有同名垫片，删掉复制进来的
+> `L3_UiProjector/IsExternalInit.cs` 即可（同一程序集里重复定义会 CS0101）。
+
+> 目录落点：本目录在**仓库根** `samples/`（`39` P5.9 产出 / `26` 的 `samples/<Name>`），不是 `25` §三 早期稿写的 `src/PiUnityAgent.Samples/`；
+> `25` / `26` 的文档回改在收口时进行（`docs/25` 现阶段仍写旧路径）。
 
 ## 索引
 
@@ -17,7 +21,7 @@
 
 - **L1** 只实现 `ITool` 的 8 个成员，不覆写 `ReconcileAsync`（默认 `Unknown`；只读工具无需回执查询）；`Parameters` 每次返回新的 `JsonObject`。
 - **L2** 两个钩子都在后台线程跑，不碰 Unity API；命中黑名单时返回 `BeforeToolCallResult(Block: true, Reason: "工具 <name> 被 ToolPolicy 扩展拦截")`，每次 `ToolEnded` 写一条 `customType = "sample.tool_policy_audit"` 的 custom entry（`{ tool, isError }`，不进模型上下文）。
-- **L3** 是 UI 流式的**示范**，不是框架出口：框架不提供 `UiDelta`（D-289）。`ProjectAsync` 每次调用最多取一次 partial；`Status.Phase == Streaming` 且 partial 非空时在末尾合并一条 `Id = "streaming"`、`IsStreaming = true` 的 `ChatItem`，定稿后自然消失。
+- **L3** 目录（`UiProjector.cs` + `IsExternalInit.cs` 垫片）整目录复制即自包含；它是 UI 流式的**示范**，不是框架出口：框架不提供 `UiDelta`（D-289）。`ProjectAsync` 每次调用最多取一次 partial；`Status.Phase == Streaming` 且 partial 非空时在末尾合并一条 `Id = "streaming"`、`IsStreaming = true` 的 `ChatItem`，定稿后自然消失。
 
 ## L4：改 `src/`（最后手段，不提供示例代码）
 
@@ -59,7 +63,7 @@
 
 **本仓库删掉 `samples/`**（四步同理）：
 
-1. 删目录：`samples/L1_Encyclopedia/`、`samples/L2_ToolPolicy/`、`samples/L3_UiProjector/`（连带 `samples/Polyfills/`、`samples/README.md`）；
+1. 删目录：`samples/L1_Encyclopedia/`、`samples/L2_ToolPolicy/`、`samples/L3_UiProjector/`（连带 `samples/README.md`）；
 2. 删注册：`tests/PiUnityAgent.Hosts.Tests/PiUnityAgent.Hosts.Tests.csproj` 里的 `<ProjectReference Include="..\..\samples\PiUnityAgent.Samples.csproj" />` 一行，以及 `tests/PiUnityAgent.Hosts.Tests/SamplesTests.cs`（引用 `PiUnityAgent.Samples` 的测试）；`Testing/E2ETestKit.cs` 不引用样例，可保留给其它端到端测试；
 3. 删工程：`samples/PiUnityAgent.Samples.csproj` 与 `PiUnityAgent.slnx` 里 `/samples/` 的 `<Project Path="samples/PiUnityAgent.Samples.csproj" />` 行；
 4. 编译：`dotnet build` 应通过——编译器会指出还有哪个文件在引用 `PiUnityAgent.Samples`，框架 `src/` 一行都不认识它。

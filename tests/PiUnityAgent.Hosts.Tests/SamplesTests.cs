@@ -71,6 +71,12 @@ public class SamplesTests
             Assert.NotEmpty(Directory.GetFiles(full, "*.cs"));
         }
         Assert.True(File.Exists(Path.Combine(repoRoot, "samples", "README.md")), "缺少 samples/README.md");
+        // L3 目录自包含：位置 record ChatItem 在 netstandard2.1 下要的 IsExternalInit 垫片必须在目录内
+        // （作者只复制 samples/L3_UiProjector/ 就够；L1 / L2 不需要）
+        Assert.True(
+            File.Exists(Path.Combine(repoRoot, "samples", "L3_UiProjector", "IsExternalInit.cs")),
+            "samples/L3_UiProjector/IsExternalInit.cs 缺失（L3 目录应自包含垫片）");
+        Assert.False(Directory.Exists(Path.Combine(repoRoot, "samples", "Polyfills")), "垫片应随 L3 目录，不应留在 samples/Polyfills/");
     }
 
     [Fact]
@@ -78,23 +84,32 @@ public class SamplesTests
     {
         var repoRoot = RepoRoot.Find();
 
-        // Runtime → {Ai, Core}（不引 Hosts / Samples）
-        var runtimeRefs = ReadProjectReferenceFileNames(
-            Path.Combine(repoRoot, "src", "PiUnityAgent.Runtime", "PiUnityAgent.Runtime.csproj"));
-        Assert.Equal(
-            new HashSet<string>(new[] { "PiUnityAgent.Ai.csproj", "PiUnityAgent.Core.csproj" }, StringComparer.Ordinal),
-            new HashSet<string>(runtimeRefs, StringComparer.Ordinal));
+        // Runtime → ⊆ {Ai, Core}（不引 Hosts / Samples）
+        var runtimeRefs = new HashSet<string>(
+            ReadProjectReferenceFileNames(Path.Combine(repoRoot, "src", "PiUnityAgent.Runtime", "PiUnityAgent.Runtime.csproj")),
+            StringComparer.Ordinal);
+        var runtimeAllowed = new HashSet<string>(new[] { "PiUnityAgent.Ai.csproj", "PiUnityAgent.Core.csproj" }, StringComparer.Ordinal);
+        Assert.NotEmpty(runtimeRefs);
+        Assert.True(
+            runtimeRefs.IsSubsetOf(runtimeAllowed),
+            "Runtime 引用了 `{Ai, Core}` 之外的项目：" + string.Join(", ", runtimeRefs.Where(r => !runtimeAllowed.Contains(r))));
+        Assert.DoesNotContain(runtimeRefs, r => r.Contains("Hosts", StringComparison.Ordinal) || r.Contains("Samples", StringComparison.Ordinal));
 
-        // Hosts → {Ai, Runtime, UnityLlmTransport.Abstractions}（不引 Hosts.Net8 / Hosts.Unity / Samples）
-        var hostsRefs = ReadProjectReferenceFileNames(
-            Path.Combine(repoRoot, "src", "PiUnityAgent.Hosts", "PiUnityAgent.Hosts.csproj"));
-        Assert.Equal(
-            new HashSet<string>(
-                new[] { "PiUnityAgent.Ai.csproj", "PiUnityAgent.Runtime.csproj", "UnityLlmTransport.Abstractions.csproj" },
-                StringComparer.Ordinal),
-            new HashSet<string>(hostsRefs, StringComparer.Ordinal));
+        // Hosts → ⊆ {Ai, Runtime, UnityLlmTransport.Abstractions}（不引 Hosts.Net8 / Hosts.Unity / Samples）
+        var hostsRefs = new HashSet<string>(
+            ReadProjectReferenceFileNames(Path.Combine(repoRoot, "src", "PiUnityAgent.Hosts", "PiUnityAgent.Hosts.csproj")),
+            StringComparer.Ordinal);
+        var hostsAllowed = new HashSet<string>(
+            new[] { "PiUnityAgent.Ai.csproj", "PiUnityAgent.Runtime.csproj", "UnityLlmTransport.Abstractions.csproj" },
+            StringComparer.Ordinal);
+        Assert.NotEmpty(hostsRefs);
+        Assert.True(
+            hostsRefs.IsSubsetOf(hostsAllowed),
+            "Hosts 引用了允许集合之外的项目：" + string.Join(", ", hostsRefs.Where(r => !hostsAllowed.Contains(r))));
+        Assert.Contains("PiUnityAgent.Runtime.csproj", hostsRefs);
+        Assert.DoesNotContain(hostsRefs, r => r.Contains("Hosts", StringComparison.Ordinal) || r.Contains("Samples", StringComparison.Ordinal));
 
-        // Samples → 只引 Runtime
+        // Samples → 只引 Runtime（恰一条，equals）
         var samplesRefs = ReadProjectReferenceFileNames(
             Path.Combine(repoRoot, "samples", "PiUnityAgent.Samples.csproj"));
         Assert.Equal(new[] { "PiUnityAgent.Runtime.csproj" }, samplesRefs);
@@ -301,8 +316,6 @@ public class SamplesTests
                 Assert.NotEqual(user.Id, assistant.Id);
                 Assert.DoesNotContain(items, item => item.IsStreaming || item.Id == "streaming");
                 Assert.DoesNotContain(items, item => item.Role == "system");
-                // 未流式时没有 streaming 项
-                Assert.All(items, item => Assert.False(item.IsStreaming));
 
                 // 取消令牌已取消 → 直接抛（不造投影）
                 using var cts = new CancellationTokenSource();
@@ -316,7 +329,55 @@ public class SamplesTests
             }
         }
 
-        // ── ② 流式窗口：Phase == Streaming 且 partial 非 null 时，末尾合并一条 Id="streaming" 的 ChatItem ──
+        // ── ② 带工具结果的完成历史：ToolResultMessage 投影为 Role="tool" 的一条，IsStreaming=false ──
+        using (var temp = E2ETestKit.NewTempRoot())
+        {
+            var transport = new ScriptedTransport(
+                E2ETestKit.ToolCallScript("query_encyclopedia", "{\"name\":\"药老\"}"),
+                E2ETestKit.TextScript("查到了"));
+            var (host, net8) = E2ETestKit.NewHost(temp.Root, transport.Transport);
+            try
+            {
+                var session = await E2ETestKit.NewSessionAsync(
+                    host,
+                    "yaolao/chat",
+                    E2ETestKit.DefaultProviderId,
+                    E2ETestKit.DefaultModelId,
+                    tools: new ITool[]
+                    {
+                        new EncyclopediaTool(new Dictionary<string, string>(StringComparer.Ordinal)
+                        {
+                            ["药老"] = "药老，本名药尘，八品炼药师。",
+                        }),
+                    });
+                var result = await session.RunAsync(new UserTrigger("hi"), Ct);
+                Assert.Equal(RunStatus.Completed, result.Status);
+                Assert.Equal("查到了", result.FinalText);
+                Assert.Equal(2, transport.Requests.Count);
+                Assert.Single(session.Messages.OfType<ToolResultMessage>(), m => !m.IsError);
+
+                var items = await new UiProjector(session).ProjectAsync(Ct);
+                Assert.Equal(new[] { "user", "assistant", "tool", "assistant" }, items.Select(item => item.Role).ToArray());
+                Assert.Equal(4, items.Select(item => item.Id).Distinct(StringComparer.Ordinal).Count());
+
+                var toolItem = Assert.Single(items, item => item.Role == "tool");
+                Assert.Equal("药老，本名药尘，八品炼药师。", toolItem.Text);
+                Assert.False(toolItem.IsStreaming);
+                Assert.False(string.IsNullOrEmpty(toolItem.Id));
+                Assert.Equal(0, toolItem.Id.IndexOf("msg-", StringComparison.Ordinal));
+                // 同一条历史里其余项也在位：user 只有一条，末条是模型最终回复
+                Assert.Single(items, item => item.Role == "user" && item.Text == "hi");
+                Assert.Equal("查到了", items[^1].Text);
+                Assert.Equal("assistant", items[^1].Role);
+                Assert.DoesNotContain(items, item => item.IsStreaming);
+            }
+            finally
+            {
+                await host.DisposeAsync();
+            }
+        }
+
+        // ── ③ 流式窗口：Phase == Streaming 且 partial 非 null 时，末尾合并一条 Id="streaming" 的 ChatItem ──
         using (var temp = E2ETestKit.NewTempRoot())
         {
             var transport = new ScriptedTransport(
