@@ -251,6 +251,8 @@ public sealed class CacheWarmingTests
                 Assert.NotNull(scheduled.NextWarmAtTicks);
                 Assert.Equal(270_000L * Stopwatch.Frequency / 1000, scheduled.NextWarmAtTicks);
                 Assert.Null(scheduled.Decision);
+                // 定时器在 Task.Run 里才调 delay（捕获时只建 CTS），先等它真的挂上再观察令牌——否则偶发读到空列表。
+                await WaitUntilAsync(() => delay.PendingCount == 1, "timer scheduled");
                 Assert.False(delay.Tokens[0].IsCancellationRequested);
             }
             finally
@@ -510,7 +512,8 @@ public sealed class CacheWarmingTests
             delay.CompleteNext();
 
             await WaitUntilAsync(
-                () => rig.Loop.State.Status.CacheWarming!.State == CacheWarmingState.Refreshing,
+                () => rig.Loop.State.Status.CacheWarming!.State == CacheWarmingState.Refreshing
+                    && rig.Faux.State.CallCount == 2,
                 "refreshing");
             var refreshing = rig.Loop.State.Status.CacheWarming!;
             Assert.True(refreshing.ExtensionOverride);          // 扩展把 Stop 改成了 Warm
@@ -672,7 +675,8 @@ public sealed class CacheWarmingTests
                 () => faux.State.CallCount == 2
                     && facts.Index.Path.OfType<UsageEntry>().Any()
                     && loop.State.Status.CacheWarming!.State == CacheWarmingState.Scheduled
-                    && loop.State.Status.CacheWarming!.Decision is not null,
+                    && loop.State.Status.CacheWarming!.Decision is not null
+                    && delay.Calls >= 2,
                 "warm success rescheduled");
 
             // 续命请求形状：MaxTokens=1 / DisableContinuation=true / MaxRetries=0；transcript 是原请求的快照
@@ -916,6 +920,7 @@ public sealed class CacheWarmingTests
                 var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
                 Assert.Equal(RunStatus.Completed, result.Status);
                 Assert.Equal(CacheWarmingState.Scheduled, loop.State.Status.CacheWarming!.State);
+                await WaitUntilAsync(() => delay.PendingCount == 1, "timer scheduled");
 
                 var outcome = loop.SetModel(new ModelRef(model.Provider, other.Id));
                 Assert.Equal(ModelChangeStatus.AppliedNow, outcome.Status);
@@ -947,6 +952,7 @@ public sealed class CacheWarmingTests
                 faux.SetResponses(new[] { Ok("real") });
                 await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
                 Assert.Equal(CacheWarmingState.Scheduled, loop.State.Status.CacheWarming!.State);
+                await WaitUntilAsync(() => delay.PendingCount == 1, "timer scheduled");
 
                 var userEntry = facts.Index.Path.OfType<MessageEntry>().First(e => e.Message is UserMessage);
                 await loop.NavigateTreeAsync(userEntry.Id, new NavigateOptions(Summarize: false), CancellationToken.None);
