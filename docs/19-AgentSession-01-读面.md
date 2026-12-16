@@ -1,6 +1,6 @@
 # 19 · AgentSession 对外面：38 项读 + 角色接口划分（2026-11-29）
 
-> **状态**：**v5.43**。**v5.43 改动（P5.8 收口，2026-12-16）**：§四 `AgentStatus` 第 **33** 存值 `CacheWarming`（`CacheWarmingStatus?`，可空；`null` = Off / 未启用）；§六 补三处 `*Ticks` 口径（`LastHeartbeatTicks` / `NextRetryAtTicks` / `NextWarmAtTicks` 一律 `Stopwatch.GetTimestamp()` 基线，UI 用 `Stopwatch.Frequency` 换算）；A.4d 记实重试（`RetryPolicy.RetryOn` 防御性复制 / 四类分类 / `SetAutoRetryEnabled` / `AbortRetryAsync` / 三事件 / `context_edit` 摘除 / 心跳退避）；A.4e 记实注入三入口、排队与 `ExcludeFromContext` 持久化（P5.7 的 `NotSupportedException` 边界已被取代）；A.4e2 记实预热（默认 `Off` / 定时器 / 钩子 / 状态字段 / 12 个 reason）；A.5 记实 `ResolveQuarantineAsync` / `BuildDiagnosticsAsync` / `GetSessionStatsAsync`；B.6.3 记实统计口径（`GetSessionStatsAsync`）；B.6.10 记实健康判定（`Supervisor.Evaluate` 六级优先级）与崩溃记录（`CrashLog`）。**v5.42 改动（P5.7 收口，2026-12-16）**：A.4e 补 `IExtensionHost.InjectMessageAsync` 的 P5.7 边界（普通路径写 `custom_message` + `EntryAppended` + `MessageInjected`；`TriggerTurn` / `ExcludeFromContext` → `NotSupportedException`；`AgentSession.InjectMessageAsync` 仍 P5.8）；A.5 记实 `RegisterExtensionAsync`（串行 + 等门 + 回滚 + 失败扩展 `DisposeAsync` 一次）/ `HasExtensionHandlers`（只认扩展 `On` 订阅）/ `ReloadAsync`（空闲检查 + 三档）；A.5c 记实 `Settings` / `Templates` no-op + 诊断、`All`；B.6.7 记实目录三栏填法（`Prompts` / `Commands` / `Extensions`）、`ExtensionInfo` 来源、缓存单引用 + 换引用触发点。**v5.41 改动（P5.6 收口，2026-12-15）**：A.3 与 B.6.3 补实现期记实——`ContextPreview` 4 字段定稿（D-306）；`GetContextUsageAsync.Tokens` 与 `Status.ContextTokens` 的**口径差**（spec §7.12）；`GetResourceCatalogAsync` 按 `IResourceSource.Roots` 扫描（D-308）。**v5.40 改动（P5.3 Task 1）**：**§四 `AgentStatus` 加第 32 个存值 `DroppedEventCount`**（`int`，`21` §7.3「丢事件必须可观测」一直要求，P5.0 按 `24-b` 冻结时漏了，**D-285**）；**B.6.10 的 `HealthIssue` 加第 7 个值 `EventBacklog`**（**追加在末尾**，不动已有顺序；同一决策）。
+> **状态**：**v5.44**。**v5.44 改动（P5.9 收口，2026-12-16）**：A.3b 补事件帧泵落地（`IFramePump` 1 成员 / `IFramePumpHost` 2 成员——新增宿主可选接口、不挂 `IPiUnityHost`、四子接口 8/1/3/1 不变；`SessionHost : ISessionHost, IFramePump` 构造注册 / `DisposeAsync` 注销一次；`AgentSession.OnFrame` = `Drain(64)` + `WatchdogTick`；驱动者 = `HostCore.Pump()` / `Net8Host.Pump()` / `UnityHost.Pump()`，先 `QueueMainThread.Drain()` 再按注册序 `OnFrame(Stopwatch.GetTimestamp())`）；§四 `WorldGeneration` 注释改「P5.9 起由 `IWorldGenerationSource` 生产（默认 0）」；B.6.4 `WaitingMainThread` 生产者记实（域 B `IMainThreadTool` 经 `IMainThread` 编组、顶层运行期跨线程等待时翻起、`finally` 还原 `ToolRunning`）；B.6.6 `RunsOnMainThread` 生产者记实（`tool is IMainThreadTool`）；A.4b 补 `SetModel(虚拟)` 口径（接受：空闲 `AppliedNow` / 运行中 `Queued`；scope / policy 仍可拒；`Status.ModelName` / `ProviderName` = 选择）；A.4e3 补 P5.9 实现记实（选择 vs 路由物理分离、四档 `Reason`、四类路由点、`virtual_model_state` state custom、路由失败 `VirtualModelRouteException` → `RunResult.Failed` 不记崩溃不重试、`Projector` 虚拟 `model_change` 折叠谓词、`Direct` 路由、`SetModel` 虚拟接受、`OnThinkingLevelSelect` 请求级档位）；`UiDelta` 注记改「P5.9 裁定不提供（D-289 维持）；流式 UI 走 `GetCurrentPartialAsync` + `samples/L3_UiProjector`」。**v5.43 改动（P5.8 收口，2026-12-16）**：§四 `AgentStatus` 第 **33** 存值 `CacheWarming`（`CacheWarmingStatus?`，可空；`null` = Off / 未启用）；§六 补三处 `*Ticks` 口径（`LastHeartbeatTicks` / `NextRetryAtTicks` / `NextWarmAtTicks` 一律 `Stopwatch.GetTimestamp()` 基线，UI 用 `Stopwatch.Frequency` 换算）；A.4d 记实重试（`RetryPolicy.RetryOn` 防御性复制 / 四类分类 / `SetAutoRetryEnabled` / `AbortRetryAsync` / 三事件 / `context_edit` 摘除 / 心跳退避）；A.4e 记实注入三入口、排队与 `ExcludeFromContext` 持久化（P5.7 的 `NotSupportedException` 边界已被取代）；A.4e2 记实预热（默认 `Off` / 定时器 / 钩子 / 状态字段 / 12 个 reason）；A.5 记实 `ResolveQuarantineAsync` / `BuildDiagnosticsAsync` / `GetSessionStatsAsync`；B.6.3 记实统计口径（`GetSessionStatsAsync`）；B.6.10 记实健康判定（`Supervisor.Evaluate` 六级优先级）与崩溃记录（`CrashLog`）。**v5.42 改动（P5.7 收口，2026-12-16）**：A.4e 补 `IExtensionHost.InjectMessageAsync` 的 P5.7 边界（普通路径写 `custom_message` + `EntryAppended` + `MessageInjected`；`TriggerTurn` / `ExcludeFromContext` → `NotSupportedException`；`AgentSession.InjectMessageAsync` 仍 P5.8）；A.5 记实 `RegisterExtensionAsync`（串行 + 等门 + 回滚 + 失败扩展 `DisposeAsync` 一次）/ `HasExtensionHandlers`（只认扩展 `On` 订阅）/ `ReloadAsync`（空闲检查 + 三档）；A.5c 记实 `Settings` / `Templates` no-op + 诊断、`All`；B.6.7 记实目录三栏填法（`Prompts` / `Commands` / `Extensions`）、`ExtensionInfo` 来源、缓存单引用 + 换引用触发点。**v5.41 改动（P5.6 收口，2026-12-15）**：A.3 与 B.6.3 补实现期记实——`ContextPreview` 4 字段定稿（D-306）；`GetContextUsageAsync.Tokens` 与 `Status.ContextTokens` 的**口径差**（spec §7.12）；`GetResourceCatalogAsync` 按 `IResourceSource.Roots` 扫描（D-308）。**v5.40 改动（P5.3 Task 1）**：**§四 `AgentStatus` 加第 32 个存值 `DroppedEventCount`**（`int`，`21` §7.3「丢事件必须可观测」一直要求，P5.0 按 `24-b` 冻结时漏了，**D-285**）；**B.6.10 的 `HealthIssue` 加第 7 个值 `EventBacklog`**（**追加在末尾**，不动已有顺序；同一决策）。
 > **v5.39 改动（P5.2 开工前）**：B.6.1 的 `SessionInfoEntry` **把「`ParentId` 恒 null」改成「可空，实现写当前 leaf，`Path` 跳过」**——恒 null 会让它是末条时 `leafId` 落在它身上、`Path` 只剩自己，**改名后重开游戏历史全丢**（**D-282**）。
 > **v5.38 改动**：B.6.1 的 `SessionInfoEntry` 补时代注——D-268⑦ 推翻「不带 `ParentId`」，改为继承 + 投影跳过。
 > **v5.37**。读面逐条重审完成；附录 A 角色接口（5 使用面 + 6 实现面 + 76 完整映射）；**附录 B 逐面定稿 A~I 全部完成（9 面收口）**。**对外成员 `Read 23 + Control 23 + Admin 9 = 55`**。
@@ -203,7 +203,7 @@ public sealed record AgentStatus
 
     // —— 身份（A 面）——
     public required string SessionKey        { get; init; }   // ✅ A9 已收口（D-256）：业务键是 string；08 的 struct 已更名 StorageKey
-    public long          WorldGeneration     { get; init; }   // P5.4：恒 0——没有生产者（P5.9 才写）
+    public long          WorldGeneration     { get; init; }   // P5.9：宿主可选 IWorldGenerationSource 生产（工厂建 SessionState 后读一次 + 每次 run 起点再读）；未实现 → 0（D-288 的 P5.9 侧）
 
     // —— 模型与配置（C 面）——
     public string        ModelName           { get; init; }
@@ -314,7 +314,7 @@ IReadOnlyList<AgentMessage> Messages => Volatile.Read(ref _published);
 | 给什么 | 接口 | 形态 |
 |---|---|---|
 | **历史原料** | `GetRecentEntries(max, kinds)` / `GetHistoryAsync(HistoryQuery)` | `SessionEntry`，分页 |
-| **流式增量** | `UiDelta` 队列（**P5.4 起暂不提供**，流式走 `GetCurrentPartialAsync`；`TODO` 给 P5.9） | 未完成的文本 / 思考片段 |
+| **流式增量** | `UiDelta` 队列（**P5.9 裁定不提供（D-289 维持）**；流式 UI 走 `GetCurrentPartialAsync`（每帧最多一次）+ `samples/L3_UiProjector` 的本地合并示范） | 未完成的文本 / 思考片段 |
 
 `ChatItem` + 投影函数外置到 `samples/UiProjector`：想用就复制，想改就改，**框架不认识它**。
 
@@ -530,7 +530,7 @@ public interface IAgentSessionRead
     IReadOnlyList<ThinkingLevel> GetAvailableThinkingLevels();
 
     // 听 · 唯一有副作用的成员。回调**在主线程、随帧分发**（不在 loop 线程）
-    // 只收低频结构化事件；高频 delta 走 UiDelta 队列（P5.4 起暂不提供，流式走 GetCurrentPartialAsync；TODO 给 P5.9）
+    // 只收低频结构化事件；高频 delta 不走这里（P5.9 裁定不提供 UiDelta，D-289 维持）；流式走 GetCurrentPartialAsync + samples/L3_UiProjector
     // kinds = null 表示订阅全部；给了只推这几类（回调里不用 switch）
     // 名字是 AgentSessionEvent 不是 AgentEvent —— 后者是 Core 里的 10 种（27 §8.2）
     IDisposable Subscribe(
@@ -572,6 +572,8 @@ public interface IAgentSessionRead
 **代价要写进 mod 作者文档**：订阅不是“实时”，是“下一帧”。UI 别指望在回调里拿到毫秒级的时间戳。
 
 > 这三条确定在 `subscribe` 的签名之外——签名早就定了，**只是当时没定“在哪个线程、什么时候”**。
+
+> **P5.9 实现记实（2026-12-16）——事件帧泵**：新增宿主可选接口 `IFramePump`（1 成员：`void OnFrame(long nowTicks)`，`Stopwatch.GetTimestamp()` 口径）与 `IFramePumpHost`（2 成员：`RegisterFramePump` / `UnregisterFramePump`），**不挂在 `IPiUnityHost` 上**（4 属性不动）、四子接口成员数仍 8/1/3/1。`SessionHost : ISessionHost, IFramePump`（`ISessionHost` 5 成员不动）：构造时若宿主实现 `IFramePumpHost` 即注册自己，`DisposeAsync` 注销一次（`Interlocked`，含 `CloseLiveAsync` 抛的异常路径）；`OnFrame(nowTicks)` 只碰 `IsValueCreated && Value.IsCompletedSuccessfully` 的 live 会话，单会话异常吞掉。`AgentSession.OnFrame(nowTicks)` = `EventDispatcher.Drain(64)`（`21` §7.5 每帧上限，调用线程上回调订阅者）+ `AgentLoop.WatchdogTick(nowTicks)`（不阻塞，返回后台任务）。宿主侧：`HostCore.Pump()` 先 `QueueMainThread.Drain()` 再按注册序调各泵 `OnFrame(now)`，单泵异常吞掉；`Net8Host.Pump()` / `UnityHost.Pump()` 继承；Unity 胶水 `PiUnityHostBehaviour.Update()` 每帧 `Host.Pump()`。不支持 `IFramePumpHost` 的宿主（`TestHost`）无需改，行为与 P5.8 相同。
 
 ## A.4 `IAgentSessionControl`（23 个成员）
 
@@ -745,6 +747,8 @@ public enum RestorePolicy
 | 请求参数 | 框架默认 → mod `Params` → 玩家覆盖（**仅限 `ParamsOpenToPlayer` 里的**） |
 | baseUrl | 玩家 `models.json` > 框架内置目录 |
 | 认证 | 玩家 `auth.json`（唯一来源，**框架不从别处找 key**） |
+
+> **P5.9 口径——`SetModel(虚拟 ref)` 接受（D-340 的 P5.9 侧）**：P5.7 的 `Rejected` 是路由未接前（当时 `_models.Resolve` 对虚拟返回 null）的临时边界；P5.9 起 `ValidateSetModel` 在 `_models.Resolve(model)` 为 null 时再看 `IVirtualModelPort.FindVirtualModel(model)` 非 null → 合法**虚拟选择**。空闲 `AppliedNow` / 运行中 `Queued`（下一边界应用）；`ModelScope` 与 `ModelPolicy.Required` 对虚拟 ref 按 `ModelRef` / provider 同口径，越界仍 `Rejected`（原文案不变）；未注册且非物理仍 `Rejected`。虚拟选择的 `ModelChangedPayload { From, To = 虚拟 ref, EffectiveThinking = 按 def.ThinkingLevels clamp 后的选择档位 }`；写 `model_change{provider, modelId}` 仍是虚拟 ref。`Status.ModelName` / `ProviderName` = 选择（虚拟），`Status.ContextWindow` 初始 = `def.ContextWindow ?? 0`、路由成功后更新为路由物理窗口；`Status.ThinkingLevel` = 选择档位（按 `def.ThinkingLevels` clamp）；`IModelPort.Resolve(ModelRef?)` 对虚拟仍返回 `null`（物理 only，不变）。
 
 ### A.4c 压缩与分支：类型定义
 
@@ -965,6 +969,17 @@ public sealed record VirtualModelDefinition
 **为什么路由可以是 async**：路由本身可以调模型（分类器）。这是它不能做成纯函数的原因，也是它必须在内核里有挂载点的原因。
 
 **为什么状态存 `custom` entry 而不是 `session_info`**：它要**跟 branch 走**——切分支后路由状态必须回到该分支上的值。`custom` entry 天然满足（pi 用 `customType = "pi.virtual-model-state"`）。
+
+> **P5.9 实现记实（2026-12-16，虚拟模型路由落地；`VirtualModelRouter`）**：
+> - **选择 vs 路由物理分离**：`_current` / `Status.ModelName` / `ProviderName` / `Status.ThinkingLevel`（按 `def.ThinkingLevels` clamp）= **选择**（虚拟或物理）；`Status.ContextWindow`（路由成功后）/ `TurnStartedPayload.Model` / `Status.LastUsedModel` / `PrepareRequest` 请求的模型 / R17 `model_context_snapshot.ModelName` = **路由后的物理模型**；绝不用虚拟 ref 构造 `Ai.Model`（`AgentRequestUpdate` / `config.Model` 恒物理）。路由本身不发 `ModelChanged` / `ThinkingChanged`，也不发 `EntryAppended`。
+> - **四档 `Reason`**：首轮 `ClassifyReason`（通常 `User`，`InjectedTrigger` 空 prompt 可为 `Continuation`）；后续轮 `ClassifyReason(turn.Context.Messages)`（最后一条 assistant 之后有 `UserMessage` → `User`，否则 `Continuation`）；重试固定 `Retry`；压缩摘要 / 分支摘要固定 `Direct`。`Previous` = 最后一条 `StopReason` 非 `Error` / `Aborted` 的 assistant 的 `(Provider, Model)`（无 → null）；`Failed` 仅重试：`new FailedRequestInfo(失败 assistant 的 ref, 失败 assistant 的 ThinkingLevel 映射（`Off`/缺失 → 当前选择档位）, 整条失败 assistant)`。
+> - **四类路由点**（首轮 / 后续轮 / 重试 / `Direct`）：① 首轮在 `RunStarted` + `Phase=Thinking` 之后、首次 `Core.AgentLoop.RunAsync` 之前——`routeMessages = published + prompts`，成功更新 `currentModel` / `Status.ContextWindow` / 本次请求 `Model` 与 `StreamOptions.Reasoning`（按物理 `ModelMapping.Clamp` 后的档位）；② 后续轮 `PrepareNextTurnAsync`（Core 在发 `TurnStart` 前调）——**每次虚拟选择都路由**（即使选择未变），返回 `AgentLoopTurnUpdate { Model = routed.Physical, ThinkingLevel, Context }`，`TurnStartedPayload.Model` 已是路由物理；③ 重试在 `RetryStarted` 之后、`RunContinueAsync` 之前，带 `Reason = Retry` 与 `Failed`；失败 → `EndRetry(false, …)` + `break`，`RunResult.Failed`（不记崩溃、不再排重试）；④ `Direct` 见下。`OnThinkingLevelSelect` 的扩展档位仍只覆盖该次请求的 `StreamOptions.Reasoning`，**不回灌** `Route` 的输入、同一次请求不调两次 router。
+> - **`SetModel(虚拟)` 接受**：空闲 `AppliedNow` / 运行中 `Queued` / scope・policy 仍 `Rejected`；`ResolveStartupModel` 首选（分支 `model_change` / `options.Model.Default`）命中已注册虚拟 → 以虚拟为选择（不调 `IModelPort.Resolve`、不抛）；分支为未注册虚拟名 → 走既有 `RestorePolicy`（`Strict` 抛 / `Fallback` 取默认）；`IModelPort.Resolve` 仍物理 only。
+> - **state = `custom`**：`customType = "virtual_model_state"`（框架保留、不带 `.`）；`data = { provider, modelId, state }` camelCase；只有 `Reason != Direct` 且 `route.State` 非 null 且非 `request.State` 同引用（`ReferenceEquals`）才写；写在请求发送前（请求随后失败 state 仍保留）；**不发 `EntryAppended`**；`ReadState` 按当前分支 `facts.Index.Path` 倒序找最后一条匹配 `(provider, modelId)` 的 `custom`，返回 `state` 深拷贝（缺失 → null、坏形状跳过、不抛）；`Direct` 不读不写 state；`cloned` 写保证 router 之后改 `route.State` 不影响已落盘。
+> - **路由失败**：`VirtualModelRouteException`（`internal sealed`，非 `OperationCanceledException` 子类）——Router 抛 / 返回 null / 返回已注册虚拟 / 目标是未注册或无凭据物理 / 状态写入 IO 失败均归一成失败 → `RunResult.Failed`、`LastError` 含原因、无 `MessageEnded`、无 assistant `MessageEntry`、**不写 `CrashLog`**、不自动重试、不 fallback；`RunStarted` / `RunEnded` 仍成对；`ct` 已取消时 Router 抛的 OCE 原样按取消（`Aborted`）处理。`Direct` 路由失败：压缩 → `CompactionStatus.Failed`（不逃出 `RunAsync`）；分支摘要 → 按既有“模型失败 → null”语义（不改 leaf、不抛）。
+> - **`Direct` 路由**：`DefaultCompactionStrategy` 与 `BranchSummarizer` 经 `ModelController.ResolveDirectModelAsync(messages, ct)`——虚拟选择走 `Route(Reason = Direct, State = null, Previous = null, Failed = null)`（不读不写 state）；物理选择走 `ResolveCurrentModel` 等价路径（不调 `Route`）；`CompactionResult.ModelUsed` 取最近一次成功解析 / 路由的物理模型 id（`ModelController.LastPhysicalModelId`，虚拟选择下不再 null）。
+> - **`Projector` 折叠谓词**：`Project` / `ScanState` 末位加可选 `Func<ModelRef, bool>? isVirtualModel = null`（默认 null = 现行物理规则逐字等价）；最后一条 `model_change` 的目标 `isVirtualModel` 为真 → 分支 `Model` 保留该虚拟 ref、其后的 assistant 物理模型不覆盖；新的 `model_change`（物理或虚拟）一律覆盖并重算；调用方（`ModelController` / `AgentLoop` 投影 / `NavigateTreeAsync`）传 `r => VirtualModelRouter.IsRegisteredVirtual(models, r)`。
+> - **恢复**：重开同一 store 时，`model_change{虚拟 ref}` 折叠回选择（`Status.ModelName` 虚拟），下一次 run 起点重新路由；`ResolveStartupModel` 对已注册虚拟不再 fail-closed。
 
 ### A.4e 消息注入：类型定义
 
@@ -1767,6 +1782,8 @@ public sealed record PendingMessage(string Text, QueueKind Kind, DateTimeOffset 
 | 2 | `ActiveToolCalls` 放**工具名**（`IReadOnlyList<string>`） | 状态栏够用；要参数走 `tool_execution_start` 事件 |
 | 3 | `PendingMessage` **带 `Kind`** | 插本轮 vs 等任务结束，语义与 UI 文案都不同 |
 
+> **P5.9 生产者记实（2026-12-16）**：`AgentPhase.WaitingMainThread` 已有生产者——域 B 工具实现空标记接口 `IMainThreadTool` 且注入的 `IMainThread` 不在当前线程、工具经 `ToolRegistry`（`ExecuteFromCoreAsync` / `ExecuteRecoveredAsync` / `ReconcileRecoveredAsync`）编组到主线程时，**顶层运行期跨线程等待**期间 `State.SetPhase(WaitingMainThread)`，`finally` 还原 `ToolRunning`（成对 `PhaseChanged`）。已在主线程 / `RunToolAsync` / 嵌套 / `_mainThread == null` 不翻（不发明 `WaitingMainThread`）；`WaitingMainThread` 在 `Supervisor.Evaluate` 仍映射 `MainThreadBlocked`。
+
 **B 面净结果**：10 → 7 字段 + 2 派生 + 1 查询，**无能力损失**（两个"取内容"从每帧可取降为按需查）。
 
 ### B.6.5 C 面 · 模型与配置（pi 10 项 → 我们 8 字段 + 1 查询）
@@ -1895,6 +1912,8 @@ public sealed record ToolInfo(
 | 3 | `Label` **必填**（默认 = `Name`），`PromptSnippet` **可选** | UI 必须有好名字；提示词片段是增强 |
 
 **F 面净结果**：4 → **1 状态字段 + 1 查询 + 1 执行**；唯一"砍"是 `callable`（无 codemode），但 `hidden` 的能力用 `RunToolAsync` 补上了。
+
+> **P5.9 生产者记实（2026-12-16）**：`ToolInfo.RunsOnMainThread` 不再恒 `false`——`ToolRegistry.GetCatalogAsync` 如实填 `tool is IMainThreadTool`（P5.9 新增空标记接口 `Contracts/ITool.cs`，mod 写 `class X : ITool, IMainThreadTool`；`ITool` 8 成员与 `ToolInfo` 11 字段一字不动；mod 实现面 7 → 8）。工具实现 `IMainThreadTool` 时 `ExecuteAsync` / `ReconcileAsync` 经注入的 `IMainThread` 编组到主线程（预写仍在 loop 线程、派发之前；`WaitingMainThread` 生产者见 B.6.4 注）。
 
 ### B.6.7 G 面 · 资源与扩展（pi 4 项 / 88 方法 → 我们 16 个入口）
 

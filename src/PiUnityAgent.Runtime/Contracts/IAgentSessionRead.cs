@@ -115,7 +115,8 @@ public interface IAgentSessionRead
     /// <summary>订阅低频结构化事件。</summary>
     /// <remarks>
     /// 三条语义（19 A.3b）：① 回调<b>在主线程</b>触发；② <b>随帧分发</b>，延迟 ≤1 帧（不是即时推送）；
-    /// ③ <b>只收低频结构化事件</b>，高频 delta 走 <c>UiDelta</c> 队列（P5.4 起暂不提供，流式走 <c>GetCurrentPartialAsync</c>；TODO 给 P5.9）。
+    /// ③ <b>只收低频结构化事件</b>，高频 delta 不走这里（P5.9 裁定不提供 <c>UiDelta</c>，D-289 维持）；
+    /// 流式 UI 走 <c>GetCurrentPartialAsync</c>（每帧最多一次）+ <c>samples/L3_UiProjector</c> 的本地合并示范。
     /// <paramref name="kinds"/> = <c>null</c> 表示订阅全部；给了只推这几类。返回的 <see cref="IDisposable"/> 用于退订
     /// （<b>不是</b> <c>IAsyncDisposable</c>——退订是内存操作）。
     /// </remarks>

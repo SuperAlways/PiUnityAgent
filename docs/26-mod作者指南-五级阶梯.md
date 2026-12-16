@@ -1,6 +1,6 @@
 # 26 · mod 作者指南：五级阶梯
 
-> **状态**：**v0.6（2026-12-13）**。面向 **mod 作者**，不是框架开发者。它回答一个问题：**拿到这份源码之后，我该从哪里下手，什么时候该往下走一层。**
+> **状态**：**v0.7（2026-12-16，P5.9 收口：`samples/` 实际落点记实——L1–L3 样例 = `L1_Encyclopedia` / `L2_ToolPolicy` / `L3_UiProjector`，L4 只写 README；`samples/` 在仓库根；补 `IMainThreadTool` 注记）**。面向 **mod 作者**，不是框架开发者。它回答一个问题：**拿到这份源码之后，我该从哪里下手，什么时候该往下走一层。**
 > **v0.6 改动**：按 `38-三项收口` 同步 **L1 示例的两处类型**——`Parameters` `JsonNode` → **`JsonObject`**（D-260）、`PrepareArguments` 入参 `JsonNode?` → **`JsonObject`**（D-261）。**返回类型早就是 `Task<AgentToolResult>` 了**（`34` 账上写的"`26` 还在写 `ToolResult.Text(...)`"已过期）。
 > **v0.5 改动**：按 `24-b-DTO汇总` 同步——**§3.2 的 `SummarizeAsync` 返回类型 `CompactionResult` → `CompactionOutput`**（D-234）。**字段一个不改，只改名**：原名与框架的"压缩结果报告"（9 字段）同名不同形，而 `Status` / `Elapsed` / `ModelUsed` 这三个值**你算不出来**（耗时框架量、模型框架选、状态框架判）。
 > **v0.4 改动**：按 `36-OGA四条落地` 同步——**"扩展能做的四件事"表里注册面 7 → 8**（`RegisterExactToolRepeatPolicy`：调重复调用的阈值，默认 advisory 3 / termination 5、豁免内置只读工具）；并补**`customType` 的命名空间约定**（带 `.` 的是你的，不带 `.` 的是框架保留的——`20` §4.6.6）。
@@ -134,6 +134,8 @@ public sealed class QueryEncyclopedia : ITool
 
 选错域的代价不是性能，是**存档被写坏**。
 
+> **P5.9 注（2026-12-16）——域 B 工具要同时实现 `IMainThreadTool`**：除 `SideEffect` 声明外，碰 `UnityEngine` / 改世界的工具加一个空标记接口 `class X : ITool, IMainThreadTool`（`PiUnityAgent.Runtime.Contracts`；mod 实现面 7 → 8；`ITool` 8 成员不变）。`ToolRegistry` 对 `IMainThreadTool` 的 `ExecuteAsync` / `ReconcileAsync` 经注入的 `IMainThread` 编组到主线程（恢复对账同）；`ToolInfo.RunsOnMainThread = tool is IMainThreadTool`；预写仍在 loop 线程、派发之前。当前交付样例 `samples/L1_Encyclopedia/EncyclopediaTool.cs` 是域 A 只读工具（只实现 `ITool`、`SideEffectKind.None`、不覆写 `ReconcileAsync`），未包含 `IMainThreadTool` 示例。
+
 ### L2 扩展：拦、改、加料
 
 ```csharp
@@ -194,16 +196,16 @@ public sealed class RelationshipGuard : IExtension
 
 ### L3 示例：复制一个 starter
 
-`samples/` 下的每个目录都是**一件成品**，不是一个库。
+`samples/` 下的每个目录都是**一件成品**，不是一个库。**P5.9 交付（2026-12-16）**：`samples/` 在**仓库根**（不是 `src/PiUnityAgent.Samples/`——`39`/`26` 判，`25` 已回改）；实际样例三个：`L1_Encyclopedia/`（`EncyclopediaTool : ITool`）、`L2_ToolPolicy/`（`ToolPolicyExtension : IExtension`：`OnBeforeToolCall` 拦截 + `On(ToolEnded)` 订阅 + `AppendEntry("sample.tool_policy_audit", …)`）、`L3_UiProjector/`（`ChatItem` + `UiProjector`：读 `Messages` + `GetCurrentPartialAsync` 合并 streaming；目录含自包含 `IsExternalInit.cs` 垫片——整目录复制即自包含，工程已有同名垫片就删掉那份）；索引与规则见 `samples/README.md`；`L4` 不提供示例代码（只写 README）。
 
 ```bash
-cp -r samples/WorldObserver MyMod/Extensions/WorldObserver
+cp -r samples/L1_Encyclopedia MyMod/Extensions/L1_Encyclopedia
 ```
 
 然后在 `Bootstrap` 里加一行：
 
 ```csharp
-Extensions = new IExtension[] { new WorldObserverExtension(worldReadTool), ... }
+Tools = new ITool[] { new EncyclopediaTool(entries), ... }
 ```
 
 **三条规矩**（`25` §三，不守就删不干净）：
@@ -227,6 +229,8 @@ Extensions = new IExtension[] { new WorldObserverExtension(worldReadTool), ... }
 动了之后，你就和上游断开了。**这不是灾难**（源码交付本来允许），但要知道代价：下次框架修 bug，你得手动合并。
 
 **而且你换了一个身份**：从“插件作者”变成“这份 fork 的维护者”。L0–L3 时框架对你负责；L4 之后，你对自己负责。这不是劝退，是让你在动手前知道自己在换什么。
+
+**P5.9 落点（2026-12-16）**：`samples/` 只交付 L1–L3（+ `samples/README.md`），**L4 不提供示例代码**——L4 是“改 `src/` 换身份”，不是样例工程；`samples/README.md` 的 L4 一节只写规则与代价。
 
 ---
 

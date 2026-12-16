@@ -2,7 +2,7 @@ using PiUnityAgent.Runtime.Host;
 
 namespace PiUnityAgent.Runtime.Tests;
 
-/// <summary>四子接口 + 会话存储的成员账（D-280 的 7 个 mod 实现面扫描在 ContractShapeDebtTests.F2，不在这里重复）。</summary>
+/// <summary>四子接口 + 会话存储的成员账（D-280 的 8 个 mod 实现面扫描在 ContractShapeDebtTests.F2，不在这里重复）。</summary>
 public sealed class HostContractTests
 {
     // P5.2 给 IFileStore 加了第 8 个：FlushAsync（关键条目 fsync 要一条能穿透到磁盘的通道）。
