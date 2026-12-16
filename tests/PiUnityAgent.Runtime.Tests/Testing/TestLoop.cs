@@ -20,16 +20,17 @@ namespace PiUnityAgent.Runtime.Tests;
 internal static class TestLoop
 {
     /// <summary>装一个 loop；<paramref name="store"/> 为 <c>null</c> = 只进索引、不落盘；<paramref name="tools"/> 为 <c>null</c> = 没有工具；
-    /// <paramref name="resources"/> 为 <c>null</c> = 只有人设、无世界书与技能。</summary>
+    /// <paramref name="resources"/> 为 <c>null</c> = 只有人设、无世界书与技能；<paramref name="model"/> 为 <c>null</c> = 不限模型策略。</summary>
     internal static (AgentLoop Loop, FauxModelPort Faux, EventDispatcher Events, SessionFacts Facts)
         Create(
             string systemPrompt = "sys",
             ISessionStore? store = null,
             IModelPort? models = null,
             IReadOnlyList<ITool>? tools = null,
-            IResourceSource? resources = null)
+            IResourceSource? resources = null,
+            ModelOptions? model = null)
     {
-        var (loop, faux, events, facts, _) = CreateWithRegistry(systemPrompt, store, models, tools, resources);
+        var (loop, faux, events, facts, _) = CreateWithRegistry(systemPrompt, store, models, tools, resources, model);
         return (loop, faux, events, facts);
     }
 
@@ -40,7 +41,8 @@ internal static class TestLoop
             ISessionStore? store = null,
             IModelPort? models = null,
             IReadOnlyList<ITool>? tools = null,
-            IResourceSource? resources = null)
+            IResourceSource? resources = null,
+            ModelOptions? model = null)
     {
         var faux = models as FauxModelPort ?? new FauxModelPort();
         var registryTools = tools ?? Array.Empty<ITool>();
@@ -48,7 +50,7 @@ internal static class TestLoop
         var facts = SessionFacts.Create(store, "w", "k", null);
         var events = new EventDispatcher("k");
         var state = new SessionState("k", events);
-        var options = new AgentSessionOptions("k", systemPrompt, registryTools);
+        var options = new AgentSessionOptions("k", systemPrompt, registryTools) { Model = model };
 
         var registry = new ToolRegistry(Array.Empty<ITool>(), registryTools, facts, state, events, Array.Empty<IToolGuard>(), "k");
         var loop = new AgentLoop(

@@ -105,7 +105,12 @@ public sealed class RunLifecycleTests
         Assert.Equal("assistant", entries[1].Message.Role);
         Assert.False(string.IsNullOrEmpty(entries[0].Id));          // 落盘前盖过章（事件要引用它，P5.4 后继）
         Assert.Null(entries[0].ParentId);                           // 第一条是根（D-282）
-        Assert.Equal(entries[0].Id, entries[1].ParentId);           // 第二条挂在第一条下面
+        // R17（Task 6）：PrepareRequest 在 user 与 assistant 之间落一条 model_context_snapshot custom entry，
+        // 分支顺序仍是 user → snapshot → assistant（assistant 的父是 snapshot、snapshot 的父是 user）。
+        var snapshot = Assert.Single(facts.Index.Path.OfType<CustomEntry>(),
+            c => c.CustomType == ContextSnapshotRecorder.CustomType);
+        Assert.Equal(entries[0].Id, snapshot.ParentId);
+        Assert.Equal(snapshot.Id, entries[1].ParentId);
     }
 
     /// <summary>第二次 run 的请求里必须带着第一次的历史（投影真的接上了，不是每轮都从空白开始）。</summary>
@@ -516,11 +521,12 @@ public sealed class RunLifecycleTests
 
     /// <summary>Fix round 1：assistant 落盘抛错时 <c>MessageEnd</c> 的 ④ 走不到——收尾必须把 <c>Partial</c> 清掉，
     /// 且失败的那条 assistant 既没有 <c>MessageEnded</c> 也没有 <c>EntryAppended</c>（事件在落盘之后才发）。</summary>
-    /// <remarks>store 的调用序：第 1 次 header、第 2 次 user 条目（都成功）、第 3 次 assistant 条目（抛）。</remarks>
+    /// <remarks>store 的调用序：第 1 次 header、第 2 次 user 条目（都成功）、第 3 次 R17 snapshot 条目（成功）、
+    /// 第 4 次 assistant 条目（抛）——R17（Task 6）起 PrepareRequest 在 user 与 assistant 之间多写一条 custom entry。</remarks>
     [Fact]
     public async Task Append_failure_clears_the_partial()
     {
-        var (loop, port, events, facts) = TestLoop.Create(store: new FailOnNthAppendStore(failOnCall: 3));
+        var (loop, port, events, facts) = TestLoop.Create(store: new FailOnNthAppendStore(failOnCall: 4));
         port.Faux.SetResponses(Reply("assistant text"));
         var got = new List<AgentSessionEvent>();
         using var _ = events.Subscribe(got.Add, kinds: null);

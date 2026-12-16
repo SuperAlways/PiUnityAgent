@@ -99,6 +99,15 @@ internal sealed class ModelController
         }
     }
 
+    /// <summary>当前生效的生成参数（锁内读；<see cref="GenerationParams"/> 不可变，返回引用即快照——R17 的 <c>ParamsHash</c> 用）。</summary>
+    internal GenerationParams CurrentParams
+    {
+        get
+        {
+            lock (_lock) return _params;
+        }
+    }
+
     /// <summary>解析当前模型：锁内取 <c>_current ?? _options.Model?.Default</c>，再交给端口 <c>Resolve</c>（没有端口 → <c>null</c>）。</summary>
     /// <returns>可跑的 <see cref="Model"/>；解析不出或没有端口时为 <c>null</c>。</returns>
     /// <remarks>

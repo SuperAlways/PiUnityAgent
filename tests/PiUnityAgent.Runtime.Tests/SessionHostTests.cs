@@ -463,7 +463,12 @@ public sealed class SessionHostTests
         Assert.Equal(2, entries.Length);                           // 一问一答各落一条 MessageEntry
         Assert.Equal("user", entries[0].Message.Role);
         Assert.Equal("assistant", entries[1].Message.Role);
-        Assert.Equal(entries[0].Id, entries[1].ParentId);          // 父链对：assistant 挂在 user 下面
+        // R17（Task 6）：PrepareRequest 在 user 与 assistant 之间落一条 model_context_snapshot，
+        // assistant 的父是 snapshot、snapshot 的父是 user（父链仍是一条线）。
+        var snapshot = Assert.Single(((AgentSession)session).Facts.Index.Path.OfType<CustomEntry>(),
+            c => c.CustomType == ContextSnapshotRecorder.CustomType);
+        Assert.Equal(entries[0].Id, snapshot.ParentId);
+        Assert.Equal(snapshot.Id, entries[1].ParentId);
     }
 
     /// <summary>spec §4.4 第 11 行 / §8-1：<c>WorldGeneration</c> 在 P5.4 <b>恒 0</b>（无生产者，P5.9 才写）——不许顺手写脏。</summary>

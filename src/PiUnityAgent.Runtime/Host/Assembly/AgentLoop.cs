@@ -79,6 +79,7 @@ internal sealed class AgentLoop : IDisposable
     private BranchSummarizer? _branch;
     private ExtensionRegistry? _extensions;
     private RepeatGuard? _repeat;
+    private ContextSnapshotRecorder? _snapshots;
     private volatile bool _closing;
 
     /// <summary>当前异步流持有会话门（<see cref="_gate"/>）的深度；<c>&gt; 0</c> = 门在手里（spec §4.13；D-353）。</summary>
@@ -179,6 +180,11 @@ internal sealed class AgentLoop : IDisposable
 
         // R16 重复调用守卫（36 §3.3）：诊断回调指回 facts；每个 run 起点在 RunCoreAsync 里 Reset（不动策略）。
         _repeat = new RepeatGuard(facts is null ? null : new Action<string>(facts.ReportDiagnostic));
+
+        // R17 上下文溯源（spec §4.7 / §7.2-13）：装配后先取当前分支最后一条 snapshot 作基线
+        // （解析失败当作没有）；PrepareRequest 比对后写、NavigateTreeAsync 后重取。
+        _snapshots = facts is null ? null : new ContextSnapshotRecorder(facts);
+        _snapshots?.Reseed();
     }
 
     /// <summary>健康判定阈值（P5.8 配置通道的出口；<see cref="PiSettings.HealthPolicy"/> 的快照）。</summary>
@@ -501,6 +507,7 @@ internal sealed class AgentLoop : IDisposable
             var branch = _branch!;
             var extensionRegistry = _extensions;
             var dispatcher = _dispatcher!;
+            var snapshots = _snapshots!;
 
             var target = facts.Index.Get(targetId)
                 ?? throw new ArgumentException($"找不到目标 entry：{targetId}", nameof(targetId));
@@ -643,6 +650,7 @@ internal sealed class AgentLoop : IDisposable
             State.SetContextTokens(null);
             State.PublishMessages(BuildPublished(projection, options, context, State, path));
             RefreshWriteCounts();   // 新分支上的 pending / quarantine 计数（P5.8 写保护）
+            snapshots.Reseed();     // R17（spec §7.2-13）：按新分支最后一条 snapshot 重取基线
 
             // ⑨ 最后发 Navigated（ToLeafId 取当前 leaf：label 之后是 label 的 id）
             dispatcher.Publish(
@@ -1054,6 +1062,7 @@ internal sealed class AgentLoop : IDisposable
             var resultGate = _resultGate!;
             var extensionRegistry = _extensions;
             var repeatGuard = _repeat!;
+            var snapshots = _snapshots!;
 
             // R16 每 run 清零（36 §3.3）：上一轮的重复计数不跨 run 继承；策略不清（mod 声明、框架执行）。
             repeatGuard.Reset();
@@ -1217,6 +1226,16 @@ internal sealed class AgentLoop : IDisposable
                     ModelThinkingLevel? thinking = extensionRegistry is null
                         ? null
                         : await extensionRegistry.SelectThinkingLevelAsync(req, signal).ConfigureAwait(false);
+
+                    // R17（spec §4.7 / §7.2-12）：在劝告注入与思考档位之后、构造更新之前，按真正发出的
+                    // finalContext 与 req.Model 算五字段；与上一条已落盘的四字段比，任一不同才写 custom entry
+                    // （不发 EntryAppended；写失败只记诊断、不阻断请求）。
+                    var finalContext = updatedContext ?? req.Context;
+                    await snapshots.RecordIfChangedAsync(
+                        finalContext.Messages,
+                        finalContext.Tools,
+                        req.Model.Id,
+                        modelController.CurrentParams).ConfigureAwait(false);
 
                     if (updatedContext is null && thinking is null) return null;
                     return new CoreAgent.AgentRequestUpdate { Context = updatedContext, ThinkingLevel = thinking };
@@ -1838,6 +1857,7 @@ internal sealed class AgentLoop : IDisposable
         _branch = null;
         _extensions = null;
         _repeat = null;
+        _snapshots = null;
     }
 
     /// <summary>租约：持 <see cref="_gate"/> 的凭据，<see cref="Dispose"/> 时还门（幂等）。</summary>
