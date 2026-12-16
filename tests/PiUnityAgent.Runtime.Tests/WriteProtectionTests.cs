@@ -145,9 +145,11 @@ public sealed class WriteProtectionTests
     {
         SessionFacts? factsRef = null;
         ToolRegistry? registryRef = null;
+        AgentLoop? loopRef = null;
         SessionEntry[]? snapshotAtExecute = null;
         ToolInvocation? invocationAtExecute = null;
         ToolInvocation? inFlightAtExecute = null;
+        int? pendingWriteCountAtExecute = null;
 
         var give = new CountingTool("give", SideEffectKind.Accumulative)
         {
@@ -156,6 +158,7 @@ public sealed class WriteProtectionTests
                 invocationAtExecute = inv;
                 snapshotAtExecute = factsRef!.Index.Path.ToArray();
                 inFlightAtExecute = registryRef!.InFlightWrite;
+                pendingWriteCountAtExecute = loopRef!.State.Status.PendingWriteCount;
                 return Task.FromResult(Ok("given"));
             },
         };
@@ -164,6 +167,7 @@ public sealed class WriteProtectionTests
         var (loop, port, _, facts, registry) = TestLoop.CreateWithRegistry(store: store, tools: new ITool[] { give });
         factsRef = facts;
         registryRef = registry;
+        loopRef = loop;
         port.Faux.SetResponses(new FauxResponseStep[]
         {
             new FauxResponseStep.Response(Faux.AssistantMessage(
@@ -181,6 +185,7 @@ public sealed class WriteProtectionTests
         Assert.Equal("call-1", invocationAtExecute.InputId);
         Assert.NotNull(inFlightAtExecute);
         Assert.Equal("call-1", inFlightAtExecute!.InputId);
+        Assert.Equal(1, pendingWriteCountAtExecute);               // 预写后即刷新计数（spec §4.2.1）：执行期间已是 1
         Assert.Null(registry.InFlightWrite);
 
         // 执行中的快照：pending 在 dispatched 之前，二者都在工具执行前已落进分支。
@@ -298,6 +303,57 @@ public sealed class WriteProtectionTests
             c.Data is JsonObject data
             && (string.Equals(data["tool"]?.GetValue<string>(), "give2", StringComparison.Ordinal)
                 || string.Equals(data["toolCallId"]?.GetValue<string>(), childCall.ToolCallId, StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public async Task InFlightWrite_is_not_cleared_by_concurrent_programmatic_or_non_journaled_calls()
+    {
+        var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var give = new CountingTool("give", SideEffectKind.Accumulative)
+        {
+            OnExecute = async (_, _, _) =>
+            {
+                await gate.Task;
+                return Ok("given");
+            },
+        };
+        var noop = new CountingTool("noop", SideEffectKind.Idempotent);
+        var (registry, facts, _, _) = WriteProtectionFixtures.Create(new ITool[] { give, noop });
+
+        var giveAdapter = registry.AllAgentTools.Single(t => t.Name == "give");
+        var blocked = giveAdapter.Execute("call-1", new JsonObject { ["amount"] = 5 }, CancellationToken.None, null);
+
+        // 顶层 Accumulative 已预写并进入工具执行（挂起中）：InFlightWrite 指向它。
+        var expected = registry.InFlightWrite;
+        Assert.NotNull(expected);
+        Assert.Equal("call-1", expected!.InputId);
+
+        // ① 程序化 RunToolAsync（被 _suppressJournal 抑制、不预写）在它挂起期间完成 —— 不得清掉 InFlightWrite。
+        var runOutcome = await registry.RunToolAsync("noop", new JsonObject(), CancellationToken.None);
+        Assert.False(runOutcome.IsError);
+        Assert.Equal(1, noop.CallCount);
+        Assert.Same(expected, registry.InFlightWrite);
+
+        // ② 顶层 None/Idempotent 调用（不预写）—— 同样不得清掉 InFlightWrite。
+        var noopAdapter = registry.AllAgentTools.Single(t => t.Name == "noop");
+        var noopResult = await noopAdapter.Execute("call-idem", new JsonObject(), CancellationToken.None, null);
+        Assert.False(noopResult.IsError);
+        Assert.Equal(2, noop.CallCount);
+        Assert.Same(expected, registry.InFlightWrite);
+
+        // 非累加 / 程序化调用不写 journal：分支上只有挂起的那条预写（pending + dispatched，均为 call-1）。
+        var journal = JournalEntries(facts, "tool_pending", "tool_dispatched");
+        Assert.Equal(2, journal.Length);
+        Assert.Single(journal, c => c.CustomType == "tool_pending");
+        Assert.Single(journal, c => c.CustomType == "tool_dispatched");
+        Assert.All(journal, c => Assert.Equal("call-1", DataOf(c)["toolCallId"]!.GetValue<string>()));
+        Assert.Equal((1, 0), Quarantine.Count(facts));
+
+        // 放行挂起的 Accumulative 写：只有它自己能清掉自己那一格。
+        gate.SetResult(true);
+        var result = await blocked;
+        Assert.False(result.IsError);
+        Assert.Null(registry.InFlightWrite);
     }
 
     [Fact]

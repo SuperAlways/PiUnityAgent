@@ -803,6 +803,7 @@ internal sealed class ToolRegistry : IDisposable
         try
         {
             var ctx = new ToolContext(_facts, _state, _sessionKey, invocation, recorder, this);
+            var journaled = false;
 
             if (!_suppressJournal.Value && tool.SideEffect == SideEffectKind.Accumulative)
             {
@@ -812,7 +813,11 @@ internal sealed class ToolRegistry : IDisposable
 
                 await Quarantine.AppendPendingAsync(_facts, tool, invocation).ConfigureAwait(false);
                 await Quarantine.AppendDispatchedAsync(_facts, invocation).ConfigureAwait(false);
+
+                // 预写成功即刷新写保护计数（spec §4.2.1 的「预写后」刷新点）：工具执行期间 Status.PendingWriteCount 已是 1。
+                Quarantine.RefreshCounts(_facts, _state);
                 Volatile.Write(ref _inFlightWrite, invocation);
+                journaled = true;
             }
 
             try
@@ -821,7 +826,10 @@ internal sealed class ToolRegistry : IDisposable
             }
             finally
             {
-                Volatile.Write(ref _inFlightWrite, null);
+                // 只清本次预写置入的那一格（评审 fix 1）：被抑制的程序化调用与 None/Idempotent 调用不预写，
+                // 它们并发收尾时不能把另一条仍在飞的 Accumulative 写提前清掉（Task 9 的 Abort 超时判据依赖它）。
+                if (journaled && ReferenceEquals(Volatile.Read(ref _inFlightWrite), invocation))
+                    Volatile.Write(ref _inFlightWrite, null);
             }
         }
         finally
