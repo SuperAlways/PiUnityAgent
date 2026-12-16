@@ -1,4 +1,5 @@
 using PiUnityAgent.Ai.Types;
+using PiUnityAgent.Hosts;
 using UnityLlmTransport;
 
 namespace PiUnityAgent.Hosts.Net8;

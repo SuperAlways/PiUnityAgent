@@ -2,6 +2,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using PiUnityAgent.Ai.Types;
+using PiUnityAgent.Hosts;
 using PiUnityAgent.Hosts.Net8;
 using UnityLlmTransport;
 using Xunit;
