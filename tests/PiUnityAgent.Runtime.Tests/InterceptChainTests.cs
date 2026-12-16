@@ -457,3 +457,350 @@ public sealed class AfterToolCallChainTests
         Assert.False(shrunk.Details is JsonObject d && d.ContainsKey("code"));
     }
 }
+
+file sealed class CountingGuard : IToolGuard
+{
+    private readonly List<string> _calls;
+    private readonly string _reason;
+    internal CountingGuard(List<string> calls, string reason = "guard-no") { _calls = calls; _reason = reason; }
+    public ValueTask<ToolGuardDecision?> CheckAsync(ToolInvocation invocation, IToolContext ctx, CancellationToken ct)
+    {
+        _calls.Add(invocation.ToolCallId);
+        return new ValueTask<ToolGuardDecision?>(new ToolGuardDecision { Reason = _reason });
+    }
+}
+
+file sealed class NestedCallerTool : ITool
+{
+    internal int Calls { get; private set; }
+    public string Name => "outer";
+    public string Description => string.Empty;
+    public JsonObject Parameters { get; } = new JsonObject();
+    public SideEffectKind SideEffect => SideEffectKind.Idempotent;
+    public ToolExecutionMode ExecutionMode => ToolExecutionMode.Sequential;
+    public JsonNode? PrepareArguments(JsonObject raw) => null;
+    public async Task<AgentToolResult> ExecuteAsync(ToolInvocation invocation, IToolContext ctx, CancellationToken ct)
+    {
+        Calls++;
+        var inner = await ctx.ExecuteToolAsync("gift", new JsonObject { ["n"] = 1 }, ct);
+        return new AgentToolResult { Content = new ContentBlock[] { new TextContent { Text = "outer-ok" } } };
+    }
+}
+
+public sealed class BeforeToolCallChainTests
+{
+    private static ToolResultMessage LastResult(SessionFacts facts, string callId)
+        => facts.Tail(50, new[] { EntryKind.Message }).OfType<MessageEntry>()
+            .Select(e => e.Message).OfType<ToolResultMessage>().Last(m => m.ToolCallId == callId);
+
+    private static string TextOf(ToolResultMessage m)
+        => string.Concat(m.Content.OfType<TextContent>().Select(t => t.Text));
+
+    private static void QueueToolCall(ExtensionTestRig rig, string tool, string callId)
+        => rig.Faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage(Faux.ToolCall(tool, new JsonObject(), callId), StopReason.ToolUse)),
+            new FauxResponseStep.Response(Faux.AssistantMessage("done")),
+        });
+
+    [Fact]
+    public async Task OnBeforeToolCall_block_short_circuits_non_block_is_ignored_and_throwers_are_skipped()
+    {
+        var executed = 0;
+        using var rig = new ExtensionTestRig(tools: new ITool[]
+        {
+            new ContentProbeTool("give", () => { executed++; return new AgentToolResult { Content = new ContentBlock[] { new TextContent { Text = "给了" } } }; }),
+        });
+        var second = 0;
+        rig.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnBeforeToolCall((_, _) => new ValueTask<BeforeToolCallResult?>(new BeforeToolCallResult(Block: true, Reason: "不行")));
+            return Task.CompletedTask;
+        }));
+        rig.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnBeforeToolCall((_, _) => { second++; return new ValueTask<BeforeToolCallResult?>((BeforeToolCallResult?)null); });
+            return Task.CompletedTask;
+        }));
+        QueueToolCall(rig, "give", "call-16a");
+
+        await rig.Loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        var blocked = LastResult(rig.Facts, "call-16a");
+        Assert.True(blocked.IsError);
+        Assert.Contains("不行", TextOf(blocked));
+        Assert.Equal(0, executed);
+        Assert.Equal(0, second);
+
+        // 非 null 但 Block != true → 不拦、不短路（第二个照常被调）
+        var executed2 = 0;
+        using var rig2 = new ExtensionTestRig(tools: new ITool[]
+        {
+            new ContentProbeTool("give", () => { executed2++; return new AgentToolResult { Content = new ContentBlock[] { new TextContent { Text = "给了" } } }; }),
+        });
+        var third = 0;
+        rig2.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnBeforeToolCall((_, _) => new ValueTask<BeforeToolCallResult?>(new BeforeToolCallResult(Reason: "不拦")));
+            return Task.CompletedTask;
+        }));
+        rig2.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnBeforeToolCall((_, _) => { third++; return new ValueTask<BeforeToolCallResult?>((BeforeToolCallResult?)null); });
+            return Task.CompletedTask;
+        }));
+        QueueToolCall(rig2, "give", "call-16b");
+
+        await rig2.Loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        Assert.False(LastResult(rig2.Facts, "call-16b").IsError);
+        Assert.Equal(1, executed2);
+        Assert.Equal(1, third);
+
+        // 异常跳过 + 诊断；后续照常放行
+        var executed3 = 0;
+        using var rig3 = new ExtensionTestRig(tools: new ITool[]
+        {
+            new ContentProbeTool("give", () => { executed3++; return new AgentToolResult { Content = new ContentBlock[] { new TextContent { Text = "给了" } } }; }),
+        });
+        rig3.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnBeforeToolCall((_, _) => throw new InvalidOperationException("boom"));
+            return Task.CompletedTask;
+        }));
+        QueueToolCall(rig3, "give", "call-16c");
+        await rig3.Loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        Assert.False(LastResult(rig3.Facts, "call-16c").IsError);
+        Assert.Equal(1, executed3);
+        Assert.Contains(rig3.Facts.Diagnostics, d => d.Message == "扩展 OnBeforeToolCall 抛出异常已忽略：InvalidOperationException");
+    }
+
+    [Fact]
+    public async Task Order_is_R16_then_guard_then_extension_and_guard_rejects_still_count()
+    {
+        var guardCalls = new List<string>();
+        var toolExecuted = 0;
+        var extCalls = 0;
+        using var rig = new ExtensionTestRig(
+            tools: new ITool[]
+            {
+                new ContentProbeTool("give", () => { toolExecuted++; return new AgentToolResult { Content = new ContentBlock[] { new TextContent { Text = "给了" } } }; }),
+            },
+            guards: new IToolGuard[] { new CountingGuard(guardCalls) });
+        rig.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnBeforeToolCall((_, _) => { extCalls++; return new ValueTask<BeforeToolCallResult?>((BeforeToolCallResult?)null); });
+            return Task.CompletedTask;
+        }));
+        rig.Faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage(Faux.ToolCall("give", new JsonObject(), "c1"), StopReason.ToolUse)),
+            new FauxResponseStep.Response(Faux.AssistantMessage(Faux.ToolCall("give", new JsonObject(), "c2"), StopReason.ToolUse)),
+            new FauxResponseStep.Response(Faux.AssistantMessage(Faux.ToolCall("give", new JsonObject(), "c3"), StopReason.ToolUse)),
+            new FauxResponseStep.Response(Faux.AssistantMessage(Faux.ToolCall("give", new JsonObject(), "c4"), StopReason.ToolUse)),
+            new FauxResponseStep.Response(Faux.AssistantMessage(Faux.ToolCall("give", new JsonObject(), "c5"), StopReason.ToolUse)),
+        });
+
+        await rig.Loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+
+        Assert.Equal(0, extCalls);                 // Guard 拒 → 扩展链不被调
+        Assert.Equal(0, toolExecuted);
+        Assert.Equal(new[] { "c1", "c2", "c3", "c4" }, guardCalls);   // 第 5 次 R16 先拦，不进 Guard
+        var results = rig.Facts.Tail(50, new[] { EntryKind.Message }).OfType<MessageEntry>()
+            .Select(e => e.Message).OfType<ToolResultMessage>().ToArray();
+        Assert.Equal(5, results.Length);
+        for (var i = 0; i < 4; i++)
+        {
+            Assert.True(results[i].IsError);
+            Assert.Contains("guard-no", TextOf(results[i]));
+        }
+        Assert.True(results[4].IsError);
+        Assert.Equal("Repeated identical call to give 5 times.", TextOf(results[4]));
+    }
+}
+
+public sealed class ThinkingSelectTests
+{
+    [Fact]
+    public async Task OnThinkingLevelSelect_is_request_scoped_relays_and_leaves_status_and_entries_untouched()
+    {
+        using var rig = new ExtensionTestRig(record: true);
+        var seen = new List<ModelThinkingLevel>();
+        rig.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnThinkingLevelSelect((req, _) => { seen.Add(req.ThinkingLevel); return new ValueTask<ModelThinkingLevel?>(ModelThinkingLevel.Low); });
+            return Task.CompletedTask;
+        }));
+        rig.Faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("ok")) });
+        var events = new List<AgentSessionEvent>();
+        using var sub = rig.Events.Subscribe(events.Add, null);
+
+        await rig.Loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        while (rig.Events.Drain(64) > 0) { }
+
+        Assert.Equal(ThinkingLevel.Low, Assert.IsType<SimpleStreamOptions>(rig.Recording!.Calls[^1].Options).Reasoning);
+        Assert.Equal(new[] { ModelThinkingLevel.Medium }, seen);
+        Assert.Equal(ThinkingLevel.Medium, rig.State.Status.ThinkingLevel);
+        Assert.DoesNotContain(events, e => e.Kind == AgentSessionEventKind.ThinkingChanged);
+        Assert.DoesNotContain(rig.Facts.Index.Path, e => e is ThinkingLevelChangeEntry);
+
+        // 接力：h1 → Low，h2 看到 Low → 返回 Medium（= 入参）→ 最终不改
+        using var rig2 = new ExtensionTestRig(record: true);
+        ModelThinkingLevel? secondSeen = null;
+        rig2.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnThinkingLevelSelect((_, _) => new ValueTask<ModelThinkingLevel?>(ModelThinkingLevel.Low));
+            return Task.CompletedTask;
+        }));
+        rig2.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnThinkingLevelSelect((req, _) => { secondSeen = req.ThinkingLevel; return new ValueTask<ModelThinkingLevel?>(ModelThinkingLevel.Medium); });
+            return Task.CompletedTask;
+        }));
+        rig2.Faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("ok")) });
+        await rig2.Loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        Assert.Equal(ModelThinkingLevel.Low, secondSeen);
+        Assert.Equal(ThinkingLevel.Medium, Assert.IsType<SimpleStreamOptions>(rig2.Recording!.Calls[^1].Options).Reasoning);
+        Assert.Equal(ThinkingLevel.Medium, rig2.State.Status.ThinkingLevel);
+
+        // Off → Reasoning null；异常处理器被跳过，后续生效
+        using var rig3 = new ExtensionTestRig(record: true);
+        rig3.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnThinkingLevelSelect((_, _) => throw new InvalidOperationException("boom"));
+            return Task.CompletedTask;
+        }));
+        rig3.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnThinkingLevelSelect((_, _) => new ValueTask<ModelThinkingLevel?>(ModelThinkingLevel.Off));
+            return Task.CompletedTask;
+        }));
+        rig3.Faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("ok")) });
+        await rig3.Loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        Assert.Null(Assert.IsType<SimpleStreamOptions>(rig3.Recording!.Calls[^1].Options).Reasoning);
+        Assert.Contains(rig3.Facts.Diagnostics, d => d.Message == "扩展 OnThinkingLevelSelect 抛出异常已忽略：InvalidOperationException");
+    }
+}
+
+file sealed class CountedTool : ITool
+{
+    internal CountedTool(string name) => Name = name;
+    internal int Executions { get; private set; }
+    public string Name { get; }
+    public string Description => string.Empty;
+    public JsonObject Parameters { get; } = new JsonObject();
+    public SideEffectKind SideEffect => SideEffectKind.Idempotent;
+    public ToolExecutionMode ExecutionMode => ToolExecutionMode.Sequential;
+    public JsonNode? PrepareArguments(JsonObject raw) => null;
+    public Task<AgentToolResult> ExecuteAsync(ToolInvocation invocation, IToolContext ctx, CancellationToken ct)
+    {
+        Executions++;
+        return Task.FromResult(new AgentToolResult { Content = new ContentBlock[] { new TextContent { Text = "ok" } } });
+    }
+}
+
+public sealed class CrossExtensionAndTopLevelOnlyTests
+{
+    [Fact]
+    public async Task Two_extensions_share_a_hook_in_registration_order()
+    {
+        var bCalls = 0;
+        using var rig = new ExtensionTestRig(tools: new ITool[]
+        {
+            new ContentProbeTool("give", () => new AgentToolResult { Content = new ContentBlock[] { new TextContent { Text = "给了" } } }),
+        });
+        rig.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnBeforeToolCall((_, _) => new ValueTask<BeforeToolCallResult?>(new BeforeToolCallResult(Block: true, Reason: "A-block")));
+            return Task.CompletedTask;
+        }));
+        rig.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnBeforeToolCall((_, _) => { bCalls++; return new ValueTask<BeforeToolCallResult?>((BeforeToolCallResult?)null); });
+            return Task.CompletedTask;
+        }));
+        rig.Faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage(Faux.ToolCall("give", new JsonObject(), "c1"), StopReason.ToolUse)),
+            new FauxResponseStep.Response(Faux.AssistantMessage("done")),
+        });
+        await rig.Loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        var result = rig.Facts.Tail(50, new[] { EntryKind.Message }).OfType<MessageEntry>()
+            .Select(e => e.Message).OfType<ToolResultMessage>().Single(m => m.ToolCallId == "c1");
+        Assert.True(result.IsError);
+        Assert.Contains("A-block", string.Concat(result.Content.OfType<TextContent>().Select(t => t.Text)));
+        Assert.Equal(0, bCalls);
+
+        // A 放行 → B 才被调、B 拦
+        var aCalls = 0;
+        using var rig2 = new ExtensionTestRig(tools: new ITool[]
+        {
+            new ContentProbeTool("give", () => new AgentToolResult { Content = new ContentBlock[] { new TextContent { Text = "给了" } } }),
+        });
+        rig2.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnBeforeToolCall((_, _) => { aCalls++; return new ValueTask<BeforeToolCallResult?>((BeforeToolCallResult?)null); });
+            return Task.CompletedTask;
+        }));
+        rig2.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnBeforeToolCall((_, _) => new ValueTask<BeforeToolCallResult?>(new BeforeToolCallResult(Block: true, Reason: "B-block")));
+            return Task.CompletedTask;
+        }));
+        rig2.Faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage(Faux.ToolCall("give", new JsonObject(), "c2"), StopReason.ToolUse)),
+            new FauxResponseStep.Response(Faux.AssistantMessage("done")),
+        });
+        await rig2.Loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        var result2 = rig2.Facts.Tail(50, new[] { EntryKind.Message }).OfType<MessageEntry>()
+            .Select(e => e.Message).OfType<ToolResultMessage>().Single(m => m.ToolCallId == "c2");
+        Assert.Contains("B-block", string.Concat(result2.Content.OfType<TextContent>().Select(t => t.Text)));
+        Assert.Equal(1, aCalls);
+    }
+
+    [Fact]
+    public async Task RunToolAsync_and_nested_calls_do_not_run_R16_or_extension_chains_but_guards_still_apply()
+    {
+        var gift = new CountedTool("gift");
+        var outer = new NestedCallerTool();
+        var hookNames = new List<string>();
+        using var rig = new ExtensionTestRig(tools: new ITool[] { gift, outer });
+        rig.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnBeforeToolCall((ctx, _) => { hookNames.Add(ctx.ToolCall.Name); return new ValueTask<BeforeToolCallResult?>((BeforeToolCallResult?)null); });
+            return Task.CompletedTask;
+        }));
+
+        // 程序化 RunToolAsync 连续 10 次同参 → 不被 R16 拦、不进扩展链
+        for (var i = 0; i < 10; i++)
+        {
+            var r = await rig.Tools.RunToolAsync("gift", new JsonObject { ["n"] = 1 }, CancellationToken.None);
+            Assert.False(r.IsError);
+        }
+        Assert.Equal(10, gift.Executions);
+        Assert.Empty(hookNames);
+        Assert.Empty(rig.Facts.Index.Path.OfType<CustomMessageEntry>());
+
+        // 嵌套调用（工具内部 ExecuteToolAsync）同样不进扩展链；顶层 outer 计一次、不触发 R16
+        rig.Faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage(Faux.ToolCall("outer", new JsonObject(), "c1"), StopReason.ToolUse)),
+            new FauxResponseStep.Response(Faux.AssistantMessage("done")),
+        });
+        await rig.Loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        Assert.Equal(new[] { "outer" }, hookNames);
+        Assert.Equal(1, outer.Calls);
+        Assert.Equal(11, gift.Executions);
+        Assert.Null(rig.Loop.Repeat.TryTakeAdvisory());
+
+        // Guard 仍拦得到 RunToolAsync：RunToolAsync 的 CreateConfig 仍是 Guard-only
+        var guardCalls = new List<string>();
+        var g = new CountedTool("gift2");
+        using var rig2 = new ExtensionTestRig(
+            tools: new ITool[] { g },
+            guards: new IToolGuard[] { new CountingGuard(guardCalls) });
+        var blocked = await rig2.Tools.RunToolAsync("gift2", new JsonObject(), CancellationToken.None);
+        Assert.True(blocked.IsError);
+        Assert.Single(guardCalls);
+        Assert.Equal(0, g.Executions);
+    }
+}

@@ -1077,6 +1077,62 @@ internal sealed class AgentLoop : IDisposable
                     };
                 }
 
+                /// <summary>工具执行前的三段短路链：R16 重复调用 → <c>IToolGuard</c> 链 → 扩展 <c>OnBeforeToolCall</c>（<c>35</c> §四）。</summary>
+                /// <remarks>
+                /// <para><b>顺序即契约</b>：R16 先计数（被 Guard 拒的调用也已计过数），命中终止阈值直接返回 <c>Block + Terminate</c>；
+                /// 否则问 Guard 链；Guard 放行才轮到扩展链。三段都是「非 null 即短路」。</para>
+                /// <para><b>只在顶层跑</b>：<c>ToolRegistry.CreateConfig</c>（<c>RunToolAsync</c> / 嵌套 <c>ExecuteToolAsync</c>）
+                /// 仍只带 Guard 链，不走 R16 与扩展链。</para>
+                /// <para><b>不在这里写劝告</b>：R16 的劝告文本由 <see cref="RepeatGuard.TryTakeAdvisory"/> 暂存，
+                /// 在 <c>PrepareRequest</c>（下一个模型请求之前）才落 <c>custom_message</c> entry 并进当次请求上下文——
+                /// 在 <c>BeforeToolCall</c> 里写会破坏 <c>toolCall</c> / <c>toolResult</c> 相邻的序列约束。</para>
+                /// </remarks>
+                async Task<CoreAgent.BeforeToolCallResult?> BeforeToolCallAsync(CoreAgent.BeforeToolCallContext c, CancellationToken signal)
+                {
+                    var repeated = repeatGuard.CheckBeforeCall(c);
+                    if (repeated is not null) return repeated;
+                    var guarded = await tools.CheckGuardAsync(c, signal).ConfigureAwait(false);
+                    if (guarded is not null) return guarded;
+                    return extensionRegistry is null
+                        ? null
+                        : await extensionRegistry.RunBeforeToolCallAsync(c, signal).ConfigureAwait(false);
+                }
+
+                /// <summary>每个模型请求之前的准备（<c>PrepareRequest</c>）：R16 劝告注入 + <c>OnThinkingLevelSelect</c> 思考档位。</summary>
+                /// <remarks>
+                /// <para><b>劝告走 entry + 当次上下文</b>：<see cref="RepeatGuard.TryTakeAdvisory"/> 非空时调
+                /// <see cref="ExtensionRegistry.AppendInjectedMessageAsync"/> 写一条 <c>custom_message</c> entry（<c>Display=false</c>、
+                /// <c>Summarizable=false</c>），再把同文本 <see cref="UserMessage"/> 追加进复制后的当次请求 <c>AgentContext</c>
+                /// （不改 <c>req.Context.Messages</c>，也不改 <c>State.Messages</c>）。</para>
+                /// <para><b>思考档位是请求级</b>：<see cref="ExtensionRegistry.SelectThinkingLevelAsync"/> 只影响本次请求的
+                /// <c>StreamOptions.Reasoning</c>，不写 entry、不发 <c>ThinkingChanged</c>、不改 <c>Status</c>。</para>
+                /// <para><b><c>AgentRequestUpdate.Model</c> 恒 <c>null</c></b>：模型切换只归轮次边界（<c>PrepareNextTurn</c>）。</para>
+                /// </remarks>
+                async Task<CoreAgent.AgentRequestUpdate?> PrepareRequestAsync(CoreAgent.PrepareRequestContext req, CancellationToken signal)
+                {
+                    CoreAgent.AgentContext? updatedContext = null;
+                    var advisory = repeatGuard.TryTakeAdvisory();
+                    if (advisory is not null)
+                    {
+                        var entry = await ExtensionRegistry.AppendInjectedMessageAsync(facts, dispatcher, new InjectedMessage(
+                            Text: advisory, CustomType: "tool_repeat_advisory", Source: "exact-tool-repeat",
+                            Display: false, Summarizable: false, TriggerTurn: false, ExcludeFromContext: false))
+                            .ConfigureAwait(false);
+
+                        var messages = new List<Message>(req.Context.Messages.Count + 1);
+                        messages.AddRange(req.Context.Messages);
+                        messages.Add(new UserMessage { Content = MessageContent.From(advisory), Timestamp = entry.TimestampUtcTicks });
+                        updatedContext = new CoreAgent.AgentContext { Messages = messages, Tools = req.Context.Tools };
+                    }
+
+                    ModelThinkingLevel? thinking = extensionRegistry is null
+                        ? null
+                        : await extensionRegistry.SelectThinkingLevelAsync(req, signal).ConfigureAwait(false);
+
+                    if (updatedContext is null && thinking is null) return null;
+                    return new CoreAgent.AgentRequestUpdate { Context = updatedContext, ThinkingLevel = thinking };
+                }
+
                 var config = new CoreAgent.AgentLoopConfig
                 {
                     Model = model,
@@ -1089,11 +1145,14 @@ internal sealed class AgentLoop : IDisposable
                     GetFollowUpMessages = () => Task.FromResult(
                         TakeQueuedMessages(QueueSlot.FollowUp, Queue.Policy.FollowUp)),
                     ToolExecution = ToolExecutionMode.Sequential,   // 17 §二之四：先定死（并发批归后续阶段）
-                    // 写保护链（spec §4.11 / §4.8-4）：tools 是顶部捕获的局部引用，不是字段。
-                    BeforeToolCall = (ctx, signal) => tools.CheckGuardAsync(ctx, signal),
+                    // 写保护链（spec §4.11 / §4.8-4）：R16 → Guard → 扩展 OnBeforeToolCall（上面那个局部函数）；
+                    // tools / repeatGuard / extensionRegistry 是顶部捕获的局部引用，不是字段。
+                    BeforeToolCall = BeforeToolCallAsync,
                     // 工具结果闸门（spec §4.11）：唯一 AfterToolCall delegate——OnAfterToolCall 扩展链接力在前，
                     // 超 16 KB 截断 + 落 artifact 的 ToolResultGate 在后；resultGate / extensionRegistry 是顶部捕获的局部引用，不是字段。
                     AfterToolCall = (c, signal) => resultGate.RunAsync(c, extensionRegistry, signal),
+                    // 请求前更新（spec §4.11）：R16 劝告注入 + OnThinkingLevelSelect 思考档位（上面那个局部函数）。
+                    PrepareRequest = PrepareRequestAsync,
                     // 轮次边界：控制槽应用 + 工具集快照刷新（上面那个局部函数）。
                     PrepareNextTurn = PrepareNextTurnAsync,
                     StreamOptions = new SimpleStreamOptions
