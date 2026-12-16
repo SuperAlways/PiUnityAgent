@@ -1,4 +1,15 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using PiUnityAgent.Ai.Providers;
+using PiUnityAgent.Ai.Types;
+using PiUnityAgent.Core.Tools;
 using PiUnityAgent.Runtime.Contracts;
+using PiUnityAgent.Runtime.Entries;
+using PiUnityAgent.Runtime.Events;
+using PiUnityAgent.Runtime.Facts;
 using PiUnityAgent.Runtime.Host;
 using PiUnityAgent.Runtime.Host.Assembly;
 using PiUnityAgent.Runtime.Types;
@@ -58,5 +69,648 @@ public sealed class PiSettingsChannelTests
         return new AgentLoop(
             facts, context, tools, Array.Empty<IToolGuard>(), AgentSessionOptions.Minimal("k"),
             new TestHost(), events, models: null, state, settings);
+    }
+}
+
+/// <summary>T26 / T30（退避段）：<see cref="RetryController"/> 的四类分类、退避计算、判定与心跳分段 sleep（spec §4.4.2–§4.4.4）。</summary>
+public sealed class RetryControllerTests
+{
+    [Theory]
+    [InlineData("429 rate limit exceeded", RetryableError.RateLimit)]
+    [InlineData("Too Many Requests", RetryableError.RateLimit)]
+    [InlineData("request timed out", RetryableError.Timeout)]
+    [InlineData("connection reset", RetryableError.NetworkError)]
+    [InlineData("500 internal server error", RetryableError.ServerError)]
+    [InlineData("", RetryableError.ServerError)]
+    [InlineData(null, RetryableError.ServerError)]
+    [InlineData("something odd happened", RetryableError.ServerError)]
+    public void T26_classify_maps_four_categories(string? message, RetryableError expected)
+        => Assert.Equal(expected, RetryController.Classify(message));
+
+    [Fact]
+    public void DelayMs_grows_exponentially_and_caps_at_max()
+    {
+        var controller = new RetryController(new RetryPolicy { BaseDelayMs = 1000, Multiplier = 2f, MaxDelayMs = 3000 }, true);
+
+        Assert.Equal(1000, controller.DelayMs(1));
+        Assert.Equal(2000, controller.DelayMs(2));
+        Assert.Equal(3000, controller.DelayMs(3));   // 4000 → 钳到 MaxDelayMs
+        Assert.Equal(0, new RetryController(new RetryPolicy { BaseDelayMs = 0 }, true).DelayMs(1));
+        Assert.Equal(0, new RetryController(new RetryPolicy { BaseDelayMs = 100, MaxDelayMs = -1 }, true).DelayMs(1));
+    }
+
+    [Fact]
+    public void TryDecide_requires_retryable_message_switch_enabled_retryOn_and_remaining_attempts()
+    {
+        var rateLimited = Faux.AssistantMessage("", StopReason.Error, "429 rate limit exceeded");
+        var controller = new RetryController(new RetryPolicy { MaxAttempts = 2 }, enabled: true);   // 允许 1 次重试
+
+        Assert.True(controller.TryDecide(rateLimited, 0, out var category));
+        Assert.Equal(RetryableError.RateLimit, category);
+        Assert.False(controller.TryDecide(rateLimited, 1, out _));             // 次数用尽
+
+        controller.Enabled = false;
+        Assert.False(controller.TryDecide(rateLimited, 0, out _));
+        controller.Enabled = true;
+
+        var filtered = new RetryController(new RetryPolicy { RetryOn = new[] { RetryableError.ServerError } }, true);
+        Assert.False(filtered.TryDecide(rateLimited, 0, out _));
+        Assert.True(filtered.TryDecide(Faux.AssistantMessage("", StopReason.Error, "503 service unavailable"), 0, out var server));
+        Assert.Equal(RetryableError.ServerError, server);
+
+        var all = new RetryController(new RetryPolicy(), true);
+        Assert.False(all.TryDecide(Faux.AssistantMessage("", StopReason.Error, "401 unauthorized"), 0, out _));
+        Assert.False(all.TryDecide(Faux.AssistantMessage("ok"), 0, out _));
+        Assert.False(new RetryController(new RetryPolicy { MaxAttempts = 0 }, true).TryDecide(rateLimited, 0, out _));
+    }
+
+    [Fact]
+    public async Task T30_delay_with_heartbeat_beats_once_per_segment()
+    {
+        var recorded = new List<TimeSpan>();
+        var controller = new RetryController(
+            new RetryPolicy { BaseDelayMs = 2500, MaxDelayMs = 2500 },
+            true,
+            (delay, _) =>
+            {
+                recorded.Add(delay);
+                return Task.CompletedTask;
+            });
+
+        var beats = 0;
+        await controller.DelayWithHeartbeatAsync(controller.DelayMs(1), () => beats++, CancellationToken.None, CancellationToken.None);
+
+        Assert.Equal(3, beats);   // 2500ms = 1000 + 1000 + 500，每段一次 beat
+        Assert.Equal(new[] { 1000, 1000, 500 }, recorded.Select(t => (int)t.TotalMilliseconds).ToArray());
+    }
+
+    [Fact]
+    public async Task DelayWithHeartbeatAsync_is_cancelled_by_the_abort_token()
+    {
+        var controller = new RetryController(new RetryPolicy(), true, (_, ct) => Task.Delay(Timeout.Infinite, ct));
+        using var abort = new CancellationTokenSource();
+
+        var pending = controller.DelayWithHeartbeatAsync(5000, () => { }, CancellationToken.None, abort.Token);
+        abort.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+    }
+}
+
+/// <summary>T22–T32：请求级自动重试外环（spec §4.4 / §9.1）。</summary>
+public sealed class RetryLoopTests
+{
+    private const string RateLimited = "429 rate limit exceeded";
+    private const string Unavailable = "503 service unavailable";
+
+    private static Func<TimeSpan, CancellationToken, Task> NoDelay => (_, _) => Task.CompletedTask;
+
+    private static FauxResponseStep Error(string message)
+        => new FauxResponseStep.Response(Faux.AssistantMessage("", StopReason.Error, message));
+
+    private static FauxResponseStep Ok(string text)
+        => new FauxResponseStep.Response(Faux.AssistantMessage(text));
+
+    private static (AgentLoop Loop, FauxProvider Faux, EventDispatcher Events, SessionFacts Facts, RecordingModelPort Rec)
+        NewLoop(PiSettings? settings = null, Func<TimeSpan, CancellationToken, Task>? retryDelay = null)
+    {
+        var faux = new FauxProvider();
+        var recording = new RecordingModelPort(new FauxModelPort(faux));
+        var (loop, _, events, facts) = TestLoop.Create(models: recording, settings: settings, retryDelay: retryDelay);
+        return (loop, faux, events, facts, recording);
+    }
+
+    private static T[] Payloads<T>(List<AgentSessionEvent> seen, AgentSessionEventKind kind)
+        => seen.Where(e => e.Kind == kind).Select(e => Assert.IsType<T>(e.Payload)).ToArray();
+
+    [Fact]
+    public async Task T22_retry_scheduled_started_ended_and_run_completed()
+    {
+        var (loop, faux, events, _, _) = NewLoop(retryDelay: NoDelay);
+        faux.SetResponses(new[] { Error(RateLimited), Ok("ok") });
+        var seen = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(seen.Add, kinds: null);
+
+        var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        events.Drain();
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        Assert.Equal("ok", result.FinalText);
+        Assert.Equal(2, faux.State.CallCount);
+        Assert.Single(seen, e => e.Kind == AgentSessionEventKind.RunEnded);
+
+        var retryKinds = seen
+            .Where(e => e.Kind == AgentSessionEventKind.RetryScheduled
+                || e.Kind == AgentSessionEventKind.RetryStarted
+                || e.Kind == AgentSessionEventKind.RetryEnded)
+            .Select(e => e.Kind)
+            .ToArray();
+        Assert.Equal(
+            new[] { AgentSessionEventKind.RetryScheduled, AgentSessionEventKind.RetryStarted, AgentSessionEventKind.RetryEnded },
+            retryKinds);
+
+        var scheduled = Assert.Single(Payloads<RetryScheduledPayload>(seen, AgentSessionEventKind.RetryScheduled));
+        Assert.Equal(RetryKind.ModelRequest, scheduled.Kind);
+        Assert.Equal(1, scheduled.Attempt);
+        Assert.Equal(2, scheduled.MaxAttempts);
+        Assert.Equal(1000, scheduled.DelayMs);
+        Assert.Equal(RateLimited, scheduled.Cause);
+
+        var started = Assert.Single(Payloads<RetryStartedPayload>(seen, AgentSessionEventKind.RetryStarted));
+        Assert.Equal(RetryKind.ModelRequest, started.Kind);
+        Assert.Null(started.Reason);
+
+        var ended = Assert.Single(Payloads<RetryEndedPayload>(seen, AgentSessionEventKind.RetryEnded));
+        Assert.Equal(RetryKind.ModelRequest, ended.Kind);
+        Assert.True(ended.Success);
+        Assert.Null(ended.FinalError);
+    }
+
+    [Fact]
+    public async Task T23_retry_omits_failed_attempt_with_context_edit()
+    {
+        var (loop, faux, events, facts, recording) = NewLoop(retryDelay: NoDelay);
+        faux.SetResponses(new[] { Error(RateLimited), Ok("ok") });
+
+        var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        events.Drain();
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+
+        // 失败尝试的 MessageEntry 仍在分支 / 可读历史里
+        var failedEntry = Assert.Single(facts.Index.Path.OfType<MessageEntry>(),
+            e => e.Message is AssistantMessage { StopReason: StopReason.Error });
+        var failedAssistant = Assert.IsType<AssistantMessage>(failedEntry.Message);
+
+        // 摘除走 append-only 的 context_edit{Replacement=null}，TargetId 指失败 assistant
+        var edit = Assert.Single(facts.Index.Path.OfType<ContextEditEntry>());
+        Assert.Equal(failedEntry.Id, edit.TargetId);
+        Assert.Null(edit.Replacement);
+
+        Assert.Contains(facts.Tail(50, new[] { EntryKind.Message }).OfType<MessageEntry>(), e => e.Id == failedEntry.Id);
+        Assert.Contains(loop.State.Messages.OfType<AssistantMessage>(), m => ReferenceEquals(m, failedAssistant));
+
+        // 第二次请求（重试）的 transcript 不含失败 assistant，但仍含 user prompt
+        Assert.Equal(2, recording.Transcripts.Count);
+        Assert.DoesNotContain(recording.Transcripts[1], m => ReferenceEquals(m, failedAssistant));
+        Assert.DoesNotContain(recording.Transcripts[1].OfType<AssistantMessage>(), m => m.StopReason == StopReason.Error);
+        Assert.Contains(recording.Transcripts[1], m => m is UserMessage);
+        Assert.Equal(2, faux.State.CallCount);
+    }
+
+    [Fact]
+    public async Task T24_retry_exhausted_fails_with_retry_ended()
+    {
+        var delays = new List<int>();
+        var (loop, faux, events, _, _) = NewLoop(retryDelay: (ts, _) =>
+        {
+            lock (delays) delays.Add((int)ts.TotalMilliseconds);
+            return Task.CompletedTask;
+        });
+        faux.SetResponses(new[] { Error(Unavailable), Error(Unavailable), Error(Unavailable), Ok("never") });
+        var seen = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(seen.Add, kinds: null);
+
+        var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        events.Drain();
+
+        Assert.Equal(RunStatus.Failed, result.Status);
+        Assert.Equal(3, faux.State.CallCount);                              // 首 + 2 重试 = MaxAttempts
+        Assert.Equal(new[] { 1000, 1000, 1000 }, delays.ToArray());          // 1000 一段 + 2000 分两段（每段 ≤1000ms）
+
+        var scheduled = Payloads<RetryScheduledPayload>(seen, AgentSessionEventKind.RetryScheduled);
+        Assert.Equal(new[] { 1, 2 }, scheduled.Select(p => p.Attempt).ToArray());
+        Assert.Equal(new[] { 1000, 2000 }, scheduled.Select(p => p.DelayMs).ToArray());
+        Assert.All(scheduled, p =>
+        {
+            Assert.Equal(RetryKind.ModelRequest, p.Kind);
+            Assert.Equal(2, p.MaxAttempts);
+            Assert.Equal(Unavailable, p.Cause);
+        });
+        Assert.Equal(2, Payloads<RetryStartedPayload>(seen, AgentSessionEventKind.RetryStarted).Length);
+
+        var ended = Assert.Single(Payloads<RetryEndedPayload>(seen, AgentSessionEventKind.RetryEnded));
+        Assert.Equal(RetryKind.ModelRequest, ended.Kind);
+        Assert.False(ended.Success);
+        Assert.Equal(Unavailable, ended.FinalError);
+
+        Assert.False(loop.State.Status.IsRetrying);
+        Assert.Equal(0, loop.State.Status.RetryAttempt);
+        Assert.Null(loop.State.Status.NextRetryAtTicks);
+        Assert.Equal(Unavailable, loop.State.Status.LastError);
+    }
+
+    [Fact]
+    public async Task T25_non_retryable_errors_do_not_retry()
+    {
+        var (loop, faux, events, _, _) = NewLoop(retryDelay: NoDelay);
+        faux.SetResponses(new[] { Error("401 unauthorized"), Ok("never") });
+        var seen = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(seen.Add, kinds: null);
+
+        var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        events.Drain();
+
+        Assert.Equal(RunStatus.Failed, result.Status);
+        Assert.Equal(1, faux.State.CallCount);
+        Assert.DoesNotContain(seen, e => e.Kind == AgentSessionEventKind.RetryScheduled
+            || e.Kind == AgentSessionEventKind.RetryStarted
+            || e.Kind == AgentSessionEventKind.RetryEnded);
+    }
+
+    [Fact]
+    public async Task T26b_retry_on_filter_blocks_disabled_category()
+    {
+        var onlyServer = new PiSettings
+        {
+            RetryPolicy = new RetryPolicy { RetryOn = new[] { RetryableError.ServerError } },
+        };
+
+        var (rateLoop, rateFaux, _, _, _) = NewLoop(settings: onlyServer, retryDelay: NoDelay);
+        rateFaux.SetResponses(new[] { Error(RateLimited), Ok("never") });
+        var rateResult = await rateLoop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        Assert.Equal(RunStatus.Failed, rateResult.Status);
+        Assert.Equal(1, rateFaux.State.CallCount);
+
+        var (serverLoop, serverFaux, _, _, _) = NewLoop(settings: onlyServer, retryDelay: NoDelay);
+        serverFaux.SetResponses(new[] { Error(Unavailable), Ok("ok") });
+        var serverResult = await serverLoop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        Assert.Equal(RunStatus.Completed, serverResult.Status);
+        Assert.Equal(2, serverFaux.State.CallCount);
+    }
+
+    [Fact]
+    public async Task T27_auto_retry_switch_defaults_from_policy_and_setter_wins()
+    {
+        // 默认策略：AutoRetryEnabled 初值 true；关掉之后可重试错误也不重试
+        var faux1 = new FauxProvider();
+        var session1 = await NewSessionAsync(faux1, settings: null);
+        try
+        {
+            Assert.True(session1.Status.AutoRetryEnabled);
+
+            Assert.False(session1.SetAutoRetryEnabled(false));
+            Assert.False(session1.Status.AutoRetryEnabled);
+
+            faux1.SetResponses(new[] { Error(RateLimited), Ok("never") });
+            var failed = await session1.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+            Assert.Equal(RunStatus.Failed, failed.Status);
+            Assert.Equal(1, faux1.State.CallCount);
+        }
+        finally
+        {
+            await ((IAsyncDisposable)session1).DisposeAsync();
+        }
+
+        // RetryPolicy.Enabled = false：初值 false；SetAutoRetryEnabled(true) 是唯一判据，真正启用
+        var faux2 = new FauxProvider();
+        var offSettings = new PiSettings
+        {
+            RetryPolicy = new RetryPolicy { Enabled = false, BaseDelayMs = 1, MaxDelayMs = 1 },
+        };
+        var session2 = await NewSessionAsync(faux2, offSettings);
+        try
+        {
+            Assert.False(session2.Status.AutoRetryEnabled);
+
+            faux2.SetResponses(new[] { Error(RateLimited), Ok("never") });
+            var failed = await session2.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+            Assert.Equal(RunStatus.Failed, failed.Status);
+            Assert.Equal(1, faux2.State.CallCount);
+
+            Assert.True(session2.SetAutoRetryEnabled(true));
+            Assert.True(session2.Status.AutoRetryEnabled);
+
+            faux2.SetResponses(new[] { Error(RateLimited), Ok("ok") });
+            var completed = await session2.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+            Assert.Equal(RunStatus.Completed, completed.Status);
+            Assert.Equal(3, faux2.State.CallCount);
+        }
+        finally
+        {
+            await ((IAsyncDisposable)session2).DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task T28_abort_retry_during_backoff_fails_the_run()
+    {
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var (loop, faux, events, _, _) = NewLoop(retryDelay: async (_, ct) =>
+        {
+            entered.TrySetResult(true);
+            await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
+        });
+        faux.SetResponses(new[] { Error(RateLimited), Ok("never") });
+        var seen = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(seen.Add, kinds: null);
+
+        var runTask = loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        var reached = await Task.WhenAny(entered.Task, Task.Delay(TimeSpan.FromSeconds(5)));
+        Assert.Same(entered.Task, reached);
+        Assert.True(loop.State.Status.IsRetrying);
+
+        await loop.AbortRetryAsync();
+        var result = await runTask;
+        events.Drain();
+
+        Assert.Equal(RunStatus.Failed, result.Status);   // 不是 Aborted
+        Assert.Equal(1, faux.State.CallCount);
+        Assert.DoesNotContain(seen, e => e.Kind == AgentSessionEventKind.RetryStarted);
+        var ended = Assert.Single(Payloads<RetryEndedPayload>(seen, AgentSessionEventKind.RetryEnded));
+        Assert.False(ended.Success);
+        Assert.Equal(RateLimited, ended.FinalError);
+
+        Assert.False(loop.State.Status.IsRetrying);
+        Assert.Equal(0, loop.State.Status.RetryAttempt);
+        Assert.Null(loop.State.Status.NextRetryAtTicks);
+
+        // 无重试时 AbortRetryAsync 立即完成不抛
+        await loop.AbortRetryAsync();
+    }
+
+    [Fact]
+    public async Task T28b_abort_retry_while_retry_request_in_flight_fails_the_run()
+    {
+        var inFlight = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var (loop, faux, events, _, _) = NewLoop(retryDelay: NoDelay);
+        faux.SetResponses(new[]
+        {
+            Error(Unavailable),
+            new FauxResponseStep.Factory(async (_, _, _, _) =>
+            {
+                inFlight.TrySetResult(true);
+                await release.Task.ConfigureAwait(false);
+                return Faux.AssistantMessage("late ok");
+            }),
+        });
+        var seen = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(seen.Add, kinds: null);
+
+        var runTask = loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        var reached = await Task.WhenAny(inFlight.Task, Task.Delay(TimeSpan.FromSeconds(5)));
+        Assert.Same(inFlight.Task, reached);
+        Assert.True(loop.State.Status.IsRetrying);
+        Assert.Equal(1, loop.State.Status.RetryAttempt);
+
+        await loop.AbortRetryAsync();
+        release.TrySetResult(true);
+        var result = await runTask;
+        events.Drain();
+
+        Assert.Equal(RunStatus.Failed, result.Status);   // 在飞重试被取消也是 Failed，不是 Aborted
+        Assert.Equal(2, faux.State.CallCount);
+        var ended = Assert.Single(Payloads<RetryEndedPayload>(seen, AgentSessionEventKind.RetryEnded));
+        Assert.False(ended.Success);
+        Assert.Equal(Unavailable, ended.FinalError);
+
+        Assert.False(loop.State.Status.IsRetrying);
+        Assert.Equal(0, loop.State.Status.RetryAttempt);
+        Assert.Null(loop.State.Status.NextRetryAtTicks);
+    }
+
+    [Fact]
+    public async Task Retry_after_tool_result_continues_from_tool_result_and_omits_failed_assistant()
+    {
+        var echo = new EchoTool();
+        var faux = new FauxProvider();
+        var recording = new RecordingModelPort(new FauxModelPort(faux));
+        var (loop, _, events, facts) = TestLoop.Create(
+            tools: new ITool[] { echo }, models: recording, retryDelay: NoDelay);
+        faux.SetResponses(new[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage(
+                new ContentBlock[] { Faux.ToolCall("echo", new System.Text.Json.Nodes.JsonObject { ["text"] = "hi" }, "c1") },
+                StopReason.ToolUse)),
+            Error(Unavailable),
+            Ok("done"),
+        });
+
+        var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        events.Drain();
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        Assert.Equal("done", result.FinalText);
+        Assert.Equal(1, echo.Calls);
+        Assert.Equal(3, faux.State.CallCount);
+        Assert.Equal(3, recording.Transcripts.Count);
+
+        // 第三次请求（重试）的 transcript 以 toolResult 收尾（失败 assistant 已从上下文摘掉）
+        var retryTranscript = recording.Transcripts[2];
+        Assert.IsType<ToolResultMessage>(retryTranscript[retryTranscript.Count - 1]);
+        Assert.DoesNotContain(retryTranscript.OfType<AssistantMessage>(), m => m.StopReason == StopReason.Error);
+        Assert.Contains(retryTranscript.OfType<AssistantMessage>(), m => m.StopReason == StopReason.ToolUse);
+
+        // context_edit 指向失败的那条 assistant（不是 toolResult / 成功的 assistant）
+        var failedEntry = Assert.Single(facts.Index.Path.OfType<MessageEntry>(),
+            e => e.Message is AssistantMessage { StopReason: StopReason.Error });
+        var edit = Assert.Single(facts.Index.Path.OfType<ContextEditEntry>());
+        Assert.Equal(failedEntry.Id, edit.TargetId);
+        Assert.Null(edit.Replacement);
+    }
+
+    [Fact]
+    public async Task T29_abort_during_backoff_aborts_run()
+    {
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var (loop, faux, events, _, _) = NewLoop(retryDelay: async (_, ct) =>
+        {
+            entered.TrySetResult(true);
+            await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
+        });
+        faux.SetResponses(new[] { Error(Unavailable), Ok("never") });
+        var seen = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(seen.Add, kinds: null);
+
+        var runTask = loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        var reached = await Task.WhenAny(entered.Task, Task.Delay(TimeSpan.FromSeconds(5)));
+        Assert.Same(entered.Task, reached);
+
+        var report = await loop.AbortAsync();
+        var result = await runTask;
+        events.Drain();
+
+        Assert.True(report.StoppedRun);
+        Assert.True(report.StoppedRetry);
+        Assert.Equal(RunStatus.Aborted, result.Status);
+
+        var ended = Assert.Single(Payloads<RetryEndedPayload>(seen, AgentSessionEventKind.RetryEnded));
+        Assert.False(ended.Success);
+        Assert.Null(ended.FinalError);
+
+        Assert.False(loop.State.Status.IsRetrying);
+        Assert.Equal(0, loop.State.Status.RetryAttempt);
+        Assert.Null(loop.State.Status.NextRetryAtTicks);
+    }
+
+    [Fact]
+    public async Task T30_backoff_heartbeats_and_next_retry_ticks_window()
+    {
+        var delays = new List<int>();
+        AgentStatus? statusInBackoff = null;
+        AgentStatus? statusInRetryRequest = null;
+        long hb1 = 0, hb2 = 0;
+        AgentLoop? loopRef = null;
+        var (loop, faux, events, _, _) = NewLoop(
+            settings: new PiSettings { RetryPolicy = new RetryPolicy { BaseDelayMs = 2500, MaxDelayMs = 2500 } },
+            retryDelay: async (ts, ct) =>
+            {
+                delays.Add((int)ts.TotalMilliseconds);
+                if (delays.Count == 1)
+                {
+                    statusInBackoff = loopRef!.State.Status;
+                    hb1 = loopRef.State.Status.LastHeartbeatTicks;
+                    await Task.Delay(15, ct).ConfigureAwait(false);
+                    loopRef.State.Beat();
+                    hb2 = loopRef.State.Status.LastHeartbeatTicks;
+                }
+            });
+        loopRef = loop;
+        faux.SetResponses(new[]
+        {
+            Error(RateLimited),
+            new FauxResponseStep.Factory((_, _, _, _) =>
+            {
+                statusInRetryRequest = loopRef.State.Status;
+                return Task.FromResult(Faux.AssistantMessage("ok"));
+            }),
+        });
+        var seen = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(seen.Add, kinds: null);
+
+        var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        events.Drain();
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        Assert.Equal(new[] { 1000, 1000, 500 }, delays.ToArray());   // 2500ms 分三段
+
+        Assert.NotNull(statusInBackoff);
+        Assert.True(statusInBackoff!.IsRetrying);
+        Assert.Equal(1, statusInBackoff.RetryAttempt);
+        Assert.NotNull(statusInBackoff.NextRetryAtTicks);
+        Assert.True(hb2 > hb1);                                       // 退避期间 Beat 可见推进
+
+        Assert.NotNull(statusInRetryRequest);
+        Assert.True(statusInRetryRequest!.IsRetrying);
+        Assert.Equal(1, statusInRetryRequest.RetryAttempt);
+        Assert.Null(statusInRetryRequest.NextRetryAtTicks);          // RetryStarted 后清空
+
+        Assert.Equal(2500, Assert.Single(Payloads<RetryScheduledPayload>(seen, AgentSessionEventKind.RetryScheduled)).DelayMs);
+        Assert.False(loop.State.Status.IsRetrying);
+        Assert.Equal(0, loop.State.Status.RetryAttempt);
+        Assert.Null(loop.State.Status.NextRetryAtTicks);
+    }
+
+    [Fact]
+    public async Task T31_retry_state_and_payload_fields()
+    {
+        AgentStatus? inFlight = null;
+        var (loop, faux, events, _, _) = NewLoop(retryDelay: NoDelay);
+        faux.SetResponses(new[]
+        {
+            Error(RateLimited),
+            new FauxResponseStep.Factory((_, _, _, _) =>
+            {
+                inFlight = loop.State.Status;
+                return Task.FromResult(Faux.AssistantMessage("ok"));
+            }),
+        });
+        var seen = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(seen.Add, kinds: null);
+
+        var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        events.Drain();
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        Assert.NotNull(inFlight);
+        Assert.True(inFlight!.IsRetrying);        // 重试请求在飞时仍是重试态
+        Assert.Equal(1, inFlight.RetryAttempt);
+        Assert.Null(inFlight.NextRetryAtTicks);
+
+        var scheduled = Assert.Single(Payloads<RetryScheduledPayload>(seen, AgentSessionEventKind.RetryScheduled));
+        Assert.Equal(RetryKind.ModelRequest, scheduled.Kind);
+        Assert.Equal(1, scheduled.Attempt);
+        Assert.Equal(2, scheduled.MaxAttempts);   // MaxAttempts(3) - 1
+        Assert.Equal(1000, scheduled.DelayMs);
+        Assert.Equal(RateLimited, scheduled.Cause);
+
+        var started = Assert.Single(Payloads<RetryStartedPayload>(seen, AgentSessionEventKind.RetryStarted));
+        Assert.Equal(RetryKind.ModelRequest, started.Kind);
+        Assert.Null(started.Reason);
+
+        Assert.False(loop.State.Status.IsRetrying);
+        Assert.Equal(0, loop.State.Status.RetryAttempt);
+        Assert.Null(loop.State.Status.NextRetryAtTicks);
+    }
+
+    [Fact]
+    public async Task T32_consecutive_failures_increment_on_failed_and_reset_on_completed()
+    {
+        Func<TimeSpan, CancellationToken, Task> delay = (_, _) => Task.CompletedTask;
+        var (loop, faux, _, _, _) = NewLoop(retryDelay: (ts, ct) => delay(ts, ct));
+
+        faux.SetResponses(new[] { Error("401 unauthorized") });
+        Assert.Equal(RunStatus.Failed, (await loop.RunAsync(new UserTrigger("a"), CancellationToken.None)).Status);
+        Assert.Equal(1, loop.State.Status.ConsecutiveFailures);
+
+        faux.SetResponses(new[] { Error("401 unauthorized") });
+        Assert.Equal(RunStatus.Failed, (await loop.RunAsync(new UserTrigger("b"), CancellationToken.None)).Status);
+        Assert.Equal(2, loop.State.Status.ConsecutiveFailures);
+
+        // Aborted 不变：退避中 AbortAsync
+        faux.SetResponses(new[] { Error(Unavailable), Ok("never") });
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        delay = async (_, ct) =>
+        {
+            entered.TrySetResult(true);
+            await Task.Delay(Timeout.Infinite, ct).ConfigureAwait(false);
+        };
+        var runTask = loop.RunAsync(new UserTrigger("c"), CancellationToken.None);
+        var reached = await Task.WhenAny(entered.Task, Task.Delay(TimeSpan.FromSeconds(5)));
+        Assert.Same(entered.Task, reached);
+        await loop.AbortAsync();
+        Assert.Equal(RunStatus.Aborted, (await runTask).Status);
+        Assert.Equal(2, loop.State.Status.ConsecutiveFailures);
+
+        // Completed 归 0
+        delay = (_, _) => Task.CompletedTask;
+        faux.SetResponses(new[] { Ok("ok") });
+        Assert.Equal(RunStatus.Completed, (await loop.RunAsync(new UserTrigger("d"), CancellationToken.None)).Status);
+        Assert.Equal(0, loop.State.Status.ConsecutiveFailures);
+    }
+
+    private static async Task<AgentSession> NewSessionAsync(FauxProvider faux, PiSettings? settings)
+    {
+        var runtime = TestModelRuntime.ForFaux(faux);
+        var options = new AgentSessionOptions("k", "你是药老", Array.Empty<ITool>())
+        {
+            Model = new ModelOptions { Default = new ModelRef(Faux.DefaultProvider, Faux.DefaultModelId) },
+        };
+        return (AgentSession)await AgentSessionFactory.BuildAsync(
+            "k", options, "w1", new TestHost(), trace: null, CancellationToken.None, runtime, settings).ConfigureAwait(false);
+    }
+}
+
+/// <summary>最小工具：记录被调了几次（重试发生在 tool_result 之后的场景用）。</summary>
+file sealed class EchoTool : ITool
+{
+    internal int Calls { get; private set; }
+
+    public string Name => "echo";
+    public string Description => "echo";
+    public System.Text.Json.Nodes.JsonObject Parameters { get; } = new System.Text.Json.Nodes.JsonObject { ["type"] = "object" };
+    public SideEffectKind SideEffect => SideEffectKind.None;
+    public PiUnityAgent.Core.Tools.ToolExecutionMode ExecutionMode => PiUnityAgent.Core.Tools.ToolExecutionMode.Sequential;
+
+    public System.Text.Json.Nodes.JsonNode? PrepareArguments(System.Text.Json.Nodes.JsonObject raw) => raw;
+
+    public Task<AgentToolResult> ExecuteAsync(ToolInvocation invocation, IToolContext ctx, CancellationToken ct)
+    {
+        Calls++;
+        return Task.FromResult(new AgentToolResult
+        {
+            Content = new ContentBlock[] { new TextContent { Text = "echoed" } },
+        });
     }
 }

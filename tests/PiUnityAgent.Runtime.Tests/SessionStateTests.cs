@@ -493,6 +493,78 @@ public sealed class SessionStateTests
         Assert.True(state.Status.IsIdle);
     }
 
+    [Fact]
+    public void SetRetryState_sets_and_clears_with_same_value_early_return()
+    {
+        var (state, _) = NewState();
+
+        state.SetRetryState(true, 2, 12345L);
+        var set = state.Status;
+        Assert.True(set.IsRetrying);
+        Assert.Equal(2, set.RetryAttempt);
+        Assert.Equal(12345L, set.NextRetryAtTicks);
+        Assert.False(set.IsIdle);                            // 重试中不算空闲
+
+        state.SetRetryState(true, 2, 12345L);                // 同值早退：不换引用
+        Assert.Same(set, state.Status);
+
+        state.SetRetryState(true, 2, null);                  // 退避结束：NextRetryAtTicks 清空，仍 IsRetrying
+        Assert.True(state.Status.IsRetrying);
+        Assert.Equal(2, state.Status.RetryAttempt);
+        Assert.Null(state.Status.NextRetryAtTicks);
+
+        state.SetRetryState(false, 0, null);                 // 终态清零
+        Assert.False(state.Status.IsRetrying);
+        Assert.Equal(0, state.Status.RetryAttempt);
+        Assert.Null(state.Status.NextRetryAtTicks);
+        Assert.True(state.Status.IsIdle);
+    }
+
+    [Fact]
+    public void SetAutoRetryEnabled_toggles_with_same_value_early_return()
+    {
+        var (state, _) = NewState();
+        Assert.False(state.Status.AutoRetryEnabled);
+
+        state.SetAutoRetryEnabled(true);
+        Assert.True(state.Status.AutoRetryEnabled);
+        var snap = state.Status;
+        state.SetAutoRetryEnabled(true);                     // 同值早退
+        Assert.Same(snap, state.Status);
+
+        state.SetAutoRetryEnabled(false);
+        Assert.False(state.Status.AutoRetryEnabled);
+    }
+
+    [Fact]
+    public void SetConsecutiveFailures_sets_with_same_value_early_return()
+    {
+        var (state, _) = NewState();
+
+        state.SetConsecutiveFailures(2);
+        Assert.Equal(2, state.Status.ConsecutiveFailures);
+        var snap = state.Status;
+        state.SetConsecutiveFailures(2);                     // 同值早退
+        Assert.Same(snap, state.Status);
+
+        state.SetConsecutiveFailures(0);
+        Assert.Equal(0, state.Status.ConsecutiveFailures);
+    }
+
+    [Fact]
+    public void Beat_advances_last_heartbeat_ticks()
+    {
+        var (state, _) = NewState();
+        Assert.Equal(0, state.Status.LastHeartbeatTicks);
+
+        state.Beat();
+        var first = state.Status.LastHeartbeatTicks;
+        Assert.True(first > 0);
+
+        state.Beat();
+        Assert.True(state.Status.LastHeartbeatTicks > first);
+    }
+
     private static (SessionState State, EventDispatcher Events) NewState()
     {
         var events = new EventDispatcher(Key);

@@ -64,6 +64,15 @@ internal sealed class AgentLoop : IDisposable
     /// <summary>重试策略（P5.8 起由 <see cref="PiSettings.RetryPolicy"/> 下传；不传时取 <c>new PiSettings()</c> 的默认）。</summary>
     private readonly RetryPolicy _retryPolicy;
 
+    /// <summary>重试判定 / 退避（spec §4.4）：策略快照 + 会话级开关 + 可注入延迟。</summary>
+    private readonly RetryController _retry;
+
+    /// <summary>当前重试的取消源（退避 sleep 与重试请求在飞时有效）；<c>null</c> = 没有重试在跑（spec §4.4.1）。</summary>
+    /// <remarks>写：loop 线程（重试排定时建、<c>EndRetry</c>/<see cref="Dispose"/> 清）；读：<see cref="AbortAsync"/> /
+    /// <see cref="AbortRetryAsync"/>（任意线程）——一律 <see cref="Volatile.Read{T}"/> / <see cref="Interlocked.Exchange{T}(ref T, T)"/>，
+    /// 清掉后先 <c>Exchange</c> 再 <c>Dispose</c>，并发 <c>Cancel()</c> 撞到已 Dispose 的 CTS 由 <see cref="ObjectDisposedException"/> 兜住。</remarks>
+    private CancellationTokenSource? _retryAbort;
+
     private SessionFacts? _facts;
     private ContextAssembler? _context;
     private ToolRegistry? _tools;
@@ -129,6 +138,8 @@ internal sealed class AgentLoop : IDisposable
     /// <param name="state">会话运行态；装配链在 <c>session</c> 步造好，与 <see cref="ToolRegistry"/> 共用同一份（P5.5 起）。</param>
     /// <param name="settings">Host 级配置（<see cref="PiSettings"/>，P5.8 起从 <c>SessionHost → AgentSessionFactory → 本 ctor</c> 下传）；
     /// <c>null</c> = 取 <c>new PiSettings()</c> 的默认 <c>HealthPolicy</c> / <c>RetryPolicy</c>——既有直接构造的测试不必改。</param>
+    /// <param name="retryDelay">退避延迟接缝（spec §4.4.4）：<c>null</c> → <see cref="Task.Delay(TimeSpan, CancellationToken)"/>；
+    /// 测试注入立即完成或可阻塞的假实现（不传即默认，生产路径不经这里）。</param>
     /// <remarks>
     /// <para><b>参数从 <c>ModelOptions?</c> 换成整份 <see cref="AgentSessionOptions"/></b>（spec §7.12）：本段要的不止模型，
     /// 还有 <c>SystemPrompt</c> 与 <c>ThinkingLevel</c>——再开两个参数只会让装配链多两处"传什么"。</para>
@@ -147,7 +158,8 @@ internal sealed class AgentLoop : IDisposable
         EventDispatcher events,
         IModelPort? models,
         SessionState state,
-        PiSettings? settings = null)
+        PiSettings? settings = null,
+        Func<TimeSpan, CancellationToken, Task>? retryDelay = null)
     {
         if (options is null) throw new ArgumentNullException(nameof(options));
         if (state is null) throw new ArgumentNullException(nameof(state));
@@ -170,6 +182,11 @@ internal sealed class AgentLoop : IDisposable
         // SessionState 由装配链在 "session" 步造好（P5.5）：与 ToolRegistry 共用同一份，这里只接引用。
         State = state;
         Queue = new TriggerQueue();
+
+        // 自动重试（P5.8 spec §4.4）：策略快照 + 初值开关（= policy.Enabled，只在此读一次；此后会话级开关是唯一判据）。
+        // 写进 Status.AutoRetryEnabled——不经 loop 构造的裸 SessionState 仍是 false（SessionStateTests 的零值断言不动）。
+        _retry = new RetryController(_retryPolicy, _retryPolicy.Enabled, retryDelay);
+        State.SetAutoRetryEnabled(_retry.Enabled);
 
         // 模型控制五成员 + 三槽（spec §4.6 / §4.7）：控制器自有锁，本类只在 _gate 内调它的 *Now 路径。
         // 构造当场扫一次分支（初值 = 分支最后一条 model_change / assistant 的物理模型），早于任何 run。
@@ -962,6 +979,49 @@ internal sealed class AgentLoop : IDisposable
         return compactor.SetEnabledQueued(enabled);
     }
 
+    /// <summary>设自动重试开关（spec §4.4.1 / §7.2-28；<c>AgentSession.SetAutoRetryEnabled</c> 的转发目标）：同步、不持门、不写 entry / 不发事件。</summary>
+    /// <param name="enabled">开 / 关。</param>
+    /// <returns>生效值（原样返回 <paramref name="enabled"/>）。</returns>
+    /// <remarks>
+    /// <para><b>会话级开关是唯一判据</b>：<c>policy.Enabled</c> 只在构造时定初值；这里写 <see cref="_retry"/>.Enabled 与
+    /// <see cref="State"/> 的 <c>AutoRetryEnabled</c>。只影响下一次重试判定，不取消已在进行的退避 / 重试请求。</para>
+    /// <para>不持 <see cref="_gate"/>：可在任意线程调（与 <see cref="ModelController"/> 的纯内存开关同型）；
+    /// <see cref="SessionState"/> 的 setter 自带锁。</para>
+    /// </remarks>
+    /// <exception cref="ObjectDisposedException">loop 已 <see cref="Dispose"/>。</exception>
+    internal bool SetAutoRetryEnabled(bool enabled)
+    {
+        ThrowIfDisposed();
+        _retry.Enabled = enabled;
+        State.SetAutoRetryEnabled(enabled);
+        return enabled;
+    }
+
+    /// <summary>放弃当前重试（spec §4.4.1；<c>AgentSession.AbortRetryAsync</c> 的转发目标）。</summary>
+    /// <returns>完成时重试的取消源已收到取消；没有重试在跑 → 已完成的 Task（no-op）。</returns>
+    /// <remarks>
+    /// <para><b>取消源</b> = <see cref="_retryAbort"/>（退避 sleep 的链接令牌与重试请求在飞的链接令牌都由它取消）：
+    /// 退避被中止 → run 以 <see cref="RunStatus.Failed"/> 收尾并发 <c>RetryEnded{Success=false}</c>；不在飞的调用是 no-op。</para>
+    /// <para>并发的收尾可能已 Dispose CTS：<see cref="ObjectDisposedException"/> 吞掉（等于「已经没什么可中止的」）。</para>
+    /// </remarks>
+    /// <exception cref="ObjectDisposedException">loop 已 <see cref="Dispose"/>。</exception>
+    internal Task AbortRetryAsync()
+    {
+        ThrowIfDisposed();
+        var cts = Volatile.Read(ref _retryAbort);
+        if (cts is null) return Task.CompletedTask;
+
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        return Task.CompletedTask;
+    }
+
     /// <summary>分支上最后一条压缩的摘要；没压过 → <c>null</c>（spec §4.5 / §7.17-7）。</summary>
     /// <param name="path">当前分支（root→leaf）。</param>
     private static string? CurrentSummary(IReadOnlyList<SessionEntry> path)
@@ -1485,6 +1545,7 @@ internal sealed class AgentLoop : IDisposable
                 };
 
                 AssistantMessage? lastAssistant = null;
+                string? lastAssistantEntryId = null;   // 失败 assistant 落盘后的 entry id（重试要写 context_edit 指它；spec §4.4.3）
                 var usage = new Usage();
                 Exception? failure = null;
 
@@ -1580,6 +1641,7 @@ internal sealed class AgentLoop : IDisposable
                             if (message is AssistantMessage assistantMessage)
                             {
                                 lastAssistant = assistantMessage;
+                                lastAssistantEntryId = entry.Id;   // 重试摘除失败尝试时的 context_edit.TargetId（spec §4.4.3）
                                 usage = usage with
                                 {
                                     // 只累加 §4.6.1 点名的三个字段：RunResult 是"这次 run 花了多少"的口径，不是会话总账
@@ -1672,17 +1734,209 @@ internal sealed class AgentLoop : IDisposable
                     return models!.Stream(m, transcript, simple);
                 };
 
-                try
+                // 自动重试外环（P5.8 spec §4.4）：首次走 Core.AgentLoop.RunAsync；失败且可重试 → RetryScheduled →
+                // 心跳分段退避（≤1s 一段）→ RetryStarted → context_edit 摘除失败 assistant → Core.AgentLoop.Continue。
+                // 一次重试串只在终态发一条 RetryEnded（Success=true/false）；IsRetrying / RetryAttempt / NextRetryAtTicks
+                // 只在重试期非零（§4.4.3 / §7.2-5）。所有状态写都在 loop 线程（持门）。
+                var retryCount = 0;
+                var retryEnded = false;          // 本 run 的 RetryEnded 已发（一次重试串至多一条）
+                var stoppedByRetryAbort = false; // 重试被 AbortRetryAsync 取消（run 要走 Failed 而非 Aborted）
+                string? lastRetryError = null;   // 最近一次排定重试时的错误文本（在飞取消时的 FinalError）
+                CancellationTokenSource? retryAbortCts = null;
+
+                // 重试收尾：清三件套 + 摘并 Dispose 取消源 + 发唯一的 RetryEnded（retryCount == 0 只清状态不发事件）。
+                void EndRetry(bool success, string? finalError)
                 {
-                    await CoreAgent.AgentLoop
-                        .RunAsync(prompts, context, config, EmitAsync, runToken, streamFn)
-                        .ConfigureAwait(false);
+                    if (retryEnded) return;
+                    retryEnded = true;
+                    var endedCts = Interlocked.Exchange(ref _retryAbort, null);
+                    endedCts?.Dispose();
+                    State.SetRetryState(false, 0, null);
+                    if (retryCount > 0)
+                    {
+                        dispatcher.Publish(
+                            AgentSessionEventKind.RetryEnded,
+                            new RetryEndedPayload
+                            {
+                                Kind = RetryKind.ModelRequest,
+                                Success = success,
+                                FinalError = success ? null : finalError,
+                            });
+                    }
                 }
-                catch (Exception error)
+
+                var first = true;
+                CancellationTokenSource? attemptLink = null;
+                while (true)
                 {
-                    // 不吞、也不重新抛（§4.6）：RunResult 就是"这次 run 怎么了"的报告载体；重新抛会让调用方
-                    // 拿不到已经累出来的 Usage 与终态。真正的异常文本进 LastError。
-                    failure = error;
+                    try
+                    {
+                        if (first)
+                        {
+                            await CoreAgent.AgentLoop
+                                .RunAsync(prompts, context, config, EmitAsync, runToken, streamFn)
+                                .ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            // Core 的续跑入口是 RunContinueAsync（带 emit 的 awaitable 形态；公开的 Continue 只给
+                            // EventStream、不带 sink）：与 RunAsync 同一套 emit 接上，事件表照常走（spec §4.4.3）。
+                            await CoreAgent.AgentLoop
+                                .RunContinueAsync(context, config, EmitAsync, attemptLink!.Token, streamFn)
+                                .ConfigureAwait(false);
+                        }
+                    }
+                    catch (Exception error)
+                    {
+                        // 不吞、也不重新抛（§4.6）：RunResult 就是"这次 run 怎么了"的报告载体；重新抛会让调用方
+                        // 拿不到已经累出来的 Usage 与终态。真正的异常文本进 LastError。
+                        failure = error;
+                    }
+                    finally
+                    {
+                        attemptLink?.Dispose();
+                        attemptLink = null;
+                    }
+
+                    if (first)
+                    {
+                        first = false;
+                        // Core 的 RunAsync 在 context 的副本上追加 prompt / assistant / tool_result（record 的 with 换列表），
+                        // 传进来的 context.Messages 不会被原地改。重试要「同一份 transcript 去掉失败 assistant」→ 从
+                        // State.Messages（EmitAsync 的 MessageEnd 逐条追加，等于本轮真实对话）重建一次；之后的 Continue
+                        // 会在同一个列表上原地追加，逐次 RemoveAt 即可。
+                        context = context with
+                        {
+                            Messages = new List<Message>(State.Messages),
+                            Tools = tools.ActiveAgentTools,
+                        };
+                    }
+
+                    // 重试请求在飞时被 AbortRetryAsync 取消：Core 产出 Aborted 终态消息，但这不是「用户中止 run」——
+                    // 记下原因，⑧ 的 status 映射成 Failed（spec §4.4.1 / §7.2-5）。
+                    if (!retryEnded && retryAbortCts is not null
+                        && retryAbortCts.IsCancellationRequested && !runToken.IsCancellationRequested
+                        && lastAssistant?.StopReason == StopReason.Aborted)
+                    {
+                        stoppedByRetryAbort = true;
+                    }
+
+                    // 判定（spec §4.4.2 的条件 1/2/3/4/5）：Error 且可重试且还有次数 → 排下一次重试；否则终态。
+                    if (failure is not null || lastAssistant is null || lastAssistant.StopReason != StopReason.Error) break;
+                    if (retryAbortCts is not null && retryAbortCts.IsCancellationRequested && !runToken.IsCancellationRequested)
+                    {
+                        // AbortRetryAsync 已请求：本轮的失败即使可重试也不再排新重试。
+                        stoppedByRetryAbort = true;
+                        break;
+                    }
+
+                    if (!_retry.TryDecide(lastAssistant, retryCount, out _)) break;
+
+                    retryCount++;   // 语义：本次要排定的第几次重试（进入判定前 = 已完成的重试次数）
+                    var delayMs = _retry.DelayMs(retryCount);
+                    lastRetryError = lastAssistant.ErrorMessage;
+                    dispatcher.Publish(
+                        AgentSessionEventKind.RetryScheduled,
+                        new RetryScheduledPayload
+                        {
+                            Kind = RetryKind.ModelRequest,
+                            Attempt = retryCount,
+                            MaxAttempts = Math.Max(0, _retryPolicy.MaxAttempts - 1),
+                            DelayMs = delayMs,
+                            Cause = string.IsNullOrEmpty(lastAssistant.ErrorMessage) ? "Unknown error" : lastAssistant.ErrorMessage,
+                        });
+
+                    // 退避开始：IsRetrying / RetryAttempt / NextRetryAtTicks（Stopwatch 刻度，与 LastHeartbeatTicks 同基线）。
+                    State.SetRetryState(
+                        true,
+                        retryCount,
+                        Stopwatch.GetTimestamp() + (long)delayMs * Stopwatch.Frequency / 1000);
+
+                    var cts = new CancellationTokenSource();
+                    var superseded = Interlocked.Exchange(ref _retryAbort, cts);
+                    superseded?.Dispose();
+                    retryAbortCts = cts;
+
+                    try
+                    {
+                        await _retry
+                            .DelayWithHeartbeatAsync(delayMs, () => State.Beat(), runToken, cts.Token)
+                            .ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        if (runToken.IsCancellationRequested)
+                        {
+                            // AbortAsync / 关闭：run 走 Aborted，FinalError = null（§4.4.3）。
+                            EndRetry(false, null);
+                        }
+                        else
+                        {
+                            // AbortRetryAsync：run 走 Failed（不是 Aborted），FinalError = 最近错误文本（§4.4.1）。
+                            EndRetry(false, lastAssistant.ErrorMessage);
+                        }
+
+                        break;
+                    }
+
+                    // 退避结束：NextRetryAtTicks 清空；IsRetrying / RetryAttempt 保持到终态之前。
+                    State.SetRetryState(true, retryCount, null);
+                    dispatcher.Publish(
+                        AgentSessionEventKind.RetryStarted,
+                        new RetryStartedPayload { Kind = RetryKind.ModelRequest, Reason = null });
+
+                    // 摘除失败尝试（spec §4.4.3 / _omitRecoveryAttempt）：append-only 的 context_edit{Replacement=null}。
+                    if (lastAssistantEntryId is null)
+                    {
+                        // 拿不到失败 assistant 的 entry id → 无法摘除 → 按 Failed 收尾。
+                        EndRetry(false, lastAssistant.ErrorMessage);
+                        break;
+                    }
+
+                    SessionEntry editEntry;
+                    try
+                    {
+                        editEntry = await facts
+                            .AppendAsync(new ContextEditEntry { TargetId = lastAssistantEntryId, Replacement = null }, CancellationToken.None)
+                            .ConfigureAwait(false);
+                    }
+                    catch (Exception error)
+                    {
+                        // 落盘失败与 emit 的落盘失败同口径：成为本次 run 的失败原因（不再重试）。
+                        failure = error;
+                        EndRetry(false, lastAssistant.ErrorMessage);
+                        break;
+                    }
+
+                    dispatcher.Publish(
+                        AgentSessionEventKind.EntryAppended,
+                        new EntrySummary
+                        {
+                            EntryId = editEntry.Id,
+                            Kind = EntryKind.ContextEdit,
+                            TimestampUtcTicks = editEntry.TimestampUtcTicks,
+                        });
+
+                    // 同一份 transcript 去掉末尾失败 assistant（引用相等）；原消息留在 entries / State.Messages 里。
+                    var messages = context.Messages;
+                    if (messages.Count > 0 && ReferenceEquals(messages[messages.Count - 1], lastAssistant))
+                        messages.RemoveAt(messages.Count - 1);
+
+                    // Continue 的硬前提（Core.AgentLoop.ValidateContinueContext）：最后一条须是 user / toolResult。
+                    if (messages.Count == 0
+                        || !(messages[messages.Count - 1] is UserMessage || messages[messages.Count - 1] is ToolResultMessage))
+                    {
+                        EndRetry(false, lastAssistant.ErrorMessage);
+                        break;
+                    }
+
+                    // 重试请求的取消令牌 = runToken + 本次重试的 abort 令牌（AbortRetryAsync 也能停掉在飞的请求）。
+                    attemptLink = CancellationTokenSource.CreateLinkedTokenSource(runToken, cts.Token);
+
+                    // 下一轮：EmitAsync 会给 lastAssistant / lastAssistantEntryId 重新赋值，failure 清零。
+                    lastAssistant = null;
+                    lastAssistantEntryId = null;
+                    failure = null;
                 }
 
                 // 注入排队落盘（P5.8 spec §4.6 / §7.2-24）：Core 循环返回（本轮所有 tool_result 都已落盘）之后、
@@ -1704,12 +1958,41 @@ internal sealed class AgentLoop : IDisposable
                 RefreshWriteCounts();
 
                 var status =
-                    runToken.IsCancellationRequested || lastAssistant?.StopReason == StopReason.Aborted ? RunStatus.Aborted
+                    runToken.IsCancellationRequested ? RunStatus.Aborted
+                    : stoppedByRetryAbort ? RunStatus.Failed
+                    : lastAssistant?.StopReason == StopReason.Aborted ? RunStatus.Aborted
                     : lastAssistant?.StopReason == StopReason.Error || failure is not null ? RunStatus.Failed
                     : RunStatus.Completed;
 
+                // 重试终态（spec §4.4.3）：成功 → Success=true；终败 / 次数用尽 → Success=false + FinalError；
+                // runToken 取消（Aborted）→ Success=false + FinalError=null。循环内已发过的由 retryEnded 挡住。
+                if (retryCount > 0 && !retryEnded)
+                {
+                    if (status == RunStatus.Completed)
+                    {
+                        EndRetry(true, null);
+                    }
+                    else if (status == RunStatus.Aborted)
+                    {
+                        EndRetry(false, null);
+                    }
+                    else
+                    {
+                        var finalError = lastAssistant?.StopReason == StopReason.Error
+                            ? lastAssistant.ErrorMessage
+                            : stoppedByRetryAbort
+                                ? lastRetryError
+                                : lastAssistant?.ErrorMessage ?? failure?.Message ?? lastRetryError;
+                        EndRetry(false, finalError);
+                    }
+                }
+
                 // Failed 取 assistant 的 ErrorMessage，没有就取异常消息；Aborted 不覆盖上一次的 LastError（abort 不是错误）。
                 if (status == RunStatus.Failed) State.SetError(lastAssistant?.ErrorMessage ?? failure?.Message);
+
+                // ConsecutiveFailures（spec §4.4.4）：Failed +1、Completed 归 0、Aborted 不变。
+                if (status == RunStatus.Failed) State.SetConsecutiveFailures(State.Status.ConsecutiveFailures + 1);
+                else if (status == RunStatus.Completed) State.SetConsecutiveFailures(0);
 
                 // 「本轮实际用的模型」：PrepareNextTurn 换了模型时 currentModel 已同步（§4.8-8）。
                 State.SetLastUsedModel(currentModel.Id);
@@ -1833,6 +2116,8 @@ internal sealed class AgentLoop : IDisposable
             return new AbortResult(false, false, false, 0, 0, null);
 
         var started = Stopwatch.GetTimestamp();
+        var retryAbort = Volatile.Read(ref _retryAbort);
+        var stoppedRetry = retryAbort is not null;
 
         // ② 取消它的 CTS（一把抓：P5.4 只有 run，没有 compaction / retry）。
         //    快照与 Cancel 之间 run 可能恰好收尾并 Dispose 了 CTS——ObjectDisposedException = 已经没什么可中止的，
@@ -1843,6 +2128,19 @@ internal sealed class AgentLoop : IDisposable
         }
         catch (ObjectDisposedException)
         {
+        }
+
+        // ②′ 同一次取消也打在重试的取消源上（P5.8）：退避中 AbortAsync 不取消它，退避 sleep 要等满整段才醒；
+        //     在飞的重试请求由链接令牌停掉。StoppedRetry 在快照处记（当时是否在重试）。
+        if (retryAbort is not null)
+        {
+            try
+            {
+                retryAbort.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
 
         // ③ 等一次收口：run 完成或 AbortTimeout 先到，不无限等；超时也继续往下（§4.7 ③）。
@@ -1857,8 +2155,8 @@ internal sealed class AgentLoop : IDisposable
 
         var waitedMs = (long)((Stopwatch.GetTimestamp() - started) * 1000.0 / Stopwatch.Frequency);
 
-        // ④ 报告：P5.4 没有 compaction / retry / 写工具 → 后三样恒 false / 0 / null（§4.7）。
-        return new AbortResult(true, false, false, 0, waitedMs, null);
+        // ④ 报告：P5.4 没有 compaction / 写工具 → compaction / 写两样恒 false / 0 / null；StoppedRetry 如实报（§4.7）。
+        return new AbortResult(true, false, stoppedRetry, 0, waitedMs, null);
     }
 
     /// <summary>等会话真的空闲（五项，spec §4.8）；<paramref name="ct"/> 只取消等待，不碰 run（§4.11）。</summary>
@@ -2080,6 +2378,11 @@ internal sealed class AgentLoop : IDisposable
         _extensions = null;
         _repeat = null;
         _snapshots = null;
+
+        // 自动重试（P5.8 spec §4.4）：拆完不再重试；把取消源摘掉并 Dispose（在飞的重试被取消）。
+        _retry.Enabled = false;
+        var retryAbort = Interlocked.Exchange(ref _retryAbort, null);
+        retryAbort?.Dispose();
 
         // 注入（P5.8 spec §4.6）：关闸后不再起步；排队中的注入随拆件一起丢弃（已无落盘对象）。
         _opened = false;

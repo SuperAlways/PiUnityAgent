@@ -1,4 +1,7 @@
 using System;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 using PiUnityAgent.Runtime.Contracts;
 using PiUnityAgent.Runtime.Host;
 using PiUnityAgent.Runtime.Host.Assembly;
@@ -28,9 +31,11 @@ internal static class TestLoop
             IModelPort? models = null,
             IReadOnlyList<ITool>? tools = null,
             IResourceSource? resources = null,
-            ModelOptions? model = null)
+            ModelOptions? model = null,
+            PiSettings? settings = null,
+            Func<TimeSpan, CancellationToken, Task>? retryDelay = null)
     {
-        var (loop, faux, events, facts, _) = CreateWithRegistry(systemPrompt, store, models, tools, resources, model);
+        var (loop, faux, events, facts, _) = CreateWithRegistry(systemPrompt, store, models, tools, resources, model, settings, retryDelay);
         return (loop, faux, events, facts);
     }
 
@@ -42,7 +47,9 @@ internal static class TestLoop
             IModelPort? models = null,
             IReadOnlyList<ITool>? tools = null,
             IResourceSource? resources = null,
-            ModelOptions? model = null)
+            ModelOptions? model = null,
+            PiSettings? settings = null,
+            Func<TimeSpan, CancellationToken, Task>? retryDelay = null)
     {
         var faux = models as FauxModelPort ?? new FauxModelPort();
         var registryTools = tools ?? Array.Empty<ITool>();
@@ -62,7 +69,9 @@ internal static class TestLoop
             new TestHost(),
             events,
             models ?? faux,
-            state);
+            state,
+            settings,
+            retryDelay);
 
         return (loop, faux, events, facts, registry);
     }

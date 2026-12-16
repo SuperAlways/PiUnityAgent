@@ -270,6 +270,76 @@ internal sealed class SessionState
         }
     }
 
+    /// <summary>换自动重试开关（<c>Status.AutoRetryEnabled</c>；P5.8 自动重试，spec §4.4.1 / §7.2-28）。</summary>
+    /// <remarks>同值早退不换引用（<c>19</c> §四）。写：<see cref="AgentLoop"/> 的 ctor / <c>SetAutoRetryEnabled</c>。</remarks>
+    internal void SetAutoRetryEnabled(bool enabled)
+    {
+        lock (_gate)
+        {
+            var current = Volatile.Read(ref _status);
+            if (current.AutoRetryEnabled == enabled) return;
+
+            Volatile.Write(ref _status, current with { AutoRetryEnabled = enabled });
+        }
+    }
+
+    /// <summary>换重试三件套：是否在重试、第几次、下次重试时刻（<c>Status.IsRetrying</c> / <c>RetryAttempt</c> / <c>NextRetryAtTicks</c>；spec §4.4.3）。</summary>
+    /// <param name="isRetrying">是否在重试（覆盖排定 → 退避 → 重试请求在飞 → 终态前一瞬）。</param>
+    /// <param name="attempt">第几次重试（0 = 不在重试）。</param>
+    /// <param name="nextRetryAtTicks">退避中的下次重试时刻（Stopwatch 刻度）；非退避期 <c>null</c>。</param>
+    /// <remarks>
+    /// <para><b>三个值一起换、同值早退</b>（<c>19</c> §四）：分区段换引用会让读侧看到「IsRetrying=true 但 RetryAttempt 还是 0」。</para>
+    /// <para><see cref="AgentStatus.IsIdle"/> 派生读 <c>IsRetrying</c>——重试期间不算空闲。</para>
+    /// </remarks>
+    internal void SetRetryState(bool isRetrying, int attempt, long? nextRetryAtTicks)
+    {
+        lock (_gate)
+        {
+            var current = Volatile.Read(ref _status);
+            if (current.IsRetrying == isRetrying
+                && current.RetryAttempt == attempt
+                && current.NextRetryAtTicks == nextRetryAtTicks)
+            {
+                return;
+            }
+
+            Volatile.Write(ref _status, current with
+            {
+                IsRetrying = isRetrying,
+                RetryAttempt = attempt,
+                NextRetryAtTicks = nextRetryAtTicks,
+            });
+        }
+    }
+
+    /// <summary>换"连续失败次数"（<c>Status.ConsecutiveFailures</c>；P5.8 spec §4.4.4）：Failed +1、Completed 归 0、Aborted 不变。</summary>
+    /// <remarks>同值早退不换引用（<c>19</c> §四）。</remarks>
+    internal void SetConsecutiveFailures(int count)
+    {
+        lock (_gate)
+        {
+            var current = Volatile.Read(ref _status);
+            if (current.ConsecutiveFailures == count) return;
+
+            Volatile.Write(ref _status, current with { ConsecutiveFailures = count });
+        }
+    }
+
+    /// <summary>写一次心跳：<c>LastHeartbeatTicks = Stopwatch.GetTimestamp()</c>（spec §4.4 #25 / §4.8.1）。</summary>
+    /// <remarks>
+    /// <para><b>与 <see cref="SetPhase"/> 的分工</b>：阶段迁移顺带写心跳（已有）；长工具 / 流式 / 退避期间没有阶段迁移，
+    /// 由心跳泵与退避分段 sleep 调本方法刷新。</para>
+    /// <para>时间在走，同值早退不成立，直接换引用（<c>19</c> §四：离散点写）。</para>
+    /// </remarks>
+    internal void Beat()
+    {
+        lock (_gate)
+        {
+            var current = Volatile.Read(ref _status);
+            Volatile.Write(ref _status, current with { LastHeartbeatTicks = Stopwatch.GetTimestamp() });
+        }
+    }
+
     /// <summary>换思考档位（spec §4.4 #14）。</summary>
     internal void SetThinkingLevel(ThinkingLevel level)
     {

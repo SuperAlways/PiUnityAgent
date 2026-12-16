@@ -25,7 +25,8 @@ namespace PiUnityAgent.Runtime.Host;
 // ContextAssembler / AgentLoop（GetResourceCatalogAsync / GetContextUsageAsync / BuildContextPreviewAsync /
 // CompactAsync / AbortCompactionAsync / AbortBranchSummaryAsync / SetAutoCompactionEnabled / NavigateTreeAsync）；
 // P5.7 把扩展面的 3 个成员接上 ExtensionRegistry（RegisterExtensionAsync / ReloadAsync / HasExtensionHandlers）；
-// P5.8 把隔离裁决 1 个成员接上 AgentLoop（ResolveQuarantineAsync）、注入 1 个成员接上 AgentLoop（InjectMessageAsync）——剩下的 7 个仍是带阶段号的 throw（P5.8 7）。
+// P5.8 把隔离裁决 1 个成员接上 AgentLoop（ResolveQuarantineAsync）、注入 1 个成员接上 AgentLoop（InjectMessageAsync）、
+// 把自动重试 2 个成员接上 AgentLoop（SetAutoRetryEnabled / AbortRetryAsync）——剩下的 5 个仍是带阶段号的 throw（P5.8 5）。
 // 每个 throw 的 message 形如 "P5.4: RunAsync / 19 A.4"——阶段号取自 39 的归属表（spec §4.3 明写"x 是该成员在 39 里的
 // 归属阶段"），斜杠后是文档坐标，给 P5.3–P5.8 的 implementer 当入口索引。
 // 每个未接线的成员体只有一句 throw：不留待办标记、不返回默认值、不写空实现（反目标 §2.3——"看起来能跑"比"明确没写"贵得多）。
@@ -54,8 +55,9 @@ namespace PiUnityAgent.Runtime.Host;
 /// <see cref="NavigateTreeAsync"/> 转发 <see cref="AgentLoop"/>。
 /// <b>P5.7 的接线面</b>：<see cref="RegisterExtensionAsync"/> / <see cref="ReloadAsync"/> /
 /// <see cref="HasExtensionHandlers"/> 转发 <see cref="ExtensionRegistry"/>。
-/// <b>P5.8 的接线面</b>：<see cref="ResolveQuarantineAsync"/> / <see cref="InjectMessageAsync"/> 转发 <see cref="AgentLoop"/>。
-/// <b>其余 7 个仍 <c>throw</c></b>（P5.8 7）。</para>
+/// <b>P5.8 的接线面</b>：<see cref="ResolveQuarantineAsync"/> / <see cref="InjectMessageAsync"/> 转发 <see cref="AgentLoop"/>；
+/// <see cref="SetAutoRetryEnabled"/> / <see cref="AbortRetryAsync"/> 转发 <see cref="AgentLoop"/>。
+/// <b>其余 5 个仍 <c>throw</c></b>（P5.8 5）。</para>
 /// <para><b>message 里的阶段号是契约，不是注释</b>（spec §4.3）：P5.3–P5.8 的 implementer 靠它分清"这里还没轮到"
 /// 与"这里写错了"。裸的 <see cref="NotImplementedException"/> 会被当成 bug 修，带阶段号的会被当成进度。</para>
 /// <para><b>构造函数 <c>internal</c></b>（spec §7.3）：<c>public</c> 类不给 mod 开构造口——mod 只能经
@@ -358,12 +360,16 @@ public sealed class AgentSession : IAgentSession
     // —— 重试与命名（19 A.4d）——
 
     /// <inheritdoc />
+    /// <remarks><b>纯转发</b>：会话级自动重试开关（spec §4.4.1 / §7.2-28）——<see cref="AgentLoop.SetAutoRetryEnabled"/> 写开关与
+    /// <c>Status.AutoRetryEnabled</c> 并返回生效值；<c>policy.Enabled</c> 只作创建时初值。</remarks>
     public bool SetAutoRetryEnabled(bool enabled)
-        => throw new NotImplementedException("P5.8: SetAutoRetryEnabled / 19 A.4d");
+        => _loop.SetAutoRetryEnabled(enabled);
 
     /// <inheritdoc />
+    /// <remarks><b>纯转发</b>：<see cref="AgentLoop.AbortRetryAsync"/> 取消当前重试的取消源（退避 / 在飞重试请求 → run 以
+    /// <c>Failed</c> 收尾）；没有重试在跑时是已完成的 Task（spec §4.4.1）。</remarks>
     public Task AbortRetryAsync()
-        => throw new NotImplementedException("P5.8: AbortRetryAsync / 19 A.4d");
+        => _loop.AbortRetryAsync();
 
     /// <inheritdoc />
     /// <remarks><b>纯转发</b>：本成员是同步的（<c>19</c> L624 冻结），所以只入队、不 await IO——
