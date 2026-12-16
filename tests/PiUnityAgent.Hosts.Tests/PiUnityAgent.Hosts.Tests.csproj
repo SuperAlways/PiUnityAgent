@@ -23,6 +23,7 @@
     <ProjectReference Include="..\..\src\PiUnityAgent.Hosts.Net8\PiUnityAgent.Hosts.Net8.csproj" />
     <ProjectReference Include="..\..\src\PiUnityAgent.Ai\PiUnityAgent.Ai.csproj" />
     <ProjectReference Include="..\..\src\PiUnityAgent.Runtime\PiUnityAgent.Runtime.csproj" />
+    <ProjectReference Include="..\..\samples\PiUnityAgent.Samples.csproj" />
     <ProjectReference Include="..\..\third_party\UnityLlmTransport\src\UnityLlmTransport.Abstractions\UnityLlmTransport.Abstractions.csproj" />
     <ProjectReference Include="..\..\third_party\UnityLlmTransport\src\UnityLlmTransport.HttpClient\UnityLlmTransport.HttpClient.csproj" />
   </ItemGroup>
