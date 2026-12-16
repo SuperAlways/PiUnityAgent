@@ -32,29 +32,84 @@
      `UnityWebRequestSession`、`StreamingDownloadHandler`、`AcceptAllCertificateHandler`、`UnityWebRequestTransportOptions`。
 
    建议放 `Assets/PiUnityAgent/UnityLlmTransport/Runtime/`（两个目录的 `.cs` 放同一程序集或同一 `Assets/` 都可）。
+   注意这些源码**不是自包含的**，还依赖（清单与取法见第 4 步）：
+   - `UnityLlmTransport.Abstractions` 的契约类型（`IStreamingHttpTransport`、`ITransportSession`、`TransportRequest`、
+     `TransportOptions`、`TransportHeaders`、`TransportException`、`TransportCapabilities` 等）；
+   - `UnityLlmTransport.UnityWebRequest.Core` 的 `UwrRequestPlanner` / `UwrRequestPlan` / `ChunkQueue` /
+     `ChunkQueueReadStream` / `UwrResponseSnapshot` / `UwrCompletion` / `UwrResponseClassifier` /
+     `IStreamingDownloadHandler` 等（`UnityWebRequestTransport` 与 `UnityCoroutineHost` 直接调用它们）；
+   - `IsExternalInit` 垫片（见第 3 步：`UnityWebRequestTransportOptions` 与 `UnityWebRequestTransport` 内的
+     `BuiltRequest` 用了 `record` / `init`）。
 2. **复制胶水**：把本目录的 `PiUnityHostBehaviour.cs` 复制到 `Assets/PiUnityAgent/`（与上一步的源码一起由
    Unity 内置编译器按 C# 9 编译）。
-3. **引用 dotnet 构建产出的程序集**：在仓库根执行 `dotnet build`（Debug 或 Release 均可），把下面四个 DLL
-   复制到 `Assets/Plugins/PiUnityAgent/`（或在 Inspector 里让对应 asmdef 引用它们）；
-   Project Settings → Player → Api Compatibility Level 选 **.NET Standard 2.1**：
+3. **补 `IsExternalInit` 垫片**（`record` / `init` 需要）：Unity 2022.3 的 netstandard2.1 参考程序集不含
+   `System.Runtime.CompilerServices.IsExternalInit`，而 `UnityLlmTransport.UnityWebRequest.Core.dll` 里的同名类型是
+   `internal`、不对外导出，因此第 1 步源码在 Unity 侧编译会报 `CS0518: Predefined type 'System.Runtime.CompilerServices.IsExternalInit' is not defined`。
+   在与第 1 步源码同一编译程序集里加一个 stub（每个含 `record` / `init` 的 asmdef 一份）：
+
+   ```csharp
+   // Assets/PiUnityAgent/IsExternalInit.cs
+   namespace System.Runtime.CompilerServices
+   {
+       internal static class IsExternalInit { }
+   }
+   ```
+
+   若第 4 步走方案 B（把 Core 源码连同其 `Internal/IsExternalInit.cs` 放进同一 Unity 程序集），
+   Core 源码已提供 `internal static class IsExternalInit`，此时**不要**再重复添加（重复定义会报 CS0101）。
+4. **放入 dotnet 构建产出的程序集/源码**：在仓库根执行 `dotnet build`（Debug 或 Release 均可；下文 `<配置>` 即
+   `Debug` / `Release`），设置 Project Settings → Player → Api Compatibility Level 为 **.NET Standard 2.1**，
+   把下列 DLL 复制到 `Assets/Plugins/PiUnityAgent/`（或在 Inspector 里让对应 asmdef 引用它们）：
+
+   **(a) PiUnityAgent 四个程序集（`netstandard2.1`，不引用 `UnityEngine`；`PiUnityAgent.Hosts.dll` 提供纯 C# 宿主件）**
+
    - `src/PiUnityAgent.Ai/bin/<配置>/netstandard2.1/PiUnityAgent.Ai.dll`
    - `src/PiUnityAgent.Core/bin/<配置>/netstandard2.1/PiUnityAgent.Core.dll`
    - `src/PiUnityAgent.Runtime/bin/<配置>/netstandard2.1/PiUnityAgent.Runtime.dll`
    - `src/PiUnityAgent.Hosts/bin/<配置>/netstandard2.1/PiUnityAgent.Hosts.dll`
+     （内含 `UnityHost` / `HostCore` / `RootedFileStore` / `QueueMainThread` / `DelegateSnapshotSource` /
+     `FetchLlmTransport` / `TransportFetch`）
 
-   其中 `PiUnityAgent.Hosts.dll` 提供纯 C# 宿主件：`UnityHost` / `HostCore` / `RootedFileStore` / `QueueMainThread` /
-   `DelegateSnapshotSource` / `FetchLlmTransport` / `TransportFetch`（四个 `PiUnityAgent.*.dll` 都是
-   `netstandard2.1`、不引用 `UnityEngine`）。同时要带上传递依赖，否则编译或运行会报找不到程序集：
-   - `UnityLlmTransport.Abstractions.dll`（`third_party/UnityLlmTransport/src/UnityLlmTransport.Abstractions/bin/<配置>/netstandard2.1/`；
-     `Hosts.dll` 与第 1 步的 UWR 源码共用这一份契约类型 `IStreamingHttpTransport` 等）；
-   - `PiUnityAgent.Ai.dll` 的 NuGet 依赖 `System.Text.Json`（8.0.5）与 `System.Threading.Channels`（8.0.0）
-     及其传递程序集（取各自包内 `lib/netstandard2.0` 下的 DLL，与 Unity 自带程序集冲突时以兼容版本为准）。
-4. **挂组件**：在启动场景的常驻对象上挂 `PiUnityHostBehaviour`（`AddComponent<PiUnityHostBehaviour>()` 或
+   引用闭包：`Hosts` → `Ai` / `Core` / `Runtime` / `UnityLlmTransport.Abstractions`；`Runtime` → `Ai` / `Core`；
+   `Core` → `Ai`。因此四个 `PiUnityAgent.*.dll` 必须一起放，且还需下面的 UWR 依赖与 NuGet 依赖。
+
+   **(b) UWR 传输依赖（二选一，供第 1 步源码 + `PiUnityAgent.Hosts.dll` 共用）**
+
+   - 方案 A（推荐，直接引用 DLL）：
+     - `third_party/UnityLlmTransport/src/UnityLlmTransport.Abstractions/bin/<配置>/netstandard2.1/UnityLlmTransport.Abstractions.dll`
+     - `third_party/UnityLlmTransport/src/UnityLlmTransport.UnityWebRequest.Core/bin/<配置>/netstandard2.1/UnityLlmTransport.UnityWebRequest.Core.dll`
+       （提供第 1 步源码所需的 `UwrRequestPlanner` / `ChunkQueue` / `UwrResponseSnapshot` / `IStreamingDownloadHandler` 等；
+       `PiUnityHostBehaviour.cs` 编译时也经 `IStreamingHttpTransport` 用到 Abstractions）
+   - 方案 B（Core 用源码）：把 `third_party/UnityLlmTransport/src/UnityLlmTransport.UnityWebRequest.Core/` 下的 `*.cs`
+     （含 `Internal/IsExternalInit.cs`）复制进 Unity 工程、与第 1 步 UWR 源码放在**同一程序集**编译；
+     `UnityLlmTransport.Abstractions.dll` 仍按方案 A 引用（或把 Abstractions 源码一并放入同一程序集）。
+     走方案 B 时第 3 步的 `IsExternalInit` stub 由 Core 源码提供，不用重复加。
+
+   无论 A/B，`UnityLlmTransport.Abstractions` 与 `UnityLlmTransport.UnityWebRequest.Core` 的版本必须与
+   `third_party/UnityLlmTransport` 同一次 `dotnet build` 产出，不能混用其它版本的 DLL。
+
+   **(c) `PiUnityAgent.Ai.dll` 的 NuGet 传递依赖**
+
+   - `System.Text.Json`（8.0.5）与 `System.Threading.Channels`（8.0.0），以及它们按 `lib/netstandard2.0` 带出的
+     传递程序集（如 `System.Text.Encodings.Web`、`Microsoft.Bcl.AsyncInterfaces` 等；Unity 已自带的程序集不必重复放，
+     冲突时以能通过编译/运行加载的兼容版本为准）。
+
+   **依赖清单一览**
+
+   | 依赖 | 取法 | 谁需要 |
+   |---|---|---|
+   | `PiUnityAgent.Ai.dll` / `PiUnityAgent.Core.dll` / `PiUnityAgent.Runtime.dll` / `PiUnityAgent.Hosts.dll` | `dotnet build` 后 `src/<项目>/bin/<配置>/netstandard2.1/` | 胶水 `PiUnityHostBehaviour` 与 `SessionHost` |
+   | `UnityLlmTransport.Abstractions.dll` | `third_party/UnityLlmTransport/src/UnityLlmTransport.Abstractions/bin/<配置>/netstandard2.1/` | `PiUnityAgent.Hosts.dll` 与第 1 步 UWR 源码 |
+   | `UnityLlmTransport.UnityWebRequest.Core.dll`（或 Core 源码） | `third_party/UnityLlmTransport/src/UnityLlmTransport.UnityWebRequest.Core/bin/<配置>/netstandard2.1/`（或该目录 `*.cs`） | 第 1 步 UWR 源码（`UnityCoroutineHost` / `UnityWebRequestTransport`） |
+   | `IsExternalInit` stub | 第 3 步自建，或随 Core 源码的 `Internal/IsExternalInit.cs` | 第 1 步源码里的 `record` / `init` |
+   | `System.Text.Json` / `System.Threading.Channels` 及传递依赖 | NuGet 包 `lib/netstandard2.0` | `PiUnityAgent.Ai.dll` |
+
+5. **挂组件**：在启动场景的常驻对象上挂 `PiUnityHostBehaviour`（`AddComponent<PiUnityHostBehaviour>()` 或
    直接把 `PiUnityHostBehaviour.cs` 拖到场景对象；`[DisallowMultipleComponent]` 每对象至多一个）。
    `Awake` 会 `DontDestroyOnLoad` 并构造好 `Host`；`_rootFolder` 可在 Inspector 修改，存档根为
    `Application.persistentDataPath/<_rootFolder>`（默认 `Application.persistentDataPath/PiUnityAgent`），
    会话文件落在其下 `World_<worldId>/sessions/<key>.jsonl`。
-5. **建会话并驱动**：在组件 `Awake` 之后创建 `SessionHost`，帧泵随构造注册到 `behaviour.Host`，`Update()` 每帧
+6. **建会话并驱动**：在组件 `Awake` 之后创建 `SessionHost`，帧泵随构造注册到 `behaviour.Host`，`Update()` 每帧
    `Host.Pump()` 自动驱动：
 
    ```csharp

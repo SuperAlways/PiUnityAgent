@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using PiUnityAgent.Ai.Types;
@@ -20,6 +21,9 @@ namespace PiUnityAgent.Hosts.Tests;
 public class HostCoreTests
 {
     private static readonly CancellationToken Ct = CancellationToken.None;
+
+    private static readonly Regex FileScopedNamespacePattern =
+        new Regex(@"^\s*namespace\s+[^;{]+;\s*$", RegexOptions.CultureInvariant);
 
     [Fact]
     public async Task T8_HostCore_composes_four_capabilities_and_reads_world_generation()
@@ -309,10 +313,10 @@ public class HostCoreTests
         Assert.DoesNotContain("required ", glue, StringComparison.Ordinal);
         foreach (var line in glue.Split('\n'))
         {
-            var trimmed = line.Trim();
+            var code = StripLineComment(line);
             Assert.False(
-                trimmed.StartsWith("namespace ", StringComparison.Ordinal) && trimmed.EndsWith(";", StringComparison.Ordinal),
-                "胶水不得使用文件作用域命名空间：" + trimmed);
+                FileScopedNamespacePattern.IsMatch(code),
+                "胶水不得使用文件作用域命名空间：" + line.Trim());
         }
 
         // README：接入步骤所需的关键类型与程序集名
@@ -322,6 +326,8 @@ public class HostCoreTests
         Assert.Contains("PiUnityAgent.Hosts.dll", readme, StringComparison.Ordinal);
         Assert.Contains("SessionHost", readme, StringComparison.Ordinal);
         Assert.Contains("MonoBehaviour", readme, StringComparison.Ordinal);
+        Assert.Contains("UnityLlmTransport.UnityWebRequest.Core", readme, StringComparison.Ordinal);
+        Assert.Contains("IsExternalInit", readme, StringComparison.Ordinal);
 
         // 目录只放源文件与说明：不得出现 .csproj 等构建文件
         var entries = Directory.EnumerateFileSystemEntries(glueDir, "*", SearchOption.AllDirectories).ToArray();
@@ -334,6 +340,12 @@ public class HostCoreTests
                     || string.Equals(extension, ".md", StringComparison.OrdinalIgnoreCase),
                 "Hosts.Unity 目录只允许 .cs / .md 文件，发现：" + entry);
         }
+    }
+
+    private static string StripLineComment(string line)
+    {
+        var index = line.IndexOf("//", StringComparison.Ordinal);
+        return index >= 0 ? line.Substring(0, index) : line;
     }
 
     private static IEnumerable<string> EnumerateRepoCsprojFiles(string repoRoot)
