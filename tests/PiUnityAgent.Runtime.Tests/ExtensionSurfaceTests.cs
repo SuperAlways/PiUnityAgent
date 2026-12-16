@@ -573,6 +573,41 @@ public sealed class ExtensionRegistrySurfaceTests
         Assert.Equal("dispose boom", thrown.Message);
         Assert.Equal(1, c.DisposeCalls);     // 前面的扩展照常被调
     }
+
+    [Fact]
+    public async Task Failed_registration_rolls_back_conflict_diagnostics()
+    {
+        using var rig = new ExtensionTestRig();
+        rig.Register(new RecordingExtension((host, _) =>
+        {
+            host.RegisterCommand(new CommandDefinition { Name = "dup", Handler = (_, _, _) => Task.CompletedTask });
+            host.RegisterPromptTemplate(new StubTemplate("dup-tpl"));
+            return Task.CompletedTask;
+        }));
+        var cat0 = await rig.Context.GetCatalogAsync(CancellationToken.None);
+        Assert.Empty(cat0.Diagnostics);
+
+        // 失败扩展：重名命令 / 模板与虚拟模型撞物理名各记一条冲突诊断，然后初始化失败。
+        var failing = new RecordingExtension((host, _) =>
+        {
+            host.RegisterCommand(new CommandDefinition { Name = "dup", Handler = (_, _, _) => Task.CompletedTask });
+            host.RegisterPromptTemplate(new StubTemplate("dup-tpl"));
+            host.RegisterModelRouter(StubVirtualModel.Make(provider: Faux.DefaultProvider, id: Faux.DefaultModelId, name: "撞名"));
+            throw new InvalidOperationException("boom");
+        });
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() => rig.Registry.RegisterAsync(failing, CancellationToken.None));
+        Assert.Equal("boom", ex.Message);
+
+        var cat1 = await rig.Context.GetCatalogAsync(CancellationToken.None);
+        Assert.DoesNotContain(cat1.Diagnostics, d => d.Message == "命令重名已忽略：dup（先注册者胜）");
+        Assert.DoesNotContain(cat1.Diagnostics, d => d.Message == "提示词模板重名已忽略：dup-tpl（先注册者胜）");
+        Assert.DoesNotContain(cat1.Diagnostics, d => d.Message == "虚拟模型与物理模型重名已忽略：" + Faux.DefaultProvider + "/" + Faux.DefaultModelId);
+        Assert.Empty(cat1.Diagnostics);
+        Assert.Equal(1, cat1.Commands.Count(c => c.Name == "dup"));
+        Assert.Single(cat1.Prompts, p => p.Name == "dup-tpl");
+        Assert.Single(cat1.Extensions, e => e.Name == nameof(RecordingExtension));
+    }
 }
 
 public sealed class ExtensionChainRunnerTests
@@ -1271,5 +1306,144 @@ public sealed class SessionExtensionWiringTests
         await Assert.ThrowsAsync<ObjectDisposedException>(() => session.RegisterExtensionAsync(new RecordingExtension(), CancellationToken.None));
         Assert.Throws<ObjectDisposedException>(() => session.HasExtensionHandlers(AgentSessionEventKind.ToolEnded));
         await Assert.ThrowsAsync<ObjectDisposedException>(() => session.ReloadAsync(ReloadScope.Resources, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task Factory_failure_cleanup_survives_extension_dispose_exception_and_keeps_original_error()
+    {
+        var faux = new FauxProvider();
+        await using var host = new SessionHost(new TestHost(), new PiSettings(), "w1", null, TestModelRuntime.ForFaux(faux));
+        var a = new RecordingExtension(onDispose: () => throw new InvalidOperationException("dispose boom"));
+        var b = new RecordingExtension((_, _) => throw new InvalidOperationException("init boom"));
+
+        var thrown = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            host.GetOrCreateSessionAsync("k", Options(new IExtension[] { a, b }), default));
+
+        Assert.Equal("init boom", thrown.Message);    // 原始装配异常优先，不被 A 的 dispose 异常顶替
+        Assert.Equal(1, a.DisposeCalls);
+        Assert.Equal(0, host.LiveCount);              // 工厂照常把其余部件拆完
+        Assert.NotNull(await host.GetOrCreateSessionAsync("k", Options(), default));
+        Assert.Equal(1, host.LiveCount);
+    }
+}
+
+public sealed class ReentrantRegistrationTests
+{
+    private const string Expected = "不能在 run 内注册扩展（门在 run 手里，等门会自锁）";
+
+    private static async Task SeedAsync(ExtensionTestRig rig)
+    {
+        await rig.Facts.AppendAsync(new MessageEntry { Message = new UserMessage { Content = MessageContent.From(new string('a', 40)), Timestamp = 1 } }, CancellationToken.None);
+        await rig.Facts.AppendAsync(new MessageEntry { Message = Faux.AssistantMessage(new string('b', 40)) }, CancellationToken.None);
+        await rig.Facts.AppendAsync(new MessageEntry { Message = new UserMessage { Content = MessageContent.From(new string('c', 40)), Timestamp = 3 } }, CancellationToken.None);
+        await rig.Facts.AppendAsync(new MessageEntry { Message = Faux.AssistantMessage(new string('d', 40)) }, CancellationToken.None);
+    }
+
+    private static async ValueTask<CompactDecision> RegisterInsideCompactThenApproveAsync(ExtensionTestRig rig, Action<Exception> capture)
+    {
+        try
+        {
+            await rig.Registry.RegisterAsync(new RecordingExtension(), CancellationToken.None)
+                .WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            capture(ex);
+        }
+
+        return CompactDecision.Approve();
+    }
+
+    private static async ValueTask<NavigateDecision> RegisterInsideNavigateThenApproveAsync(ExtensionTestRig rig, Action<Exception> capture)
+    {
+        try
+        {
+            await rig.Registry.RegisterAsync(new RecordingExtension(), CancellationToken.None)
+                .WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            capture(ex);
+        }
+
+        return NavigateDecision.Approve();
+    }
+
+    [Fact]
+    public async Task OnBeforeCompact_callback_registering_extension_throws_InvalidOperationException_instead_of_deadlocking()
+    {
+        using var rig = new ExtensionTestRig();
+        await SeedAsync(rig);
+        rig.State.SetModel("faux-1", "faux", 128_000);
+        rig.Faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("摘要")) });
+        Exception? captured = null;
+        rig.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnBeforeCompact((_, _) => RegisterInsideCompactThenApproveAsync(rig, ex => captured = ex));
+            return Task.CompletedTask;
+        }));
+
+        var result = await rig.Loop.CompactAsync(CompactionMode.AfterRun, new CompactionParameters(TargetRatio: 0.0001f), CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+
+        var ex = Assert.IsType<InvalidOperationException>(captured);
+        Assert.Equal(Expected, ex.Message);
+        Assert.Equal(CompactionStatus.Completed, result.Status);
+        using (rig.Loop.RequireIdleLease()) { }     // 门已释放，后续操作仍可用
+    }
+
+    [Fact]
+    public async Task OnBeforeNavigate_callback_registering_extension_throws_instead_of_deadlocking()
+    {
+        using var rig = new ExtensionTestRig();
+        var u1 = await rig.Facts.AppendAsync(new MessageEntry { Message = new UserMessage { Content = MessageContent.From("喂"), Timestamp = 1 } }, CancellationToken.None);
+        await rig.Facts.AppendAsync(new MessageEntry { Message = Faux.AssistantMessage("嗯") }, CancellationToken.None);
+        Exception? captured = null;
+        rig.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnBeforeNavigate((_, _) => RegisterInsideNavigateThenApproveAsync(rig, ex => captured = ex));
+            return Task.CompletedTask;
+        }));
+
+        await rig.Loop.NavigateTreeAsync(u1.Id, new NavigateOptions(Summarize: false), CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(5));
+
+        var ex = Assert.IsType<InvalidOperationException>(captured);
+        Assert.Equal(Expected, ex.Message);
+        Assert.Equal(u1.Id, rig.Facts.Index.LeafId);
+        using (rig.Loop.RequireIdleLease()) { }     // 门已释放，后续操作仍可用
+    }
+
+    [Fact]
+    public async Task InitializeAsync_reentrant_register_throws_InvalidOperationException_instead_of_deadlocking()
+    {
+        using var rig = new ExtensionTestRig();
+        Exception? captured = null;
+        var a = new RecordingExtension(async (_, ct) =>
+        {
+            try
+            {
+                await rig.Registry.RegisterAsync(new RecordingExtension(), ct)
+                    .WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                captured = ex;
+            }
+        });
+
+        await rig.Registry.RegisterAsync(a, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+
+        var ex = Assert.IsType<InvalidOperationException>(captured);
+        Assert.Equal(Expected, ex.Message);
+        var catalog = await rig.Context.GetCatalogAsync(CancellationToken.None);
+        var info = Assert.Single(catalog.Extensions);
+        Assert.Equal(nameof(RecordingExtension), info.Name);
+        Assert.Equal(0, a.DisposeCalls);
+
+        // 深度已还原：之后正常注册仍可用（否则入口守卫会误拦）
+        await rig.Registry.RegisterAsync(new RecordingExtension(), CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(2, (await rig.Context.GetCatalogAsync(CancellationToken.None)).Extensions.Count);
+        using (rig.Loop.RequireIdleLease()) { }
     }
 }

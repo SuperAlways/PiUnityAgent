@@ -125,52 +125,68 @@ internal sealed class ExtensionRegistry : IDisposable
         ct.ThrowIfCancellationRequested();
         ThrowIfDisposed();
 
+        // 重入守卫（D-353）：run / 压缩 / 导航 / 注册事务内的异步流里，会话门在调用方手里——等门（或等
+        // _registerGate）会自锁，当场抛。放在等 _registerGate 之前，InitializeAsync 里的嵌套 RegisterAsync 也被拦下。
+        if (_loop.IsGateReentrant)
+            throw new InvalidOperationException("不能在 run 内注册扩展（门在 run 手里，等门会自锁）");
+
         await _registerGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             using (await _loop.WaitRegistrationLeaseAsync(ct).ConfigureAwait(false))
             {
-                var record = new ExtensionRecord(extension);
-                var window = new ExtensionHost(this, record);
+                // 注册事务自身也计入持门深度（D-353）：必须放在 WaitRegistrationLeaseAsync 之后（那一步保留
+                // _runDepth > 0 的 run 内检查）；与 finally 的 −1 成对，覆盖整个 InitializeAsync / 回滚 / 释放。
+                _loop.EnterGateDepth();
                 try
                 {
+                    var record = new ExtensionRecord(extension);
+                    lock (_lock) record.DiagnosticBase = _conflictDiagnostics.Count;
+                    var window = new ExtensionHost(this, record);
                     try
                     {
-                        await extension.InitializeAsync(window, ct).ConfigureAwait(false);
+                        try
+                        {
+                            await extension.InitializeAsync(window, ct).ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            window.Close();
+                            Rollback(record);
+                            BestEffortDispose(extension);
+                            throw;
+                        }
+
+                        window.Close();
+
+                        bool disposed;
+                        lock (_lock)
+                        {
+                            disposed = _disposed;
+                            if (!disposed)
+                            {
+                                record.Undo.Clear();
+                                _records.Add(record);
+                            }
+                        }
+
+                        if (disposed)
+                        {
+                            Rollback(record);
+                            BestEffortDispose(extension);
+                            throw new ObjectDisposedException(nameof(ExtensionRegistry));
+                        }
+
+                        _context.InvalidateCatalog();
                     }
-                    catch
+                    finally
                     {
                         window.Close();
-                        Rollback(record);
-                        BestEffortDispose(extension);
-                        throw;
                     }
-
-                    window.Close();
-
-                    bool disposed;
-                    lock (_lock)
-                    {
-                        disposed = _disposed;
-                        if (!disposed)
-                        {
-                            record.Undo.Clear();
-                            _records.Add(record);
-                        }
-                    }
-
-                    if (disposed)
-                    {
-                        Rollback(record);
-                        BestEffortDispose(extension);
-                        throw new ObjectDisposedException(nameof(ExtensionRegistry));
-                    }
-
-                    _context.InvalidateCatalog();
                 }
                 finally
                 {
-                    window.Close();
+                    _loop.ExitGateDepth();
                 }
             }
         }
@@ -181,14 +197,26 @@ internal sealed class ExtensionRegistry : IDisposable
     }
 
     /// <summary>逆序执行并清空一条记录的撤销闭包（锁内取快照并清空，锁外执行；每条异常吞掉）。</summary>
+    /// <remarks>同时把本次注册期间记下的冲突诊断（重名命令 / 模板、虚拟模型撞物理名）截断回
+    /// <see cref="ExtensionRecord.DiagnosticBase"/>（D-355）：失败扩展的诊断不残留进目录。</remarks>
     private void Rollback(ExtensionRecord record)
     {
         List<Action> undo;
+        bool diagnosticsTrimmed = false;
         lock (_lock)
         {
             undo = new List<Action>(record.Undo);
             record.Undo.Clear();
+
+            if (_conflictDiagnostics.Count > record.DiagnosticBase)
+            {
+                _conflictDiagnostics.RemoveRange(record.DiagnosticBase, _conflictDiagnostics.Count - record.DiagnosticBase);
+                diagnosticsTrimmed = true;
+            }
         }
+
+        // 冲突路径当时已 InvalidateCatalog；若注册期间目录被重新读过，这里再失效一次保证下次读不到残留诊断。
+        if (diagnosticsTrimmed) _context.InvalidateCatalog();
 
         for (var i = undo.Count - 1; i >= 0; i--)
         {
@@ -1006,6 +1034,9 @@ internal sealed class ExtensionRecord
 
     /// <summary>已注册且当前生效的工具数（由注册表 <c>_lock</c> 护；目录 <c>ExtensionInfo.ToolCount</c> 用它）。</summary>
     internal int ToolCount { get; set; }
+
+    /// <summary>注册开始时 <c>_conflictDiagnostics</c> 的条数快照；失败回滚时截断回这里（由注册表 <c>_lock</c> 护，D-355）。</summary>
+    internal int DiagnosticBase { get; set; }
 
     /// <summary>撤销闭包（注册期/成功后的钩子注册都会追加；注册失败时逆序执行；由注册表 <c>_lock</c> 护）。</summary>
     internal List<Action> Undo { get; }

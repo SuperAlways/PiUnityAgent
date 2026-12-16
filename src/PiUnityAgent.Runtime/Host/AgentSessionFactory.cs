@@ -156,8 +156,19 @@ internal static class AgentSessionFactory
             // 先摘挂在别人身上的，再拆被挂的；分发器最后放（它是唯一"谁都不挂着"的共享件）。
             if (!handedOff)
             {
+                // 逐件 try/catch（D-354 / spec §0 关二 #10）：一个部件（典型是 ExtensionRegistry 里的扩展
+                // DisposeAsync）在收尾时抛不能挡住后面的部件，也不能顶替原始装配异常（如 InitializeAsync 的错）。
                 for (var i = created.Count - 1; i >= 0; i--)
-                    created[i].Dispose();
+                {
+                    try
+                    {
+                        created[i].Dispose();
+                    }
+                    catch
+                    {
+                        // 失败收尾 best-effort；原始装配异常优先。
+                    }
+                }
             }
         }
     }

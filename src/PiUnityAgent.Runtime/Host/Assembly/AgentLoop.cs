@@ -79,9 +79,14 @@ internal sealed class AgentLoop : IDisposable
     private RepeatGuard? _repeat;
     private volatile bool _closing;
 
-    /// <summary>本次 run 的嵌套深度（spec §4.13）：<see cref="RunCoreAsync"/> 入口 +1、外层 <c>finally</c> −1。</summary>
-    /// <remarks><see cref="AsyncLocal{T}"/>：只沿 run 的执行流（含 EmitAsync / Compactor 回调 / 轮次边界）可见，
-    /// 不回写调用方的上下文。</remarks>
+    /// <summary>当前异步流持有会话门（<see cref="_gate"/>）的深度；<c>&gt; 0</c> = 门在手里（spec §4.13；D-353）。</summary>
+    /// <remarks>
+    /// <para><b>四个入口各自在同一方法内成对 +1 / −1</b>（AsyncLocal 只向被 await 的调用传播，不向调用方回写）：
+    /// <see cref="RunCoreAsync"/>（入口 / 外层 finally）、<see cref="CompactAsync"/>（拿门后 / 放门 finally）、
+    /// <see cref="NavigateTreeAsync"/>（拿门后 / 放门 finally）、<see cref="ExtensionRegistry.RegisterAsync"/>（拿两道门后 / 释放前）。</para>
+    /// <para>判重入（等门会自锁）：<see cref="IsGateReentrant"/> 供扩展注册入口；本类的 <see cref="CompactAsync"/> /
+    /// <see cref="NavigateTreeAsync"/> / <see cref="WaitRegistrationLeaseAsync"/> 直接看它。</para>
+    /// </remarks>
     private readonly AsyncLocal<int> _runDepth = new AsyncLocal<int>();
 
     /// <summary>销毁状态：<c>0</c> = 未拆，<c>1</c> = 已拆（<see cref="Interlocked.Exchange"/> 原子置位，终审 Finding D）。</summary>
@@ -379,12 +384,17 @@ internal sealed class AgentLoop : IDisposable
             }
 
             _ = EnsureIdleSignal();
+
+            // 持门深度（D-353）：压缩期间 OnBeforeCompact 回调与 run 内同权——回调里重入注册 / 压缩 / 导航
+            // 会看到深度 > 0 当场抛，而不是等门自锁。与放门 finally 的 −1 成对（同一方法内）。
+            _runDepth.Value = _runDepth.Value + 1;
             try
             {
                 return await compactor.RunAsync(mode, p, reqCts.Token).ConfigureAwait(false);
             }
             finally
             {
+                _runDepth.Value = _runDepth.Value - 1;
                 _gate.Release();
                 SignalIdle();
             }
@@ -458,6 +468,10 @@ internal sealed class AgentLoop : IDisposable
             throw new InvalidOperationException("P5.6: 有 run 在运行，等它结束再导航（照 pi）");
 
         _ = EnsureIdleSignal();
+
+        // 持门深度（D-353）：导航期间 OnBeforeNavigate 回调与 run 内同权——回调里重入注册 / 压缩 / 导航
+        // 会看到深度 > 0 当场抛，而不是等门自锁。与放门 finally 的 −1 成对（同一方法内）。
+        _runDepth.Value = _runDepth.Value + 1;
         try
         {
             // ③ 局部捕获（Dispose 会把字段置 null；与 RunCoreAsync 同款）
@@ -624,6 +638,7 @@ internal sealed class AgentLoop : IDisposable
         }
         finally
         {
+            _runDepth.Value = _runDepth.Value - 1;
             _gate.Release();
             SignalIdle();
         }
@@ -1581,6 +1596,16 @@ internal sealed class AgentLoop : IDisposable
         var acquired = await _gate.WaitAsync(DefaultPolicy.AbortTimeout).ConfigureAwait(false);
         if (acquired) _gate.Release();
     }
+
+    /// <summary>当前异步流是否持有会话门（<c>_runDepth &gt; 0</c>）：run / 压缩 / 导航 / 注册事务内为 true（D-353）。</summary>
+    /// <remarks>供 <see cref="ExtensionRegistry.RegisterAsync"/> 入口判重入；写者是本类四个入口的成对 +1 / −1。</remarks>
+    internal bool IsGateReentrant => _runDepth.Value > 0;
+
+    /// <summary>进入持门范围（深度 +1）：在调用方同一方法内成对调用（AsyncLocal 才向被 await 的调用传播）。</summary>
+    internal void EnterGateDepth() => _runDepth.Value = _runDepth.Value + 1;
+
+    /// <summary>离开持门范围（深度 −1），与 <see cref="EnterGateDepth"/> 配对。</summary>
+    internal void ExitGateDepth() => _runDepth.Value = _runDepth.Value - 1;
 
     /// <summary>取注册租约：等 run 门，拿到后占住它直到 <see cref="IDisposable.Dispose"/>（幂等）。</summary>
     /// <param name="ct">取消：只取消等门（<see cref="_gate"/> 的 <c>WaitAsync</c>）。</param>
