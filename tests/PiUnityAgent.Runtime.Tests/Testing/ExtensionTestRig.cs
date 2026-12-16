@@ -67,7 +67,8 @@ internal sealed class ExtensionTestRig : IDisposable
         ISessionStore? store = null,
         Func<FauxProvider, IModelPort>? portFactory = null,
         Func<TimeSpan, CancellationToken, Task>? cacheWarmDelay = null,
-        Func<long>? cacheWarmNowTicks = null)
+        Func<long>? cacheWarmNowTicks = null,
+        bool loopUsesRuntime = false)
     {
         Faux = new FauxProvider();
         Facts = SessionFacts.Create(store, "w", "k", null);
@@ -77,14 +78,15 @@ internal sealed class ExtensionTestRig : IDisposable
         var guardList = guards ?? Array.Empty<IToolGuard>();
         Tools = new ToolRegistry(
             Array.Empty<ITool>(), tools ?? Array.Empty<ITool>(), Facts, State, Events, guardList, "k");
-        IModelPort inner = portFactory?.Invoke(Faux) ?? new FauxModelPort(Faux);
+        Runtime = withRuntime ? TestModelRuntime.ForFaux(Faux) : null;
+        IModelPort inner = portFactory?.Invoke(Faux)
+            ?? (loopUsesRuntime && Runtime is not null ? (IModelPort)Runtime : new FauxModelPort(Faux));
         IModelPort port = inner;
         if (record)
         {
             Recording = new RecordingModelPort(inner);
             port = Recording;
         }
-        Runtime = withRuntime ? TestModelRuntime.ForFaux(Faux) : null;
         Loop = new AgentLoop(
             Facts, Context, Tools, guardList,
             new AgentSessionOptions("k", systemPrompt, Array.Empty<ITool>()),

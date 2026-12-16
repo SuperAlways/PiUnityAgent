@@ -7,7 +7,11 @@ using System.Threading;
 using System.Threading.Tasks;
 using PiUnityAgent.Ai.Providers;
 using PiUnityAgent.Ai.Types;
+using PiUnityAgent.Core.Tools;
+using PiUnityAgent.Runtime.Contracts;
 using PiUnityAgent.Runtime.Entries;
+using PiUnityAgent.Runtime.Events;
+using PiUnityAgent.Runtime.Facts;
 using PiUnityAgent.Runtime.Host;
 using PiUnityAgent.Runtime.Host.Assembly;
 using PiUnityAgent.Runtime.Types;
@@ -483,6 +487,498 @@ public sealed class VirtualModelRoutingTests
         Assert.Equal("虚拟模型路由状态写入失败：IOException", ex.Message);
         Assert.IsType<IOException>(ex.InnerException);
         Assert.Empty(facts.Index.Path.OfType<CustomEntry>());
+    }
+
+    // —— Task 7：ModelController 虚拟选择口径 + Direct 路由 ——
+
+    private static AssistantMessage AssistantWithText(string text)
+        => new()
+        {
+            Content = new ContentBlock[] { new TextContent { Text = text } },
+            Api = "faux",
+            Provider = Faux.DefaultProvider,
+            Model = Faux.DefaultModelId,
+            Usage = new Usage(),
+            StopReason = StopReason.Stop,
+            Timestamp = 1,
+        };
+
+    /// <summary>四段可压缩历史（40 字符 × 4，与 <c>CompactionTests.SeedAsync</c> 同口径）。</summary>
+    private static async Task SeedConversationAsync(SessionFacts facts)
+    {
+        await facts.AppendAsync(new MessageEntry { Message = User(new string('a', 40)) }, CancellationToken.None);
+        await facts.AppendAsync(new MessageEntry { Message = AssistantWithText(new string('b', 40)) }, CancellationToken.None);
+        await facts.AppendAsync(new MessageEntry { Message = User(new string('c', 40)) }, CancellationToken.None);
+        await facts.AppendAsync(new MessageEntry { Message = AssistantWithText(new string('d', 40)) }, CancellationToken.None);
+    }
+
+    /// <summary>叉树：u1→a1→u2→a2，再从 u1 分出 u3→a3（当前 leaf = a3）。</summary>
+    private static async Task<(MessageEntry U1, MessageEntry A2)> SeedForkAsync(SessionFacts facts)
+    {
+        var u1 = (MessageEntry)await facts.AppendAsync(new MessageEntry { Message = User("u1") }, CancellationToken.None);
+        await facts.AppendAsync(new MessageEntry { Message = Assistant(Faux.DefaultProvider, Faux.DefaultModelId) }, CancellationToken.None);
+        await facts.AppendAsync(new MessageEntry { Message = User("u2") }, CancellationToken.None);
+        var a2 = (MessageEntry)await facts.AppendAsync(new MessageEntry { Message = Assistant(Faux.DefaultProvider, Faux.DefaultModelId) }, CancellationToken.None);
+        facts.Index.SetLeaf(u1.Id);
+        await facts.AppendAsync(new MessageEntry { Message = User("u3") }, CancellationToken.None);
+        await facts.AppendAsync(new MessageEntry { Message = Assistant(Faux.DefaultProvider, Faux.DefaultModelId) }, CancellationToken.None);
+        return (u1, a2);
+    }
+
+    /// <summary>卡住 run 的工具（同 <c>ModelControlTests.GateTool</c>）：<see cref="ExecuteAsync"/> 完成 started 后等 release。</summary>
+    private sealed class GateTool : ITool
+    {
+        private readonly TaskCompletionSource<bool> _started;
+        private readonly Task _release;
+
+        internal GateTool(TaskCompletionSource<bool> started, Task release)
+        {
+            _started = started;
+            _release = release;
+        }
+
+        public string Name => "gate";
+        public string Description => string.Empty;
+        public JsonObject Parameters { get; } = new JsonObject { ["type"] = "object" };
+        public SideEffectKind SideEffect => SideEffectKind.Idempotent;
+        public ToolExecutionMode ExecutionMode => ToolExecutionMode.Sequential;
+        public JsonNode? PrepareArguments(JsonObject raw) => null;
+
+        public async Task<AgentToolResult> ExecuteAsync(ToolInvocation invocation, IToolContext ctx, CancellationToken ct)
+        {
+            _started.TrySetResult(true);
+            await _release.ConfigureAwait(false);
+            return new AgentToolResult { Content = new ContentBlock[] { new TextContent { Text = "gate-done" } } };
+        }
+    }
+
+    private static void DrainAll(EventDispatcher events)
+    {
+        while (events.Drain(64) > 0) { }
+    }
+
+    [Fact]
+    public async Task T20_SetModel_virtual_selection_accepts_queues_and_rejects_by_scope_and_policy()
+    {
+        var virtualRef = new ModelRef("faux", "auto");
+
+        // (1) 空闲：AppliedNow、按虚拟 ThinkingLevels clamp、Status 写选择与 def 窗口、写虚拟 model_change、不调 Route。
+        {
+            var faux = new FauxProvider();
+            var runtime = TestModelRuntime.ForFaux(faux);
+            var routeCalls = 0;
+            var def = Def(provider: "faux", id: "auto", route: (_, _) =>
+            {
+                routeCalls++;
+                return Task.FromResult(new ModelRoute(new ModelRef(Faux.DefaultProvider, Faux.DefaultModelId), ThinkingLevel.Low));
+            });
+            Assert.True(runtime.AddVirtualModel(def));
+            var (loop, _, events, facts) = TestLoop.Create(models: runtime);
+
+            var seen = new List<AgentSessionEvent>();
+            using var sub = events.Subscribe(seen.Add, null);
+            var outcome = loop.SetModel(virtualRef);
+            Assert.Equal(ModelChangeStatus.AppliedNow, outcome.Status);
+            Assert.Null(outcome.From);
+            Assert.Equal(virtualRef, outcome.To);
+            Assert.Null(outcome.RejectReason);
+            Assert.Equal(ThinkingLevel.High, outcome.EffectiveThinkingLevel);   // 默认 Medium 向上 clamp 到 High
+            Assert.Equal("auto", loop.State.Status.ModelName);
+            Assert.Equal("faux", loop.State.Status.ProviderName);
+            Assert.Equal(1000, loop.State.Status.ContextWindow);
+            Assert.Equal(ThinkingLevel.High, loop.State.Status.ThinkingLevel);
+            var modelEntry = Assert.Single(facts.Index.Path.OfType<ModelChangeEntry>());
+            Assert.Equal("faux", modelEntry.Provider);
+            Assert.Equal("auto", modelEntry.ModelId);
+            Assert.Contains(facts.Index.Path.OfType<ThinkingLevelChangeEntry>(), e => e.ThinkingLevel == "high");
+            DrainAll(events);
+            var changed = Assert.Single(seen, e => e.Kind == AgentSessionEventKind.ModelChanged);
+            var payload = Assert.IsType<ModelChangedPayload>(changed.Payload);
+            Assert.Equal(virtualRef, payload.To);
+            Assert.Equal(ThinkingLevel.High, payload.EffectiveThinking);
+            Assert.Equal(0, routeCalls);   // SetModel 只落选择，不触发 Route
+        }
+
+        // (2) 运行中：Queued，下一轮边界应用后 Status 是虚拟选择。
+        {
+            var faux = new FauxProvider();
+            var runtime = TestModelRuntime.ForFaux(faux);
+            var routeCalls = 0;
+            var def = Def(provider: "faux", id: "auto", route: (_, _) =>
+            {
+                routeCalls++;
+                return Task.FromResult(new ModelRoute(new ModelRef(Faux.DefaultProvider, Faux.DefaultModelId), ThinkingLevel.Low));
+            });
+            Assert.True(runtime.AddVirtualModel(def));
+            var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var (loop, _, events, facts) = TestLoop.Create(
+                models: runtime,
+                tools: new ITool[] { new GateTool(started, release.Task) },
+                model: new ModelOptions { Default = new ModelRef(Faux.DefaultProvider, Faux.DefaultModelId) });
+            faux.SetResponses(new FauxResponseStep[]
+            {
+                new FauxResponseStep.Response(Faux.AssistantMessage(Faux.ToolCall("gate", new JsonObject(), "call-gate"), StopReason.ToolUse)),
+                new FauxResponseStep.Response(Faux.AssistantMessage("done")),
+            });
+
+            var seen = new List<AgentSessionEvent>();
+            using var sub = events.Subscribe(seen.Add, null);
+            var run = loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            var queued = loop.SetModel(virtualRef);
+            Assert.Equal(ModelChangeStatus.Queued, queued.Status);
+            Assert.Equal(virtualRef, queued.To);
+            Assert.Equal(ThinkingLevel.High, queued.EffectiveThinkingLevel);
+            Assert.Equal(0, routeCalls);
+
+            release.TrySetResult(true);
+            var result = await run.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal(RunStatus.Completed, result.Status);
+            DrainAll(events);
+
+            Assert.Equal("auto", loop.State.Status.ModelName);
+            Assert.Equal("faux", loop.State.Status.ProviderName);
+            Assert.Equal(1000, loop.State.Status.ContextWindow);
+            Assert.Equal(ThinkingLevel.High, loop.State.Status.ThinkingLevel);
+            var modelEntry = Assert.Single(facts.Index.Path.OfType<ModelChangeEntry>());
+            Assert.Equal("faux", modelEntry.Provider);
+            Assert.Equal("auto", modelEntry.ModelId);
+            var changed = Assert.Single(seen, e => e.Kind == AgentSessionEventKind.ModelChanged);
+            var payload = Assert.IsType<ModelChangedPayload>(changed.Payload);
+            Assert.Equal(virtualRef, payload.To);
+            Assert.Equal(ThinkingLevel.High, payload.EffectiveThinking);
+            Assert.Equal(0, routeCalls);
+        }
+
+        // (3) scope / ModelPolicy.Required 仍拒；未注册且非物理 → 原 RejectNotResolved 文案。
+        {
+            var faux = new FauxProvider();
+            var runtime = TestModelRuntime.ForFaux(faux);
+            Assert.True(runtime.AddVirtualModel(Def(provider: "faux", id: "auto")));
+            var (loop, _, _, _) = TestLoop.Create(models: runtime);
+
+            loop.SetModelScope(new[] { new ModelRef("other", "x") });
+            var outOfScope = loop.SetModel(virtualRef);
+            Assert.Equal(ModelChangeStatus.Rejected, outOfScope.Status);
+            Assert.Equal("model outside ModelScope", outOfScope.RejectReason);
+
+            var unknown = loop.SetModel(new ModelRef("faux", "nope"));
+            Assert.Equal(ModelChangeStatus.Rejected, unknown.Status);
+            Assert.Equal("model not found or no credentials", unknown.RejectReason);
+
+            var (policyLoop, _, _, _) = TestLoop.Create(
+                models: runtime,
+                model: new ModelOptions
+                {
+                    Policy = ModelPolicy.Required,
+                    Default = new ModelRef("other", "default"),
+                });
+            var locked = policyLoop.SetModel(virtualRef);
+            Assert.Equal(ModelChangeStatus.Rejected, locked.Status);
+            Assert.Equal("ModelPolicy.Required locks the provider", locked.RejectReason);
+        }
+    }
+
+    [Fact]
+    public void T30_Thinking_clamps_by_virtual_ThinkingLevels()
+    {
+        // ThinkingLevels = [Low, High]：SetModel 时默认 Medium 向上 clamp High；随后请求 Max 仍 clamp 回 High。
+        {
+            var faux = new FauxProvider();
+            var runtime = TestModelRuntime.ForFaux(faux);
+            Assert.True(runtime.AddVirtualModel(Def(provider: "faux", id: "auto")));
+            var (loop, _, _, facts) = TestLoop.Create(models: runtime);
+
+            var outcome = loop.SetModel(new ModelRef("faux", "auto"));
+            Assert.Equal(ModelChangeStatus.AppliedNow, outcome.Status);
+            Assert.Equal(ThinkingLevel.High, outcome.EffectiveThinkingLevel);
+            Assert.Equal(ThinkingLevel.High, loop.State.Status.ThinkingLevel);
+
+            var level = loop.SetThinkingLevel(ThinkingLevel.Max);
+            Assert.Equal(ThinkingLevel.High, level);
+            Assert.Equal(ThinkingLevel.High, loop.State.Status.ThinkingLevel);
+            var written = facts.Index.Path.OfType<ThinkingLevelChangeEntry>().ToArray();
+            Assert.Single(written);
+            Assert.Equal("high", written[0].ThinkingLevel);
+            Assert.DoesNotContain(written, e => e.ThinkingLevel == "max");
+        }
+
+        // ThinkingLevels == null：不约束，Max 保持 Max 并写 thinking_level_change("max")。
+        {
+            var faux = new FauxProvider();
+            var runtime = TestModelRuntime.ForFaux(faux);
+            Assert.True(runtime.AddVirtualModel(Def(provider: "faux", id: "auto") with { ThinkingLevels = null }));
+            var (loop, _, _, facts) = TestLoop.Create(models: runtime);
+
+            var outcome = loop.SetModel(new ModelRef("faux", "auto"));
+            Assert.Equal(ModelChangeStatus.AppliedNow, outcome.Status);
+            Assert.Equal(ThinkingLevel.Medium, outcome.EffectiveThinkingLevel);
+            Assert.Equal(ThinkingLevel.Medium, loop.State.Status.ThinkingLevel);
+
+            var level = loop.SetThinkingLevel(ThinkingLevel.Max);
+            Assert.Equal(ThinkingLevel.Max, level);
+            Assert.Equal(ThinkingLevel.Max, loop.State.Status.ThinkingLevel);
+            var written = facts.Index.Path.OfType<ThinkingLevelChangeEntry>().ToArray();
+            Assert.Single(written);
+            Assert.Equal("max", written[0].ThinkingLevel);
+        }
+    }
+
+    [Fact]
+    public async Task T25_Direct_routing_from_compaction()
+    {
+        var virtualRef = new ModelRef("faux", "auto");
+
+        // 虚拟选择：摘要请求走 Route(Direct)，不读不写 state，打到路由物理，ModelUsed 取路由物理 id。
+        {
+            var faux = new FauxProvider();
+            var runtime = TestModelRuntime.ForFaux(faux);
+            var requests = new List<ModelRouteRequest>();
+            var def = Def(provider: "faux", id: "auto", route: (req, _) =>
+            {
+                requests.Add(req);
+                var state = req.Reason == ModelRouteReason.User
+                    ? new JsonObject { ["turn"] = 1 }
+                    : new JsonObject { ["turn"] = 99 };
+                return Task.FromResult(new ModelRoute(new ModelRef(Faux.DefaultProvider, Faux.DefaultModelId), ThinkingLevel.Low, state));
+            });
+            Assert.True(runtime.AddVirtualModel(def));
+            var (loop, _, _, facts) = TestLoop.Create(models: runtime);
+            await SeedConversationAsync(facts);
+            Assert.Equal(ModelChangeStatus.AppliedNow, loop.SetModel(virtualRef).Status);
+
+            // 先模拟一次 User 路由（写出 virtual_model_state 条目），再压缩：Direct 不得再写 state。
+            var priorMessages = new Message[] { User("hi") };
+            await VirtualModelRouter.RouteAsync(
+                def, virtualRef, ThinkingLevel.High, ModelRouteReason.User,
+                priorMessages, null, null, null, runtime, facts, CancellationToken.None);
+            var stateBefore = facts.Index.Path.OfType<CustomEntry>().Count(e => e.CustomType == VirtualModelRouter.StateCustomType);
+            Assert.Equal(1, stateBefore);
+
+            Model? summaryModel = null;
+            faux.SetResponses(new FauxResponseStep[]
+            {
+                new FauxResponseStep.Factory((_, _, _, model) =>
+                {
+                    summaryModel = model;
+                    return Task.FromResult(Faux.AssistantMessage("前情提要摘要"));
+                }),
+            });
+
+            var result = await loop.CompactAsync(
+                CompactionMode.AfterRun, new CompactionParameters(TargetRatio: 0.0001f), CancellationToken.None)
+                .WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal(CompactionStatus.Completed, result.Status);
+            Assert.Equal(2, requests.Count);
+            Assert.Equal(ModelRouteReason.User, requests[0].Reason);
+            var direct = requests[1];
+            Assert.Equal(ModelRouteReason.Direct, direct.Reason);
+            Assert.Equal(virtualRef, direct.Selected);
+            Assert.Equal(ThinkingLevel.High, direct.ThinkingLevel);
+            Assert.Null(direct.State);
+            Assert.Null(direct.Previous);
+            Assert.Null(direct.Failed);
+            Assert.Equal(2, direct.Messages.Count);   // 被压的 u1 + a1
+
+            var stateAfter = facts.Index.Path.OfType<CustomEntry>().Count(e => e.CustomType == VirtualModelRouter.StateCustomType);
+            Assert.Equal(stateBefore, stateAfter);   // Direct 不写新 state
+
+            Assert.NotNull(summaryModel);
+            Assert.Equal(Faux.DefaultModelId, summaryModel!.Id);
+            Assert.Equal(Faux.DefaultProvider, summaryModel.Provider);
+            Assert.Equal(Faux.DefaultModelId, result.ModelUsed);
+            Assert.Equal(Faux.DefaultModelId, loop.Model.LastPhysicalModelId);
+        }
+
+        // 物理选择（注册了虚拟但未选中）：Route 计数 0，ModelUsed 仍是物理模型。
+        {
+            var faux = new FauxProvider();
+            var runtime = TestModelRuntime.ForFaux(faux);
+            var routeCalls = 0;
+            Assert.True(runtime.AddVirtualModel(Def(provider: "faux", id: "auto", route: (_, _) =>
+            {
+                routeCalls++;
+                return Task.FromResult(new ModelRoute(new ModelRef(Faux.DefaultProvider, Faux.DefaultModelId), ThinkingLevel.Low));
+            })));
+            var (loop, _, _, facts) = TestLoop.Create(models: runtime);
+            await SeedConversationAsync(facts);
+            Assert.Equal(ModelChangeStatus.AppliedNow, loop.SetModel(new ModelRef(Faux.DefaultProvider, Faux.DefaultModelId)).Status);
+
+            Model? summaryModel = null;
+            faux.SetResponses(new FauxResponseStep[]
+            {
+                new FauxResponseStep.Factory((_, _, _, model) =>
+                {
+                    summaryModel = model;
+                    return Task.FromResult(Faux.AssistantMessage("物理摘要"));
+                }),
+            });
+
+            var result = await loop.CompactAsync(
+                CompactionMode.AfterRun, new CompactionParameters(TargetRatio: 0.0001f), CancellationToken.None)
+                .WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal(CompactionStatus.Completed, result.Status);
+            Assert.Equal(0, routeCalls);
+            Assert.NotNull(summaryModel);
+            Assert.Equal(Faux.DefaultModelId, summaryModel!.Id);
+            Assert.Equal(Faux.DefaultModelId, result.ModelUsed);
+        }
+    }
+
+    [Fact]
+    public async Task T25b_Direct_routing_for_branch_summary()
+    {
+        var faux = new FauxProvider();
+        var runtime = TestModelRuntime.ForFaux(faux);
+        var virtualRef = new ModelRef("faux", "auto");
+        var requests = new List<ModelRouteRequest>();
+        var def = Def(provider: "faux", id: "auto", route: (req, _) =>
+        {
+            requests.Add(req);
+            return Task.FromResult(new ModelRoute(
+                new ModelRef(Faux.DefaultProvider, Faux.DefaultModelId), ThinkingLevel.Low,
+                new JsonObject { ["direct"] = true }));   // Direct 带新 state 也不写
+        });
+        Assert.True(runtime.AddVirtualModel(def));
+        var (loop, _, _, facts) = TestLoop.Create(models: runtime);
+        var (_, a2) = await SeedForkAsync(facts);
+        Assert.Equal(ModelChangeStatus.AppliedNow, loop.SetModel(virtualRef).Status);
+
+        Model? summaryModel = null;
+        faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Factory((_, _, _, model) =>
+            {
+                summaryModel = model;
+                return Task.FromResult(Faux.AssistantMessage("分支摘要"));
+            }),
+        });
+
+        await loop.NavigateTreeAsync(a2.Id, new NavigateOptions(Summarize: true), CancellationToken.None)
+            .WaitAsync(TimeSpan.FromSeconds(10));
+
+        var direct = Assert.Single(requests);
+        Assert.Equal(ModelRouteReason.Direct, direct.Reason);
+        Assert.Equal(virtualRef, direct.Selected);
+        Assert.Null(direct.State);
+        Assert.Null(direct.Previous);
+        Assert.Null(direct.Failed);
+        Assert.Equal(2, direct.Messages.Count);   // 被放弃分支的 u3 + a3（不含工具结果）
+
+        Assert.DoesNotContain(facts.Index.Path.OfType<CustomEntry>(), e => e.CustomType == VirtualModelRouter.StateCustomType);
+        Assert.NotNull(summaryModel);
+        Assert.Equal(Faux.DefaultModelId, summaryModel!.Id);
+        Assert.Equal(Faux.DefaultProvider, summaryModel.Provider);
+        var summary = Assert.IsType<BranchSummaryEntry>(facts.Index.Path[^1]);
+        Assert.Equal("分支摘要", summary.Summary);
+        Assert.Equal(summary.Id, facts.Index.LeafId);
+    }
+
+    [Fact]
+    public async Task T27_Direct_routing_failure_does_not_escape()
+    {
+        var virtualRef = new ModelRef("faux", "auto");
+
+        // 压缩：Direct 路由失败 → CompactionStatus.Failed（不抛）。
+        {
+            var faux = new FauxProvider();
+            var runtime = TestModelRuntime.ForFaux(faux);
+            var def = Def(provider: "faux", id: "auto", route: (req, _) =>
+            {
+                if (req.Reason == ModelRouteReason.Direct)
+                    throw new VirtualModelRouteException("虚拟模型路由失败：router down");
+                return Task.FromResult(new ModelRoute(new ModelRef(Faux.DefaultProvider, Faux.DefaultModelId), ThinkingLevel.Low));
+            });
+            Assert.True(runtime.AddVirtualModel(def));
+            var (loop, _, _, facts) = TestLoop.Create(models: runtime);
+            await SeedConversationAsync(facts);
+            Assert.Equal(ModelChangeStatus.AppliedNow, loop.SetModel(virtualRef).Status);
+
+            var result = await loop.CompactAsync(
+                CompactionMode.AfterRun, new CompactionParameters(TargetRatio: 0.0001f), CancellationToken.None)
+                .WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal(CompactionStatus.Failed, result.Status);
+            Assert.Null(result.SummaryEntryId);
+            Assert.Contains("虚拟模型路由失败", result.ErrorMessage);
+            Assert.DoesNotContain(facts.Index.Path, e => e is CompactionEntry);
+        }
+
+        // 分支摘要：Direct 路由失败 → GenerateAsync 返回 null 语义（不抛、不改 leaf、不写 branch_summary）。
+        {
+            var faux = new FauxProvider();
+            var runtime = TestModelRuntime.ForFaux(faux);
+            var def = Def(provider: "faux", id: "auto", route: (req, _) =>
+            {
+                if (req.Reason == ModelRouteReason.Direct)
+                    throw new VirtualModelRouteException("虚拟模型路由失败：router down");
+                return Task.FromResult(new ModelRoute(new ModelRef(Faux.DefaultProvider, Faux.DefaultModelId), ThinkingLevel.Low));
+            });
+            Assert.True(runtime.AddVirtualModel(def));
+            var (loop, _, _, facts) = TestLoop.Create(models: runtime);
+            var (_, a2) = await SeedForkAsync(facts);
+            Assert.Equal(ModelChangeStatus.AppliedNow, loop.SetModel(virtualRef).Status);
+            var leafBefore = facts.Index.LeafId;
+
+            await loop.NavigateTreeAsync(a2.Id, new NavigateOptions(Summarize: true), CancellationToken.None)
+                .WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal(leafBefore, facts.Index.LeafId);
+            Assert.DoesNotContain(facts.Index.Path, e => e is BranchSummaryEntry);
+        }
+    }
+
+    [Fact]
+    public async Task T28a_SetModel_virtual_persists_model_change_and_scan_restores_selection()
+    {
+        var faux = new FauxProvider();
+        var runtime = TestModelRuntime.ForFaux(faux);
+        var virtualRef = new ModelRef("faux", "auto");
+        var def = Def(provider: "faux", id: "auto");
+        Assert.True(runtime.AddVirtualModel(def));
+
+        var files = new MemoryFileStore();
+        var store = new JsonlSessionStore(files, "World_w1/sessions/k.jsonl");
+        var (loop, _, _, facts) = TestLoop.Create(store: store, models: runtime);
+        await facts.AppendAsync(new MessageEntry { Message = User("hi") }, CancellationToken.None);   // header 先落盘
+        Assert.Equal(ModelChangeStatus.AppliedNow, loop.SetModel(virtualRef).Status);
+        await facts.FlushAsync(CancellationToken.None);
+
+        // 同 store 读回：ScanState 带谓词识别虚拟 model_change。
+        var reopened = SessionFacts.Create(store, "w", "k", null);
+        reopened.LoadFrom(await store.ReadAllAsync(CancellationToken.None));
+        Projector.ScanState(reopened.Index.Path, ThinkingLevel.Medium, out var thinking, out var model,
+            r => VirtualModelRouter.IsRegisteredVirtual(runtime, r));
+        Assert.Equal(virtualRef, model);
+        Assert.Equal(ThinkingLevel.High, thinking);
+
+        // ModelController 构造走 ScanState 谓词 → TryGetVirtualSelection 命中；SyncResolved 不回写虚拟选择。
+        var events = new EventDispatcher("k");
+        var state = new SessionState("k", events);
+        var options = new AgentSessionOptions("k", "sys", Array.Empty<ITool>());
+        var controller = new ModelController(reopened, state, events, options, runtime);
+        Assert.True(controller.TryGetVirtualSelection(out var selected, out var defOut));
+        Assert.Equal(virtualRef, selected);
+        Assert.Same(def, defOut);
+        Assert.Null(controller.LastPhysicalModelId);
+
+        var physical = ((IModelPort)runtime).Resolve(new ModelRef(Faux.DefaultProvider, Faux.DefaultModelId))!;
+        controller.SyncResolved(physical);
+        Assert.Equal(Faux.DefaultModelId, controller.LastPhysicalModelId);
+        Assert.True(controller.TryGetVirtualSelection(out var stillSelected, out _));
+        Assert.Equal(virtualRef, stillSelected);
+        Assert.Null(controller.ResolveCurrentModel());
+
+        // 物理选择：SyncResolved 照旧回写 _current（TryGetVirtualSelection 为 false）。
+        var (physicalLoop, _, _, _) = TestLoop.Create(models: runtime);
+        Assert.Equal(ModelChangeStatus.AppliedNow, physicalLoop.SetModel(new ModelRef(Faux.DefaultProvider, Faux.DefaultModelId)).Status);
+        physicalLoop.Model.SyncResolved(physical);
+        Assert.False(physicalLoop.Model.TryGetVirtualSelection(out _, out _));
+        Assert.Equal(Faux.DefaultModelId, physicalLoop.Model.LastPhysicalModelId);
     }
 
     /// <summary>第 <paramref name="failOnCall"/> 次 <c>AppendAsync</c> 抛 <see cref="IOException"/> 的 store。</summary>

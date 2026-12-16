@@ -388,7 +388,7 @@ internal sealed class Compactor
                     plan.EntriesToCompact.Count,
                     CountKeptEntries(firstKeptEntryId),
                     sw.Elapsed,
-                    _modelController.ResolveCurrentModel()?.Id,
+                    _modelController.LastPhysicalModelId,
                     null);
             }
             catch (Exception ex)

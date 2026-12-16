@@ -188,9 +188,6 @@ internal sealed class BranchSummarizer
         if (entries is null) throw new ArgumentNullException(nameof(entries));
 
         ct.ThrowIfCancellationRequested();
-        var model = _modelController.ResolveCurrentModel();
-        var models = _models;
-        if (model is null || models is null) return null;
         if (entries.Count == 0) return null;
 
         var messages = DefaultCompactionStrategy.ProjectEntriesForSummary(entries, includeToolResults: false);
@@ -207,6 +204,12 @@ internal sealed class BranchSummarizer
 
         try
         {
+            // P5.9 Direct 路由（spec §4.7）：解析移进 try（VirtualModelRouteException 被既有 catch (Exception) 吞成 null）。
+            var resolved = await _modelController.ResolveDirectModelAsync(messages, ct).ConfigureAwait(false);
+            var model = resolved.Model;
+            var models = _models;
+            if (model is null || models is null) return null;
+
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             var transcript = new TranscriptContext
             {
@@ -222,7 +225,7 @@ internal sealed class BranchSummarizer
                 SessionId = _facts.SessionId,
                 CancellationToken = cts.Token,
             };
-            if (model.Reasoning) simple = simple with { Reasoning = _modelController.EffectiveThinking };
+            if (model.Reasoning) simple = simple with { Reasoning = resolved.Thinking };
 
             var final = await models.Stream(model, transcript, simple).WaitForDoneAsync().ConfigureAwait(false);
 

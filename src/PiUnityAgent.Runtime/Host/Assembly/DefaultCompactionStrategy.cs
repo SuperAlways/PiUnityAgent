@@ -193,11 +193,15 @@ internal sealed class DefaultCompactionStrategy : ICompactionStrategy
         if (plan is null) throw new ArgumentNullException(nameof(plan));
 
         ct.ThrowIfCancellationRequested();
-        var model = _modelController.ResolveCurrentModel();
+        var messages = ProjectEntriesForSummary(plan.EntriesToCompact, includeToolResults: true);
+
+        // P5.9 Direct 路由（spec §4.7 / §7.2-11）：虚拟选择 → Route(Reason=Direct, 不读不写 state)；
+        // 物理选择 → 与旧 ResolveCurrentModel 等价的路径。VirtualModelRouteException 由 Compactor 的 catch-all 收成 Failed。
+        var resolved = await _modelController.ResolveDirectModelAsync(messages, ct).ConfigureAwait(false);
+        var model = resolved.Model;
         var models = _models;
         if (model is null || models is null) throw new InvalidOperationException("no model available");
 
-        var messages = ProjectEntriesForSummary(plan.EntriesToCompact, includeToolResults: true);
         var serialized = SerializeConversation(messages);
         var promptText = BuildPrompt(serialized, FindPreviousSummary());
 
@@ -216,7 +220,7 @@ internal sealed class DefaultCompactionStrategy : ICompactionStrategy
             SessionId = _facts.SessionId,
             CancellationToken = ct,
         };
-        if (model.Reasoning) simple = simple with { Reasoning = _modelController.EffectiveThinking };
+        if (model.Reasoning) simple = simple with { Reasoning = resolved.Thinking };
 
         var final = await models.Stream(model, transcript, simple).WaitForDoneAsync().ConfigureAwait(false);
 

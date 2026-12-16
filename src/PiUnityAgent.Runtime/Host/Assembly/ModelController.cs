@@ -44,7 +44,11 @@ internal sealed class ModelController
     private readonly object _lock = new object();
 
     /// <summary>当前模型（分支最后一条 <c>model_change</c> / assistant 的物理模型；④ 解析成功后由 <see cref="SyncResolved"/> 回写）。</summary>
+    /// <remarks>P5.9 起它是<b>选择</b>：物理 ref 或已注册虚拟 ref；路由后的物理模型绝不回写这里（spec §4.7）。</remarks>
     private ModelRef? _current;
+
+    /// <summary>最近一次成功解析 / 路由到的物理模型 id（<see cref="LastPhysicalModelId"/> 的后备字段，锁内读写）。</summary>
+    private string? _lastPhysicalModelId;
 
     /// <summary>最近一次有效档位（初值 = 分支扫描结果 / <c>options.ThinkingLevel</c>）。</summary>
     private ThinkingLevel _thinking;
@@ -80,7 +84,8 @@ internal sealed class ModelController
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _models = models;
 
-        Projector.ScanState(facts.Index.Path, options.ThinkingLevel, out var thinking, out var model);
+        Projector.ScanState(facts.Index.Path, options.ThinkingLevel, out var thinking, out var model,
+            r => VirtualModelRouter.IsRegisteredVirtual(_models, r));
         _current = model;
         _thinking = thinking;
         _params = options.Model?.Params ?? new GenerationParams();
@@ -106,6 +111,82 @@ internal sealed class ModelController
         {
             lock (_lock) return _params;
         }
+    }
+
+    /// <summary>最近一次成功解析 / 路由到的物理模型 id（虚拟选择下用于 <c>CompactionResult.ModelUsed</c>；锁内读）。</summary>
+    internal string? LastPhysicalModelId
+    {
+        get
+        {
+            lock (_lock) return _lastPhysicalModelId;
+        }
+    }
+
+    /// <summary>当前选择若是已注册虚拟模型则返回它的 ref 与定义（锁内取 <c>_current</c>）；否则 <c>false</c>。</summary>
+    /// <param name="selection">选中的虚拟 ref（仅返回 <c>true</c> 时有效）。</param>
+    /// <param name="definition">选中的虚拟定义（仅返回 <c>true</c> 时有效）。</param>
+    /// <remarks>锁内调 <see cref="IVirtualModelPort.FindVirtualModel"/> 安全：<c>ModelRuntime</c> 的锁是另一把、不回调本类。</remarks>
+    internal bool TryGetVirtualSelection(out ModelRef selection, out VirtualModelDefinition definition)
+    {
+        lock (_lock)
+        {
+            if (_current is ModelRef current
+                && (_models as IVirtualModelPort)?.FindVirtualModel(current) is { } def)
+            {
+                selection = current;
+                definition = def;
+                return true;
+            }
+        }
+
+        selection = default;
+        definition = null!;
+        return false;
+    }
+
+    /// <summary>Direct 路由（压缩摘要 / 分支摘要，spec §4.7）：虚拟选择走 <see cref="ModelRouteReason.Direct"/>，物理选择等价旧 <see cref="ResolveCurrentModel"/>。</summary>
+    /// <param name="messages">摘要策略投影出的消息（原样进 <see cref="ModelRouteRequest.Messages"/>）。</param>
+    /// <param name="ct">取消：透传给 router。</param>
+    /// <returns>物理模型 + 档位（虚拟选择下是按物理模型 clamp 后的档位；物理选择下是当前有效档位）。</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="messages"/> 为 <c>null</c>。</exception>
+    /// <exception cref="VirtualModelRouteException">虚拟路由失败（原样上抛，由调用方收口成压缩失败 / 摘要 null）。</exception>
+    /// <remarks>
+    /// <para><b>Direct 不读不写 state</b>：<c>state: null</c>、<c>previous: null</c>、<c>failed: null</c>，且 <c>RouteAsync</c> 在
+    /// <c>Reason == Direct</c> 时不写 <c>virtual_model_state</c>。</para>
+    /// <para><b>物理选择不调 Route</b>：直接返回 <see cref="ResolveCurrentModel"/> 与 <see cref="EffectiveThinking"/>（与旧路径等价）。</para>
+    /// <para>虚拟选择成功时记 <c>_lastPhysicalModelId = routed.Physical.Id</c>（不再依赖 <c>ResolveCurrentModel()</c>）。</para>
+    /// </remarks>
+    internal async Task<DirectModelResolution> ResolveDirectModelAsync(IReadOnlyList<Message> messages, CancellationToken ct)
+    {
+        if (messages is null) throw new ArgumentNullException(nameof(messages));
+
+        if (TryGetVirtualSelection(out var selection, out var def))
+        {
+            var routed = await VirtualModelRouter.RouteAsync(
+                def,
+                selection,
+                EffectiveThinking,
+                ModelRouteReason.Direct,
+                messages,
+                previous: null,
+                state: null,
+                failed: null,
+                _models!,
+                _facts,
+                ct).ConfigureAwait(false);
+
+            lock (_lock) _lastPhysicalModelId = routed.Physical.Id;
+            return new DirectModelResolution(routed.Physical, routed.Thinking);
+        }
+
+        // 物理选择：与旧 ResolveCurrentModel 等价（不调 Route）；成功解析同样记最近物理模型 id（ModelUsed 不再为 null）。
+        var physical = ResolveCurrentModel();
+        if (physical is not null)
+        {
+            lock (_lock) _lastPhysicalModelId = physical.Id;
+        }
+
+        return new DirectModelResolution(physical, EffectiveThinking);
     }
 
     /// <summary>解析当前模型：锁内取 <c>_current ?? _options.Model?.Default</c>，再交给端口 <c>Resolve</c>（没有端口 → <c>null</c>）。</summary>
@@ -152,7 +233,7 @@ internal sealed class ModelController
     /// </remarks>
     internal ModelChangeOutcome SetModelNow(ModelRef model)
     {
-        var reason = ValidateSetModel(model, out var resolved, out var from, out var thinking);
+        var reason = ValidateSetModel(model, out var resolved, out var virtualDef, out var from, out var thinking);
         if (reason is not null)
             return new ModelChangeOutcome(ModelChangeStatus.Rejected, from, model, thinking, reason);
 
@@ -160,12 +241,22 @@ internal sealed class ModelController
         if (from == model)
             return new ModelChangeOutcome(ModelChangeStatus.AppliedNow, model, model, thinking, null);
 
-        var clamped = ModelMapping.Clamp(thinking, resolved!);
+        var clamped = virtualDef is not null
+            ? VirtualModelRouter.ClampSelectionThinking(thinking, virtualDef)
+            : ModelMapping.Clamp(thinking, resolved!);
 
         lock (_lock) _current = model;
 
         var entry = _facts.AppendSync(new ModelChangeEntry { Provider = model.Provider, ModelId = model.ModelId });
-        _state.SetModel(resolved!.Id, resolved.Provider, resolved.ContextWindow);
+        if (virtualDef is not null)
+        {
+            _state.SetModel(model.ModelId, model.Provider, virtualDef.ContextWindow ?? 0);
+        }
+        else
+        {
+            _state.SetModel(resolved!.Id, resolved.Provider, resolved.ContextWindow);
+            lock (_lock) _lastPhysicalModelId = resolved.Id;
+        }
 
         _events.Publish(AgentSessionEventKind.ModelChanged, new ModelChangedPayload
         {
@@ -192,14 +283,16 @@ internal sealed class ModelController
     /// <c>EffectiveThinkingLevel</c> 是「在目标模型下将会生效的档位」（<c>Clamp(_thinking, resolved)</c>）。</remarks>
     internal ModelChangeOutcome SetModelQueued(ModelRef model)
     {
-        var reason = ValidateSetModel(model, out var resolved, out var from, out var thinking);
+        var reason = ValidateSetModel(model, out var resolved, out var virtualDef, out var from, out var thinking);
         if (reason is not null)
             return new ModelChangeOutcome(ModelChangeStatus.Rejected, from, model, thinking, reason);
 
         if (from == model)
             return new ModelChangeOutcome(ModelChangeStatus.AppliedNow, model, model, thinking, null);
 
-        var clamped = ModelMapping.Clamp(thinking, resolved!);
+        var clamped = virtualDef is not null
+            ? VirtualModelRouter.ClampSelectionThinking(thinking, virtualDef)
+            : ModelMapping.Clamp(thinking, resolved!);
         lock (_lock) _pendingModel = model;
 
         return new ModelChangeOutcome(ModelChangeStatus.Queued, from, model, clamped, null);
@@ -213,7 +306,7 @@ internal sealed class ModelController
     {
         ThrowIfUndefined(level);
 
-        var effective = ModelMapping.Clamp(level, ResolveCurrent());
+        var effective = ClampForSelection(level);
         ThinkingLevel current;
         lock (_lock) current = _thinking;
         if (effective == current) return effective;
@@ -230,7 +323,7 @@ internal sealed class ModelController
     {
         ThrowIfUndefined(level);
 
-        var effective = ModelMapping.Clamp(level, ResolveCurrent());
+        var effective = ClampForSelection(level);
         lock (_lock) _pendingThinking = effective;
         return effective;
     }
@@ -287,8 +380,20 @@ internal sealed class ModelController
     {
         if (resolved is null) throw new ArgumentNullException(nameof(resolved));
 
-        lock (_lock) _current = new ModelRef(resolved.Provider, resolved.Id);
+        lock (_lock)
+        {
+            var selectionIsVirtual = _current is ModelRef cur
+                && (_models as IVirtualModelPort)?.FindVirtualModel(cur) is not null;
+            if (!selectionIsVirtual) _current = new ModelRef(resolved.Provider, resolved.Id);
+            _lastPhysicalModelId = resolved.Id;
+        }
     }
+
+    /// <summary>路由成功后把 <c>Status.ContextWindow</c> 换成路由物理窗口（Name / Provider 仍保持虚拟选择，spec §4.7）。</summary>
+    /// <param name="selection">当前选择（虚拟 ref；写 ModelName / ProviderName）。</param>
+    /// <param name="contextWindow">路由物理模型的上下文窗口。</param>
+    internal void SetRoutedContextWindow(ModelRef selection, int contextWindow)
+        => _state.SetModel(selection.ModelId, selection.Provider, contextWindow);
 
     /// <summary>边界应用：一次性摘走三槽，按 <b>model → thinking → params</b> 的顺序应用。</summary>
     /// <returns>这次是否有任何变化、应用到的模型（没换/没解析出 = <c>null</c>）、应用后的有效档位。</returns>
@@ -323,22 +428,25 @@ internal sealed class ModelController
         if (pendingModel is ModelRef model)
         {
             var resolved = _models?.Resolve(model);
-            if (resolved is null)
+            VirtualModelDefinition? virtualDef = null;
+            if (resolved is null) virtualDef = (_models as IVirtualModelPort)?.FindVirtualModel(model);
+
+            if (resolved is null && virtualDef is null)
             {
                 _facts.ReportDiagnostic("模型切换未能应用：" + model.ToDisplayString());
             }
             else
             {
-                await ApplyModelAsync(model, resolved).ConfigureAwait(false);
+                await ApplyModelAsync(model, resolved, virtualDef).ConfigureAwait(false);
                 changed = true;
-                appliedModel = resolved;
+                appliedModel = resolved;   // 虚拟选择：null（调用方据 selection 路由；Task 8）
             }
         }
 
         // ② thinking —— 若排队了以它为准，再按（可能已经换过的）当前模型 clamp。
         if (pendingThinking is ThinkingLevel level)
         {
-            var effective = ModelMapping.Clamp(level, ResolveCurrent());
+            var effective = ClampForSelection(level);
             if (effective != EffectiveThinking)
             {
                 await ApplyThinkingAsync(effective).ConfigureAwait(false);
@@ -418,7 +526,10 @@ internal sealed class ModelController
     }
 
     /// <summary>边界路径的模型应用：与 <c>SetModelNow</c> 同序，写 entry 走 <c>await AppendAsync(..., CancellationToken.None)</c>。</summary>
-    private async Task ApplyModelAsync(ModelRef model, Model resolved)
+    /// <param name="model">目标选择（物理或虚拟 ref）。</param>
+    /// <param name="resolved">物理模型；虚拟选择时为 <c>null</c>。</param>
+    /// <param name="def">虚拟定义；物理选择时为 <c>null</c>。</param>
+    private async Task ApplyModelAsync(ModelRef model, Model? resolved, VirtualModelDefinition? def)
     {
         ModelRef? from;
         ThinkingLevel thinking;
@@ -428,7 +539,9 @@ internal sealed class ModelController
             thinking = _thinking;
         }
 
-        var clamped = ModelMapping.Clamp(thinking, resolved);
+        var clamped = def is not null
+            ? VirtualModelRouter.ClampSelectionThinking(thinking, def)
+            : ModelMapping.Clamp(thinking, resolved!);
 
         lock (_lock) _current = model;
 
@@ -436,7 +549,15 @@ internal sealed class ModelController
             new ModelChangeEntry { Provider = model.Provider, ModelId = model.ModelId },
             CancellationToken.None).ConfigureAwait(false);
 
-        _state.SetModel(resolved.Id, resolved.Provider, resolved.ContextWindow);
+        if (def is not null)
+        {
+            _state.SetModel(model.ModelId, model.Provider, def.ContextWindow ?? 0);
+        }
+        else
+        {
+            _state.SetModel(resolved!.Id, resolved.Provider, resolved.ContextWindow);
+            lock (_lock) _lastPhysicalModelId = resolved.Id;
+        }
         _events.Publish(AgentSessionEventKind.ModelChanged, new ModelChangedPayload
         {
             From = from,
@@ -473,10 +594,18 @@ internal sealed class ModelController
     }
 
     /// <summary><c>SetModel*</c> 的三条校验（解析 → scope → Required 锁家）；通过返回 <c>null</c>。</summary>
-    /// <remarks>校验只读、无副作用——失败时槽、索引、状态、事件队列都原样。</remarks>
-    private string? ValidateSetModel(ModelRef model, out Model? resolved, out ModelRef? from, out ThinkingLevel thinking)
+    /// <remarks>
+    /// <para>校验只读、无副作用——失败时槽、索引、状态、事件队列都原样。</para>
+    /// <para>P5.9 起 <see cref="_models"/>.Resolve 为 <c>null</c> 时再查虚拟注册表：命中虚拟定义即合法选择（<paramref name="resolved"/> 为
+    /// <c>null</c>、<paramref name="virtualDef"/> 非 <c>null</c>）；两处都没有才是 <see cref="RejectNotResolved"/>。
+    /// scope 与 <c>ModelPolicy.Required</c> 对虚拟 ref 按 <see cref="ModelRef"/> / provider 同口径。</para>
+    /// </remarks>
+    private string? ValidateSetModel(
+        ModelRef model, out Model? resolved, out VirtualModelDefinition? virtualDef, out ModelRef? from, out ThinkingLevel thinking)
     {
         resolved = _models?.Resolve(model);
+        virtualDef = null;
+        if (resolved is null) virtualDef = (_models as IVirtualModelPort)?.FindVirtualModel(model);
 
         ModelRef[] scope;
         lock (_lock)
@@ -486,7 +615,7 @@ internal sealed class ModelController
             scope = _scope;
         }
 
-        if (resolved is null) return RejectNotResolved;
+        if (resolved is null && virtualDef is null) return RejectNotResolved;
         if (scope.Length > 0 && !scope.Contains(model)) return RejectOutsideScope;
 
         // 锁家 = mod 指定的默认 provider；没指定 Default 时以当前模型的 provider 为准（spec §7.6）。
@@ -494,6 +623,20 @@ internal sealed class ModelController
         if (_options.Model?.Policy == ModelPolicy.Required && model.Provider != lockProvider) return RejectLockedProvider;
 
         return null;
+    }
+
+    /// <summary>按当前选择 clamp 档位：虚拟选择按 <see cref="VirtualModelDefinition.ThinkingLevels"/>；物理选择按当前物理模型能力。</summary>
+    /// <param name="level">请求的档位。</param>
+    /// <returns>clamp 后的有效档位。</returns>
+    private ThinkingLevel ClampForSelection(ThinkingLevel level)
+    {
+        ModelRef? current;
+        lock (_lock) current = _current;
+
+        if (current is ModelRef cur && (_models as IVirtualModelPort)?.FindVirtualModel(cur) is { } def)
+            return VirtualModelRouter.ClampSelectionThinking(level, def);
+
+        return ModelMapping.Clamp(level, ResolveCurrent());
     }
 
     /// <summary>当前模型解析成可跑的 <see cref="Model"/>（<c>_current == null</c> 或没有端口 → <c>null</c>）。</summary>
@@ -540,6 +683,11 @@ internal sealed class ModelController
 
 /// <summary><see cref="ModelController.ApplyPendingAsync"/> 的结果：这次边界有没有变化、应用到的模型、应用后的有效档位。</summary>
 /// <param name="Changed">本次是否应用了任何槽（<c>false</c> = 三槽全空，或排队的模型解析失败）。</param>
-/// <param name="Model">本次应用到的已解析模型；没换模型 / 解析失败时为 <c>null</c>（调用方据此决定要不要换请求的模型）。</param>
+/// <param name="Model">本次应用到的已解析模型；没换模型 / 解析失败 / 虚拟选择时为 <c>null</c>（调用方据此决定要不要换请求的模型）。</param>
 /// <param name="Thinking">应用后的有效档位（锁内读的 <c>EffectiveThinking</c>）。</param>
 internal sealed record PendingApplyOutcome(bool Changed, Model? Model, ThinkingLevel Thinking);
+
+/// <summary><see cref="ModelController.ResolveDirectModelAsync"/> 的结果：可直接发请求的物理模型 + 档位（spec §4.7 的 Direct 路由）。</summary>
+/// <param name="Model">物理模型；物理选择解析不出时为 <c>null</c>（调用方按既有「no model available」路径处理）。</param>
+/// <param name="Thinking">档位（虚拟选择下是按路由物理模型 clamp 后的档位；物理选择下是当前有效档位）。</param>
+internal sealed record DirectModelResolution(Model? Model, ThinkingLevel Thinking);

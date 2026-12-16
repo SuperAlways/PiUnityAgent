@@ -864,7 +864,8 @@ internal sealed class AgentLoop : IDisposable
 
             // ⑧ 重投影 + 状态同步：分支带模型线索且解析得出 → 换模型三件套并同步控制器；无线索 → 保留旧模型。
             var path = facts.Index.Path;
-            var projection = Projector.Project(path, options.ThinkingLevel);
+            var projection = Projector.Project(path, options.ThinkingLevel,
+                r => VirtualModelRouter.IsRegisteredVirtual(models, r));
             ModelRef? synced = null;
             if (projection.Model is { } branchRef && models?.Resolve(branchRef) is { } resolved)
             {
@@ -1724,7 +1725,8 @@ internal sealed class AgentLoop : IDisposable
                 compactor.ApplyPending();
 
                 // ⑤ 投影：当前分支 → 模型看得到的消息 + 状态旁路（§4.5）。纯函数，不认识 store，诊断由这里落账。
-                var projection = Projector.Project(facts.Index.Path, options.ThinkingLevel);
+                var projection = Projector.Project(facts.Index.Path, options.ThinkingLevel,
+                    r => VirtualModelRouter.IsRegisteredVirtual(models, r));
 
                 // ④ 解析链（§7.5 的 fail-closed + §4.8-1）：分支模型 → options.Model.Default → 按 RestorePolicy 回退。
                 //    异常从这里直接出 RunAsync（不变成 RunResult.Failed）；「没有模型」不编内置默认——那会让"没配模型"看起来能跑。

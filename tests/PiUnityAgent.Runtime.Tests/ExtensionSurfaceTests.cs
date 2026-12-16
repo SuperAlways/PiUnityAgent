@@ -418,9 +418,9 @@ public sealed class ExtensionRegistrySurfaceTests
     }
 
     [Fact]
-    public async Task RegisterModelRouter_exposes_virtual_model_rejects_collision_and_fails_closed_on_SetModel()
+    public async Task RegisterModelRouter_exposes_virtual_model_and_SetModel_accepts_selection()
     {
-        using var rig = new ExtensionTestRig(withRuntime: true);
+        using var rig = new ExtensionTestRig(withRuntime: true, loopUsesRuntime: true);
         rig.Register(new RecordingExtension((host, _) =>
         {
             host.RegisterModelRouter(StubVirtualModel.Make());
@@ -443,9 +443,26 @@ public sealed class ExtensionRegistrySurfaceTests
         Assert.Contains(await rig.Runtime.GetAvailableAsync(CancellationToken.None), m => m.Ref == new ModelRef("faux", "auto"));
         Assert.NotNull(rig.Runtime.Resolve(new ModelRef("faux", "auto")));
 
-        var outcome = rig.Loop.SetModel(new ModelRef("faux", "auto"));
-        Assert.Equal(ModelChangeStatus.Rejected, outcome.Status);
-        Assert.DoesNotContain(rig.Facts.Index.Path, e => e is ModelChangeEntry);
+        var virtualRef = new ModelRef("faux", "auto");
+        var seen = new List<AgentSessionEvent>();
+        using var sub = rig.Events.Subscribe(seen.Add, null);
+        var outcome = rig.Loop.SetModel(virtualRef);
+        Assert.Equal(ModelChangeStatus.AppliedNow, outcome.Status);
+        Assert.Null(outcome.From);
+        Assert.Equal(virtualRef, outcome.To);
+        Assert.Null(outcome.RejectReason);
+        Assert.Equal(ThinkingLevel.High, outcome.EffectiveThinkingLevel);   // 默认 Medium 按 [Low, High] 向上 clamp
+        Assert.Equal("auto", rig.Loop.State.Status.ModelName);
+        Assert.Equal("faux", rig.Loop.State.Status.ProviderName);
+        Assert.Equal(1000, rig.Loop.State.Status.ContextWindow);
+        var modelChange = Assert.Single(rig.Facts.Index.Path.OfType<ModelChangeEntry>());
+        Assert.Equal("faux", modelChange.Provider);
+        Assert.Equal("auto", modelChange.ModelId);
+        while (rig.Events.Drain(64) > 0) { }
+        var changed = Assert.Single(seen, e => e.Kind == AgentSessionEventKind.ModelChanged);
+        var payload = Assert.IsType<ModelChangedPayload>(changed.Payload);
+        Assert.Equal(virtualRef, payload.To);
+        Assert.Equal(ThinkingLevel.High, payload.EffectiveThinking);
 
         // 同名虚拟后注册原位覆盖
         rig.Register(new RecordingExtension((host, _) =>
@@ -1298,9 +1315,22 @@ public sealed class SessionExtensionWiringTests
             Assert.NotNull(session.ModelCatalog.Resolve(new ModelRef("faux", "auto")));
             Assert.Contains(await session.ModelCatalog.GetModelsAsync("faux", CancellationToken.None), m => m.Ref == new ModelRef("faux", "auto"));
 
-            var outcome = session.SetModel(new ModelRef("faux", "auto"));
-            Assert.Equal(ModelChangeStatus.Rejected, outcome.Status);
-            Assert.NotEqual("auto", session.Status.ModelName);
+            var virtualRef = new ModelRef("faux", "auto");
+            var seen = new List<AgentSessionEvent>();
+            using var sub = session.Subscribe(seen.Add);
+            var outcome = session.SetModel(virtualRef);
+            Assert.Equal(ModelChangeStatus.AppliedNow, outcome.Status);
+            Assert.Equal(virtualRef, outcome.To);
+            Assert.Equal(ThinkingLevel.High, outcome.EffectiveThinkingLevel);
+            Assert.Equal("auto", session.Status.ModelName);
+            Assert.Equal("faux", session.Status.ProviderName);
+            Assert.Equal(1000, session.Status.ContextWindow);
+            var modelChange = Assert.Single(session.Facts.Index.Path.OfType<ModelChangeEntry>());
+            Assert.Equal("faux", modelChange.Provider);
+            Assert.Equal("auto", modelChange.ModelId);
+            while (session.Dispatcher.Drain(64) > 0) { }
+            var changed = Assert.Single(seen, e => e.Kind == AgentSessionEventKind.ModelChanged);
+            Assert.Equal(virtualRef, Assert.IsType<ModelChangedPayload>(changed.Payload).To);
 
             Assert.False(session.HasExtensionHandlers(AgentSessionEventKind.ToolEnded));
             Assert.False(session.HasExtensionHandlers(AgentSessionEventKind.RunStarted));
