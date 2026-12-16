@@ -44,6 +44,9 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 /// <para><b>写保护预写（P5.8）</b>：顶层 <c>Accumulative</c> 预写在适配器里（<see cref="ExecuteFromCoreAsync"/>）——
 /// 调工具之前先写 <c>tool_pending</c> → <c>tool_dispatched</c>，预写前有未裁决隔离则直接回 <c>IsError</c> 结果；
 /// 嵌套与程序化调用（<see cref="RunToolAsync"/> / <see cref="ExecuteNestedAsync"/>）由 <c>AsyncLocal</c> 标记抑制，不预写。</para>
+/// <para><b>写保护恢复（P5.8 §B）</b>：<see cref="TryResolve"/> 按名查全注册表；<see cref="ExecuteRecoveredAsync"/> /
+/// <see cref="ReconcileRecoveredAsync"/> + <see cref="CreateRecoveredContext"/> 供 <see cref="Quarantine.RecoverAsync"/> 用——
+/// 一次性 <see cref="NestedCallRecorder"/>、不预写、不发事件；缺工具 / 抛异常都归一成结果（不抛）。</para>
 /// </remarks>
 internal sealed class ToolRegistry : IDisposable
 {
@@ -172,6 +175,68 @@ internal sealed class ToolRegistry : IDisposable
     /// <summary>当前正在执行的顶层 <c>Accumulative</c> 调用（没有 → <c>null</c>）；<c>AbortAsync</c> 的「在飞写」判据（P5.8 Task 9）。</summary>
     /// <remarks>写者只有 <see cref="ExecuteFromCoreAsync"/>（预写成功后置入、工具返回 / 异常后清空）；读侧任意线程，走 <see cref="Volatile.Read{T}(ref T)"/>。</remarks>
     internal ToolInvocation? InFlightWrite => Volatile.Read(ref _inFlightWrite);
+
+    /// <summary>按名字在<b>全注册表</b>里找工具（恢复扫描 / 对账 / 数据损坏判据用；线性扫，工具数是个位数～几十）。</summary>
+    /// <param name="name">工具名（序数比较）；<c>null</c> / 空串 / 未注册 → <c>false</c>。</param>
+    /// <param name="tool">找到的工具；没找到时是 <c>null</c>（调用方必须先看返回值）。</param>
+    /// <returns><c>true</c> = 找到。</returns>
+    internal bool TryResolve(string name, out ITool tool)
+    {
+        var entries = Volatile.Read(ref _entries);
+        if (name is not null)
+        {
+            foreach (var entry in entries)
+            {
+                if (string.Equals(entry.Tool.Name, name, StringComparison.Ordinal))
+                {
+                    tool = entry.Tool;
+                    return true;
+                }
+            }
+        }
+
+        tool = null!;
+        return false;
+    }
+
+    /// <summary>恢复执行用的 <see cref="IToolContext"/>：与 <see cref="ExecuteFromCoreAsync"/> 同形，递归器是一次性的新 <see cref="NestedCallRecorder"/>。</summary>
+    /// <param name="invocation">这次调用（<c>ToolCallId</c> 成为递归器的父 id）。</param>
+    /// <returns>工具上下文（<c>_sessionKey</c> + 新递归器 + 本注册表）。</returns>
+    internal ToolContext CreateRecoveredContext(ToolInvocation invocation)
+        => new ToolContext(_facts, _state, _sessionKey, invocation, new NestedCallRecorder(invocation.ToolCallId), this);
+
+    /// <summary>恢复执行（spec §4.2.2）：工具缺失 / <c>ExecuteAsync</c> 抛一律归一成 <c>IsError</c> 结果，不抛、不预写、不发事件。</summary>
+    /// <param name="toolName">工具名（全注册表解析）。</param>
+    /// <param name="invocation">这次调用（调用方已从 <c>tool_pending.args</c> / <c>ToolCall.Arguments</c> 还原）。</param>
+    /// <param name="ct">取消（恢复路径传 <see cref="CancellationToken.None"/>）。</param>
+    /// <returns>工具结果；工具缺失 → <c>"工具 &lt;name&gt; 不存在，未执行"</c>；抛 → <c>ex.Message</c>。</returns>
+    internal async Task<AgentToolResult> ExecuteRecoveredAsync(string toolName, ToolInvocation invocation, CancellationToken ct)
+    {
+        if (!TryResolve(toolName, out var tool))
+            return AgentToolResult.FromError("工具 " + toolName + " 不存在，未执行");
+
+        try
+        {
+            return await tool.ExecuteAsync(invocation, CreateRecoveredContext(invocation), ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            return AgentToolResult.FromError(ex.Message);
+        }
+    }
+
+    /// <summary>恢复对账（spec §4.2.2）：调工具的 <see cref="ITool.ReconcileAsync"/>；工具缺失 → <c>Unknown</c>，异常由调用方 catch。</summary>
+    /// <param name="toolName">工具名（全注册表解析）。</param>
+    /// <param name="invocation">这次调用。</param>
+    /// <param name="ct">取消（恢复路径传 <see cref="CancellationToken.None"/>）。</param>
+    /// <returns>对账结论；工具缺失 → <c>new ToolReconcile(Unknown, null)</c>。</returns>
+    internal ValueTask<ToolReconcile> ReconcileRecoveredAsync(string toolName, ToolInvocation invocation, CancellationToken ct)
+    {
+        if (!TryResolve(toolName, out var tool))
+            return new ValueTask<ToolReconcile>(new ToolReconcile(ReconcileVerdict.Unknown, null));
+
+        return tool.ReconcileAsync(invocation, CreateRecoveredContext(invocation), ct);
+    }
 
     /// <summary>这个工具是不是累加型副作用（<see cref="SideEffectKind.Accumulative"/>）：扫<b>全注册表</b>，不只看 active。</summary>
     /// <param name="toolName">工具名；<c>null</c> / 空串 / 未注册 → <c>false</c>。</param>

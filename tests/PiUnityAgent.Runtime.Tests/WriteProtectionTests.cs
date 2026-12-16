@@ -10,6 +10,9 @@ using PiUnityAgent.Runtime.Host;
 using PiUnityAgent.Runtime.Host.Assembly;
 using PiUnityAgent.Runtime.Types;
 
+// 写保护 §A（P5.8 Task 3）：Quarantine 扫描 / 计数 / 预写 + ToolRegistry 顶层 Accumulative 接线。
+// §B（Task 4）：三态恢复（Quarantine.RecoverAsync）+ 恢复执行 / 对账（ToolRegistry）+ 工厂接线。
+
 namespace PiUnityAgent.Runtime.Tests;
 
 // 写保护 §A（P5.8 Task 3）：Quarantine 扫描 / 计数 / 预写 + ToolRegistry 顶层 Accumulative 接线。
@@ -48,6 +51,49 @@ file sealed class CountingTool : ITool
     }
 }
 
+/// <summary>测试用假工具：覆盖 <see cref="ITool.ReconcileAsync"/>（可配裁决 / 抛异常），同时记录执行与对账调用。</summary>
+internal sealed class ReconcileTool : ITool
+{
+    private readonly List<ToolInvocation> _calls = new List<ToolInvocation>();
+    private readonly List<ToolInvocation> _reconciles = new List<ToolInvocation>();
+
+    internal ReconcileTool(string name, SideEffectKind sideEffect = SideEffectKind.Accumulative)
+    {
+        Name = name;
+        SideEffect = sideEffect;
+    }
+
+    public string Name { get; }
+    public string Description => string.Empty;
+    public JsonObject Parameters { get; } = new JsonObject { ["type"] = "object" };
+    public SideEffectKind SideEffect { get; }
+    public ToolExecutionMode ExecutionMode => ToolExecutionMode.Sequential;
+
+    internal int CallCount => _calls.Count;
+    internal IReadOnlyList<ToolInvocation> Calls => _calls;
+    internal IReadOnlyList<ToolInvocation> ReconcileCalls => _reconciles;
+
+    internal Func<ToolInvocation, IToolContext, CancellationToken, Task<AgentToolResult>>? OnExecute { get; set; }
+    internal Func<ToolInvocation, IToolContext, CancellationToken, ValueTask<ToolReconcile>>? OnReconcile { get; set; }
+
+    public JsonNode? PrepareArguments(JsonObject raw) => null;
+
+    public Task<AgentToolResult> ExecuteAsync(ToolInvocation invocation, IToolContext ctx, CancellationToken ct)
+    {
+        _calls.Add(invocation);
+        return OnExecute is null
+            ? Task.FromResult(WriteProtectionTests.Ok("ok:" + invocation.Name))
+            : OnExecute(invocation, ctx, ct);
+    }
+
+    public ValueTask<ToolReconcile> ReconcileAsync(ToolInvocation invocation, IToolContext ctx, CancellationToken ct)
+    {
+        _reconciles.Add(invocation);
+        if (OnReconcile is null) return new ValueTask<ToolReconcile>(new ToolReconcile(ReconcileVerdict.Unknown, null));
+        return OnReconcile(invocation, ctx, ct);
+    }
+}
+
 /// <summary>手装一个 <see cref="ToolRegistry"/> + 事实底座（可传 store；store=null 表示只进索引）。</summary>
 file static class WriteProtectionFixtures
 {
@@ -68,6 +114,35 @@ file static class WriteProtectionFixtures
             key);
         return (registry, facts, state, events);
     }
+}
+
+/// <summary>对指定 <c>toolCallId</c> 的 <c>tool_result</c> 追加抛 <see cref="IOException"/> 的 store（恢复逐调用容错测试）。</summary>
+file sealed class ThrowOnToolResultStore : ISessionStore
+{
+    private readonly string _failCallId;
+
+    internal ThrowOnToolResultStore(string failCallId) => _failCallId = failCallId;
+
+    public string? Location => "mem/test.jsonl";
+    public bool Exists => true;
+
+    public Task AppendAsync(FileEntry entry, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (entry is MessageEntry { Message: ToolResultMessage result }
+            && string.Equals(result.ToolCallId, _failCallId, StringComparison.Ordinal))
+        {
+            throw new IOException("测试注入：写 tool_result 失败");
+        }
+
+        return Task.CompletedTask;
+    }
+
+    public Task<IReadOnlyList<FileEntry>> ReadAllAsync(CancellationToken ct)
+        => Task.FromResult<IReadOnlyList<FileEntry>>(Array.Empty<FileEntry>());
+
+    public Task FlushAsync(CancellationToken ct) => Task.CompletedTask;
+    public Task DeleteAsync(CancellationToken ct) => Task.CompletedTask;
 }
 
 /// <summary>对 <c>tool_pending</c> 的 <see cref="ISessionStore.AppendAsync"/> 抛 <see cref="IOException"/> 的 store（T4）。</summary>
@@ -504,5 +579,545 @@ public sealed class WriteProtectionTests
         Assert.Equal(0, state.Status.PendingWriteCount);
         Assert.Equal(0, state.Status.UnresolvedQuarantineCount);
         Assert.True(state.Status.IsIdle);
+    }
+
+    // —— §B：三态恢复（P5.8 Task 4）——
+
+    private static async Task AppendAssistantToolCallsAsync(SessionFacts facts, params ToolCall[] calls)
+    {
+        var blocks = new ContentBlock[calls.Length];
+        for (var i = 0; i < calls.Length; i++) blocks[i] = calls[i];
+        await facts.AppendAsync(new MessageEntry
+        {
+            Message = Faux.AssistantMessage(blocks, StopReason.ToolUse),
+        }, CancellationToken.None);
+    }
+
+    private static Task AppendPendingEntryAsync(SessionFacts facts, string callId, string tool, JsonObject? args)
+        => facts.AppendAsync(new CustomEntry
+        {
+            CustomType = "tool_pending",
+            Data = new JsonObject
+            {
+                ["toolCallId"] = callId,
+                ["inputId"] = callId,
+                ["tool"] = tool,
+                ["args"] = args?.DeepClone(),
+            },
+        }, CancellationToken.None);
+
+    private static Task AppendDispatchedEntryAsync(SessionFacts facts, string callId)
+        => facts.AppendAsync(new CustomEntry
+        {
+            CustomType = "tool_dispatched",
+            Data = new JsonObject { ["toolCallId"] = callId, ["inputId"] = callId },
+        }, CancellationToken.None);
+
+    private static Task AppendToolResultEntryAsync(SessionFacts facts, string callId, string toolName, string text, bool isError)
+        => facts.AppendAsync(new MessageEntry
+        {
+            Message = new ToolResultMessage
+            {
+                ToolCallId = callId,
+                ToolName = toolName,
+                Content = new ContentBlock[] { new TextContent { Text = text } },
+                IsError = isError,
+                Timestamp = 1,
+            },
+        }, CancellationToken.None);
+
+    private static ToolResultMessage SingleToolResult(SessionFacts facts, string callId)
+    {
+        var matches = facts.Index.Path.OfType<MessageEntry>().Select(e => e.Message).OfType<ToolResultMessage>()
+            .Where(r => string.Equals(r.ToolCallId, callId, StringComparison.Ordinal)).ToArray();
+        return Assert.Single(matches);
+    }
+
+    [Fact]
+    public async Task T6_recovery_executes_pending_only_call_with_same_input_id()
+    {
+        var give = new CountingTool("give", SideEffectKind.Accumulative);
+        var (registry, facts, state, _) = WriteProtectionFixtures.Create(new ITool[] { give });
+        var callArgs = new JsonObject { ["amount"] = 1 };
+        var pendingArgs = new JsonObject { ["amount"] = 2, ["target"] = "铁匠" };
+        await AppendAssistantToolCallsAsync(facts, Faux.ToolCall("give", callArgs, "call-1"));
+        await AppendPendingEntryAsync(facts, "call-1", "give", pendingArgs);
+
+        var recovered = await Quarantine.RecoverAsync(facts, registry, state, CancellationToken.None);
+
+        Assert.Equal(new QuarantineRecoveryResult(1, 0, 0), recovered);
+        Assert.Equal(1, give.CallCount);
+        var invocation = give.Calls[0];
+        Assert.Equal("call-1", invocation.ToolCallId);
+        Assert.Equal("call-1", invocation.InputId);
+        Assert.Equal("give", invocation.Name);
+        Assert.True(JsonNode.DeepEquals(pendingArgs, invocation.Arguments));   // args 取 pending 的原文，不是 ToolCall 里的
+
+        var path = facts.Index.Path;
+        var pendingIndex = IndexOfJournal(path, "tool_pending", "call-1");
+        var dispatchedIndex = IndexOfJournal(path, "tool_dispatched", "call-1");
+        var resultIndex = IndexOfToolResult(path, "call-1");
+        Assert.True(pendingIndex >= 0);
+        Assert.True(dispatchedIndex > pendingIndex);
+        Assert.True(resultIndex > dispatchedIndex);
+
+        // pending 仍只有原来那一条（不重复写）；dispatched 是补的一条。
+        Assert.Single(JournalEntries(facts, "tool_pending"));
+        var dispatched = Assert.Single(JournalEntries(facts, "tool_dispatched"));
+        var dispatchedData = DataOf(dispatched);
+        Assert.Equal("call-1", dispatchedData["toolCallId"]!.GetValue<string>());
+        Assert.Equal("call-1", dispatchedData["inputId"]!.GetValue<string>());
+
+        var toolResult = SingleToolResult(facts, "call-1");
+        Assert.Equal("give", toolResult.ToolName);
+        Assert.False(toolResult.IsError);
+        Assert.Equal("ok:give", ToolAdapter.TextOf(toolResult.Content));
+        Assert.True(toolResult.Timestamp > 0);
+        Assert.Equal(0, state.Status.PendingWriteCount);
+        Assert.Equal(0, state.Status.UnresolvedQuarantineCount);
+    }
+
+    [Fact]
+    public async Task T7_recovery_executes_call_without_any_journal_entry()
+    {
+        var give = new CountingTool("give", SideEffectKind.Accumulative);
+        var (registry, facts, state, _) = WriteProtectionFixtures.Create(new ITool[] { give });
+        var callArgs = new JsonObject { ["amount"] = 7, ["target"] = "村民" };
+        await AppendAssistantToolCallsAsync(facts, Faux.ToolCall("give", callArgs, "call-1"));
+
+        var recovered = await Quarantine.RecoverAsync(facts, registry, state, CancellationToken.None);
+
+        Assert.Equal(new QuarantineRecoveryResult(1, 0, 0), recovered);
+        Assert.Equal(1, give.CallCount);
+        Assert.Equal("call-1", give.Calls[0].InputId);
+        Assert.True(JsonNode.DeepEquals(callArgs, give.Calls[0].Arguments));
+
+        var path = facts.Index.Path;
+        var pendingIndex = IndexOfJournal(path, "tool_pending", "call-1");
+        var dispatchedIndex = IndexOfJournal(path, "tool_dispatched", "call-1");
+        var resultIndex = IndexOfToolResult(path, "call-1");
+        Assert.True(pendingIndex >= 0);
+        Assert.True(dispatchedIndex > pendingIndex);
+        Assert.True(resultIndex > dispatchedIndex);
+
+        var pendingData = DataOf((CustomEntry)path[pendingIndex]);
+        Assert.Equal("give", pendingData["tool"]!.GetValue<string>());
+        Assert.True(JsonNode.DeepEquals(callArgs, pendingData["args"]));
+
+        var toolResult = SingleToolResult(facts, "call-1");
+        Assert.False(toolResult.IsError);
+        Assert.Equal("ok:give", ToolAdapter.TextOf(toolResult.Content));
+        Assert.Equal(0, state.Status.PendingWriteCount);
+        Assert.True(state.Status.IsIdle);
+    }
+
+    private static ReconcileTool ReconcileToolReturning(string name, ReconcileVerdict verdict, string? evidence)
+    {
+        return new ReconcileTool(name)
+        {
+            OnReconcile = (_, _, _) => new ValueTask<ToolReconcile>(new ToolReconcile(verdict, evidence)),
+        };
+    }
+
+    [Fact]
+    public async Task T8_recovery_reconciles_applied_with_evidence()
+    {
+        var give = ReconcileToolReturning("give", ReconcileVerdict.Applied, "世界已改");
+        var (registry, facts, state, _) = WriteProtectionFixtures.Create(new ITool[] { give });
+        var args = new JsonObject { ["amount"] = 5 };
+        await AppendAssistantToolCallsAsync(facts, Faux.ToolCall("give", args, "call-1"));
+        await AppendPendingEntryAsync(facts, "call-1", "give", args);
+        await AppendDispatchedEntryAsync(facts, "call-1");
+
+        var recovered = await Quarantine.RecoverAsync(facts, registry, state, CancellationToken.None);
+
+        Assert.Equal(new QuarantineRecoveryResult(0, 1, 0), recovered);
+        Assert.Equal(0, give.CallCount);
+        var reconcileCall = Assert.Single(give.ReconcileCalls);
+        Assert.Equal("call-1", reconcileCall.ToolCallId);
+        Assert.Equal("call-1", reconcileCall.InputId);
+        Assert.Equal("give", reconcileCall.Name);
+        Assert.True(JsonNode.DeepEquals(args, reconcileCall.Arguments));
+
+        var toolResult = SingleToolResult(facts, "call-1");
+        Assert.Equal("give", toolResult.ToolName);
+        Assert.False(toolResult.IsError);
+        Assert.Equal("世界已改", ToolAdapter.TextOf(toolResult.Content));
+        Assert.Empty(JournalEntries(facts, "tool_quarantine"));
+        Assert.Equal(0, state.Status.PendingWriteCount);
+        Assert.Equal(0, state.Status.UnresolvedQuarantineCount);
+    }
+
+    [Fact]
+    public async Task T8b_reconcile_applied_without_evidence_uses_default_text()
+    {
+        var give = ReconcileToolReturning("give", ReconcileVerdict.Applied, null);
+        var (registry, facts, state, _) = WriteProtectionFixtures.Create(new ITool[] { give });
+        var args = new JsonObject { ["amount"] = 5 };
+        await AppendAssistantToolCallsAsync(facts, Faux.ToolCall("give", args, "call-1"));
+        await AppendPendingEntryAsync(facts, "call-1", "give", args);
+        await AppendDispatchedEntryAsync(facts, "call-1");
+
+        var recovered = await Quarantine.RecoverAsync(facts, registry, state, CancellationToken.None);
+
+        Assert.Equal(new QuarantineRecoveryResult(0, 1, 0), recovered);
+        var toolResult = SingleToolResult(facts, "call-1");
+        Assert.False(toolResult.IsError);
+        Assert.Equal("已生效（恢复对账：Applied）", ToolAdapter.TextOf(toolResult.Content));
+        Assert.Empty(JournalEntries(facts, "tool_quarantine"));
+    }
+
+    [Fact]
+    public async Task T9_recovery_reconciles_not_applied_as_error_result()
+    {
+        var give = ReconcileToolReturning("give", ReconcileVerdict.NotApplied, "没有落地");
+        var (registry, facts, state, _) = WriteProtectionFixtures.Create(new ITool[] { give });
+        var args = new JsonObject { ["amount"] = 5 };
+        await AppendAssistantToolCallsAsync(facts, Faux.ToolCall("give", args, "call-1"));
+        await AppendPendingEntryAsync(facts, "call-1", "give", args);
+        await AppendDispatchedEntryAsync(facts, "call-1");
+
+        var recovered = await Quarantine.RecoverAsync(facts, registry, state, CancellationToken.None);
+
+        Assert.Equal(new QuarantineRecoveryResult(0, 1, 0), recovered);
+        Assert.Equal(0, give.CallCount);   // 不自动重放
+        var toolResult = SingleToolResult(facts, "call-1");
+        Assert.True(toolResult.IsError);
+        Assert.Equal("未生效（恢复对账：NotApplied，未重放）", ToolAdapter.TextOf(toolResult.Content));
+        Assert.Empty(JournalEntries(facts, "tool_quarantine"));
+        Assert.Equal(0, state.Status.PendingWriteCount);
+        Assert.Equal(0, state.Status.UnresolvedQuarantineCount);
+        Assert.True(state.Status.IsIdle);
+    }
+
+    [Fact]
+    public async Task T10_recovery_quarantines_unknown_and_counts_move()
+    {
+        // CountingTool 不覆盖 ReconcileAsync → 默认 ITool 实现返回 Unknown。
+        var give = new CountingTool("give", SideEffectKind.Accumulative);
+        var (registry, facts, state, _) = WriteProtectionFixtures.Create(new ITool[] { give });
+        var args = new JsonObject { ["amount"] = 9, ["target"] = "药老" };
+        await AppendAssistantToolCallsAsync(facts, Faux.ToolCall("give", args, "call-1"));
+        await AppendPendingEntryAsync(facts, "call-1", "give", args);
+        await AppendDispatchedEntryAsync(facts, "call-1");
+
+        var recovered = await Quarantine.RecoverAsync(facts, registry, state, CancellationToken.None);
+
+        Assert.Equal(new QuarantineRecoveryResult(0, 0, 1), recovered);
+        Assert.Equal(0, give.CallCount);
+        Assert.Equal(-1, IndexOfToolResult(facts.Index.Path, "call-1"));
+
+        var quarantine = Assert.Single(JournalEntries(facts, "tool_quarantine"));
+        var data = DataOf(quarantine);
+        Assert.Equal(new[] { "inputId", "toolCallId", "tool", "args", "reason", "quarantinedAtUtcTicks" }, data.Select(p => p.Key));
+        Assert.Equal("call-1", data["inputId"]!.GetValue<string>());
+        Assert.Equal("call-1", data["toolCallId"]!.GetValue<string>());
+        Assert.Equal("give", data["tool"]!.GetValue<string>());
+        Assert.True(JsonNode.DeepEquals(args, data["args"]));
+        Assert.Equal("恢复时查回执返回 Unknown", data["reason"]!.GetValue<string>());
+        Assert.True(data["quarantinedAtUtcTicks"]!.GetValue<long>() > 0);
+
+        Assert.Equal(1, state.Status.UnresolvedQuarantineCount);
+        Assert.Equal(1, state.Status.PendingWriteCount);
+        Assert.False(state.Status.IsIdle);
+    }
+
+    [Fact]
+    public async Task T11_recovery_quarantines_when_tool_is_missing_or_reconcile_throws()
+    {
+        var thrower = new ReconcileTool("boom")
+        {
+            OnReconcile = (_, _, _) => throw new InvalidOperationException("测试注入：对账失败"),
+        };
+        var (registry, facts, state, _) = WriteProtectionFixtures.Create(new ITool[] { thrower });
+        var argsGone = new JsonObject { ["amount"] = 1 };
+        var argsBoom = new JsonObject { ["amount"] = 2 };
+        await AppendAssistantToolCallsAsync(facts,
+            Faux.ToolCall("gone", argsGone, "call-gone"),
+            Faux.ToolCall("boom", argsBoom, "call-boom"));
+
+        await AppendPendingEntryAsync(facts, "call-gone", "gone", argsGone);
+        await AppendDispatchedEntryAsync(facts, "call-gone");
+        await AppendPendingEntryAsync(facts, "call-boom", "boom", argsBoom);
+        await AppendDispatchedEntryAsync(facts, "call-boom");
+
+        var recovered = await Quarantine.RecoverAsync(facts, registry, state, CancellationToken.None);   // 不抛
+
+        Assert.Equal(new QuarantineRecoveryResult(0, 0, 2), recovered);
+        var quarantines = JournalEntries(facts, "tool_quarantine");
+        Assert.Equal(2, quarantines.Length);
+
+        var gone = Assert.Single(quarantines, c => DataOf(c)["toolCallId"]!.GetValue<string>() == "call-gone");
+        Assert.Equal("工具 gone 不存在，无法查回执", DataOf(gone)["reason"]!.GetValue<string>());
+        Assert.Equal("gone", DataOf(gone)["tool"]!.GetValue<string>());
+        Assert.True(JsonNode.DeepEquals(argsGone, DataOf(gone)["args"]));
+
+        var boom = Assert.Single(quarantines, c => DataOf(c)["toolCallId"]!.GetValue<string>() == "call-boom");
+        Assert.Equal("恢复时查回执抛出 InvalidOperationException", DataOf(boom)["reason"]!.GetValue<string>());
+        Assert.Equal("boom", DataOf(boom)["tool"]!.GetValue<string>());
+        Assert.True(JsonNode.DeepEquals(argsBoom, DataOf(boom)["args"]));
+
+        Assert.Equal(-1, IndexOfToolResult(facts.Index.Path, "call-gone"));
+        Assert.Equal(-1, IndexOfToolResult(facts.Index.Path, "call-boom"));
+        Assert.Equal(2, state.Status.UnresolvedQuarantineCount);
+        Assert.False(state.Status.IsIdle);
+    }
+
+    [Fact]
+    public async Task T12_recovery_continues_after_one_call_throws()
+    {
+        var bad = new CountingTool("bad", SideEffectKind.Accumulative)
+        {
+            OnExecute = (_, _, _) => Task.FromException<AgentToolResult>(new Exception("boom")),
+        };
+        var good = new CountingTool("good", SideEffectKind.Accumulative);
+        var (registry, facts, state, _) = WriteProtectionFixtures.Create(new ITool[] { bad, good });
+        var badArgs = new JsonObject { ["amount"] = 1 };
+        var goodArgs = new JsonObject { ["amount"] = 2 };
+        await AppendAssistantToolCallsAsync(facts,
+            Faux.ToolCall("bad", badArgs, "call-1"),
+            Faux.ToolCall("good", goodArgs, "call-2"));
+        await AppendPendingEntryAsync(facts, "call-1", "bad", badArgs);
+        await AppendPendingEntryAsync(facts, "call-2", "good", goodArgs);
+
+        var recovered = await Quarantine.RecoverAsync(facts, registry, state, CancellationToken.None);   // 不抛
+
+        Assert.Equal(new QuarantineRecoveryResult(2, 0, 0), recovered);
+        Assert.Equal(1, bad.CallCount);
+        Assert.Equal(1, good.CallCount);
+
+        var first = SingleToolResult(facts, "call-1");
+        Assert.True(first.IsError);
+        Assert.Contains("boom", ToolAdapter.TextOf(first.Content));
+
+        var second = SingleToolResult(facts, "call-2");
+        Assert.False(second.IsError);
+        Assert.Equal("ok:good", ToolAdapter.TextOf(second.Content));
+
+        Assert.Equal(0, state.Status.PendingWriteCount);
+        Assert.Empty(JournalEntries(facts, "tool_quarantine"));
+    }
+
+    [Fact]
+    public async Task T13_recovery_writes_no_events()
+    {
+        var give = new CountingTool("give", SideEffectKind.Accumulative);
+        var (registry, facts, state, events) = WriteProtectionFixtures.Create(new ITool[] { give });
+        await AppendAssistantToolCallsAsync(facts, Faux.ToolCall("give", new JsonObject { ["amount"] = 1 }, "call-1"));
+
+        var received = new List<AgentSessionEvent>();
+        using var subscription = events.Subscribe(evt => received.Add(evt), null);
+
+        var recovered = await Quarantine.RecoverAsync(facts, registry, state, CancellationToken.None);
+
+        Assert.Equal(1, recovered.Executed);
+        Assert.Equal(0, events.Count);   // 恢复期不发布任何事件（分发器队列为空）
+        Assert.Equal(0, events.Drain());
+        Assert.Empty(received);
+    }
+
+    [Fact]
+    public async Task T18b_recovery_data_corruption_diagnostic()
+    {
+        var give = new CountingTool("give", SideEffectKind.Accumulative);
+        var idem = new CountingTool("idem", SideEffectKind.Idempotent);
+        var (registry, facts, state, _) = WriteProtectionFixtures.Create(new ITool[] { give, idem });
+        await AppendAssistantToolCallsAsync(facts,
+            Faux.ToolCall("give", new JsonObject { ["amount"] = 1 }, "call-1"),
+            Faux.ToolCall("idem", new JsonObject(), "call-2"));
+        await AppendToolResultEntryAsync(facts, "call-1", "give", "given", false);
+        await AppendToolResultEntryAsync(facts, "call-2", "idem", "ok", false);
+
+        var recovered = await Quarantine.RecoverAsync(facts, registry, state, CancellationToken.None);
+
+        Assert.Equal(new QuarantineRecoveryResult(0, 0, 0), recovered);
+        Assert.Equal(0, give.CallCount);
+        Assert.Equal(0, idem.CallCount);
+
+        Assert.Single(facts.Diagnostics, d => d.Message == "数据损坏：give 的 tool_result 早于 tool_pending");
+        Assert.DoesNotContain(facts.Diagnostics, d => d.Message.Contains("idem"));   // Idempotent / None 不预写是正常
+    }
+
+    [Fact]
+    public async Task Factory_recovery_runs_during_build_before_session_is_returned()
+    {
+        var files = new MemoryFileStore();
+        const string path = "World_w1/sessions/k.jsonl";
+        var giveArgs = new JsonObject { ["amount"] = 1 };
+        var healArgs = new JsonObject { ["amount"] = 2, ["target"] = "村民" };
+
+        await files.AppendLineAsync(path, EntrySerializer.Serialize(new SessionHeader
+        {
+            Version = 1,
+            Id = "sid-1",
+            WorldId = "w1",
+            Key = "k",
+            CreatedAtUtcTicks = 1,
+        }), CancellationToken.None);
+        await files.AppendLineAsync(path, EntrySerializer.Serialize(new MessageEntry
+        {
+            Id = "a1",
+            ParentId = null,
+            TimestampUtcTicks = 2,
+            Message = Faux.AssistantMessage(new ContentBlock[]
+            {
+                Faux.ToolCall("give", giveArgs, "call-1"),
+                Faux.ToolCall("heal", healArgs, "call-2"),
+            }, StopReason.ToolUse),
+        }), CancellationToken.None);
+
+        // call-1：pending + dispatched（无 result）→ 对账 Unknown → 隔离。
+        await files.AppendLineAsync(path, EntrySerializer.Serialize(new CustomEntry
+        {
+            Id = "p1",
+            ParentId = "a1",
+            TimestampUtcTicks = 3,
+            CustomType = "tool_pending",
+            Data = new JsonObject
+            {
+                ["toolCallId"] = "call-1",
+                ["inputId"] = "call-1",
+                ["tool"] = "give",
+                ["args"] = giveArgs.DeepClone(),
+            },
+        }), CancellationToken.None);
+        await files.AppendLineAsync(path, EntrySerializer.Serialize(new CustomEntry
+        {
+            Id = "d1",
+            ParentId = "p1",
+            TimestampUtcTicks = 4,
+            CustomType = "tool_dispatched",
+            Data = new JsonObject { ["toolCallId"] = "call-1", ["inputId"] = "call-1" },
+        }), CancellationToken.None);
+
+        // call-2：只有 pending（确定没派发）→ 补 dispatched、执行、落 tool_result。
+        await files.AppendLineAsync(path, EntrySerializer.Serialize(new CustomEntry
+        {
+            Id = "p2",
+            ParentId = "d1",
+            TimestampUtcTicks = 5,
+            CustomType = "tool_pending",
+            Data = new JsonObject
+            {
+                ["toolCallId"] = "call-2",
+                ["inputId"] = "call-2",
+                ["tool"] = "heal",
+                ["args"] = healArgs.DeepClone(),
+            },
+        }), CancellationToken.None);
+
+        var give = new CountingTool("give", SideEffectKind.Accumulative);   // 默认 ReconcileAsync → Unknown
+        var heal = new CountingTool("heal", SideEffectKind.Accumulative);
+        var host = new TestHost(files);
+        await using var sessionHost = new SessionHost(host, new PiSettings(), "w1");
+        var session = (AgentSession)await sessionHost.GetOrCreateSessionAsync(
+            "k", new AgentSessionOptions("k", "sys", new ITool[] { give, heal }), CancellationToken.None);
+
+        // 恢复在 GetOrCreateSessionAsync 返回前就跑完：返回时分支与计数已是恢复后的状态。
+        Assert.Equal(0, give.CallCount);
+        Assert.Equal(1, heal.CallCount);
+        Assert.Equal("call-2", heal.Calls[0].ToolCallId);
+        Assert.Equal("call-2", heal.Calls[0].InputId);
+        Assert.Equal(2, heal.Calls[0].Arguments!["amount"]!.GetValue<int>());
+        Assert.Equal("村民", heal.Calls[0].Arguments!["target"]!.GetValue<string>());
+
+        var branch = session.Facts.Index.Path;
+        var toolResult = Assert.Single(branch.OfType<MessageEntry>().Select(e => e.Message).OfType<ToolResultMessage>());
+        Assert.Equal("call-2", toolResult.ToolCallId);
+        Assert.Equal("heal", toolResult.ToolName);
+        Assert.False(toolResult.IsError);
+        Assert.Equal("ok:heal", ToolAdapter.TextOf(toolResult.Content));
+
+        var quarantine = Assert.Single(branch.OfType<CustomEntry>(), c => c.CustomType == "tool_quarantine");
+        var quarantineData = DataOf(quarantine);
+        Assert.Equal("call-1", quarantineData["inputId"]!.GetValue<string>());
+        Assert.Equal("give", quarantineData["tool"]!.GetValue<string>());
+        Assert.Equal("恢复时查回执返回 Unknown", quarantineData["reason"]!.GetValue<string>());
+
+        Assert.Equal(1, session.Status.UnresolvedQuarantineCount);
+        Assert.Equal(1, session.Status.PendingWriteCount);
+        Assert.False(session.Status.IsIdle);
+    }
+
+    [Fact]
+    public async Task Recovery_skips_call_that_already_has_quarantine()
+    {
+        var give = new CountingTool("give", SideEffectKind.Accumulative);
+        var (registry, facts, state, _) = WriteProtectionFixtures.Create(new ITool[] { give });
+        var args = new JsonObject { ["amount"] = 1 };
+        await AppendAssistantToolCallsAsync(facts, Faux.ToolCall("give", args, "call-1"));
+        await AppendPendingEntryAsync(facts, "call-1", "give", args);
+        await AppendDispatchedEntryAsync(facts, "call-1");
+        await facts.AppendAsync(new CustomEntry
+        {
+            CustomType = "tool_quarantine",
+            Data = new JsonObject
+            {
+                ["inputId"] = "call-1",
+                ["toolCallId"] = "call-1",
+                ["tool"] = "give",
+                ["args"] = args.DeepClone(),
+                ["reason"] = "恢复时查回执返回 Unknown",
+                ["quarantinedAtUtcTicks"] = 1L,
+            },
+        }, CancellationToken.None);
+
+        var recovered = await Quarantine.RecoverAsync(facts, registry, state, CancellationToken.None);
+
+        Assert.Equal(new QuarantineRecoveryResult(0, 0, 0), recovered);
+        Assert.Equal(0, give.CallCount);
+        Assert.Single(JournalEntries(facts, "tool_quarantine"));
+        Assert.Equal(-1, IndexOfToolResult(facts.Index.Path, "call-1"));
+        Assert.Equal(1, state.Status.UnresolvedQuarantineCount);
+        Assert.Equal(1, state.Status.PendingWriteCount);
+        Assert.False(state.Status.IsIdle);
+    }
+
+    [Fact]
+    public async Task Recovery_pending_only_with_missing_tool_writes_error_result()
+    {
+        var (registry, facts, state, _) = WriteProtectionFixtures.Create(Array.Empty<ITool>());
+        var args = new JsonObject { ["amount"] = 1 };
+        await AppendAssistantToolCallsAsync(facts, Faux.ToolCall("gone", args, "call-1"));
+        await AppendPendingEntryAsync(facts, "call-1", "gone", args);
+
+        var recovered = await Quarantine.RecoverAsync(facts, registry, state, CancellationToken.None);
+
+        Assert.Equal(new QuarantineRecoveryResult(1, 0, 0), recovered);
+        Assert.Single(JournalEntries(facts, "tool_dispatched"));
+        var toolResult = SingleToolResult(facts, "call-1");
+        Assert.True(toolResult.IsError);
+        Assert.Equal("gone", toolResult.ToolName);
+        Assert.Equal("工具 gone 不存在，未执行", ToolAdapter.TextOf(toolResult.Content));
+        Assert.Equal(0, state.Status.PendingWriteCount);
+        Assert.True(state.Status.IsIdle);
+    }
+
+    [Fact]
+    public async Task Recovery_continues_after_write_failure_and_reports_diagnostic_without_message_text()
+    {
+        var first = new CountingTool("first", SideEffectKind.Accumulative);
+        var second = new CountingTool("second", SideEffectKind.Accumulative);
+        var store = new ThrowOnToolResultStore("call-1");
+        var (registry, facts, state, _) = WriteProtectionFixtures.Create(new ITool[] { first, second }, store: store);
+        var args = new JsonObject { ["amount"] = 1 };
+        await AppendAssistantToolCallsAsync(facts,
+            Faux.ToolCall("first", args, "call-1"),
+            Faux.ToolCall("second", args, "call-2"));
+        await AppendPendingEntryAsync(facts, "call-1", "first", args);
+        await AppendPendingEntryAsync(facts, "call-2", "second", args);
+
+        var recovered = await Quarantine.RecoverAsync(facts, registry, state, CancellationToken.None);   // 不抛
+
+        Assert.Equal(new QuarantineRecoveryResult(1, 0, 0), recovered);   // 只计已闭环的第二条
+        Assert.Equal(1, first.CallCount);
+        Assert.Equal(1, second.CallCount);
+        Assert.Equal(-1, IndexOfToolResult(facts.Index.Path, "call-1"));
+        var secondResult = SingleToolResult(facts, "call-2");
+        Assert.False(secondResult.IsError);
+        Assert.Equal("ok:second", ToolAdapter.TextOf(secondResult.Content));
+
+        Assert.Single(facts.Diagnostics, d => d.Message == "恢复调用 call-1 失败：IOException");
+        Assert.DoesNotContain(facts.Diagnostics, d => d.Message.Contains("测试注入"));   // 诊断不带正文
     }
 }

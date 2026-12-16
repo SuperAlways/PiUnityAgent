@@ -32,6 +32,9 @@ namespace PiUnityAgent.Runtime.Host;
 /// <c>IDisposable</c> 且没有非托管资源，"造到一半失败就不还"仍是漏——失败路径上谁来还只该有一处判据（<c>created</c>）。</para>
 /// <para><b>第 ⑧ 步造 <see cref="ExtensionRegistry"/>、接目录贡献、依序 <c>RegisterAsync(options.Extensions)</c></b>（P5.7）：
 /// 注册失败原样上抛；失败倒序 Dispose 时 registry 最先拆（已含 <see cref="IExtension.DisposeAsync"/>）。</para>
+/// <para><b>第 ⑧ 步之后、构造 <see cref="AgentSession"/> 之前做一次写保护三态恢复</b>（P5.8，spec §4.2.3）：
+/// <see cref="Quarantine.RecoverAsync"/> 扫当前分支，把没闭环的工具调用补 journal 执行 / 对账 / 隔离；不新增 trace 步骤名，
+/// 恢复期不发事件、逐调用容错（异常记诊断不阻断打开）。</para>
 /// </remarks>
 internal static class AgentSessionFactory
 {
@@ -145,6 +148,11 @@ internal static class AgentSessionFactory
                 foreach (var ext in options.Extensions)
                     await extensions.RegisterAsync(ext, ct).ConfigureAwait(false);
             }
+
+            // 写保护 §B：三态恢复（spec §4.2.2–4.2.3）——第 ⑧ 步扩展注册完、构造 AgentSession 之前扫一次当前分支。
+            // 不新增 trace 步骤名（沿用九步）；恢复期不发事件、逐调用容错（异常记诊断，不阻断打开）；
+            // 恢复落盘用 CancellationToken.None（ct 只在 RecoverAsync 入口检查一次，与工厂「开工前检查一次」同口径）。
+            await Quarantine.RecoverAsync(facts, tools, state, ct).ConfigureAwait(false);
 
             // "agent" —— 18 §二 第 ⑥ 步：收口。mod 唯一能看到的对象。
             trace?.Step("agent");

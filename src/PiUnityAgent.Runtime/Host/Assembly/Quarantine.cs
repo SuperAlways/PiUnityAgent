@@ -11,8 +11,11 @@ using PiUnityAgent.Runtime.Types;
 namespace PiUnityAgent.Runtime.Host.Assembly;
 
 // 写保护 §A（P5.8，spec §4.2.1 / 23 §四）：预写数据形状 + 三态扫描 + 两个计数。
+// 写保护 §B（P5.8，spec §4.2.2–4.2.3 / 23 §四）：三态恢复（RecoverAsync）——装配末扫一次当前分支，
+// 确定没派发的补 journal 后执行、dispatched 无 result 的走 ReconcileAsync 三支（Applied / NotApplied 补 result，
+// Unknown 进隔离），已有未裁决隔离的跳过；数据损坏只记诊断不猜不重放。
 // 静态助手，不持有状态；调用方：ToolRegistry（顶层 Accumulative 预写 / 隔离暂停判据）、
-// AgentLoop（离散点刷新 Status 计数）、后续 Task（恢复扫描 / 裁决 / Abort 超时留隔离）。
+// AgentSessionFactory（打开时恢复）、AgentLoop（离散点刷新 Status 计数）、后续 Task（裁决 / Abort 超时留隔离）。
 //
 // 三条口径不能换：
 //  ① 扫描只看当前分支（facts.Index.Path，root→leaf）——被放弃分支上的 pending / quarantine 不算。
@@ -90,10 +93,18 @@ internal static class Quarantine
     /// <param name="invocation">这次调用。</param>
     /// <returns>落盘完成的 Task。</returns>
     internal static Task AppendPendingAsync(SessionFacts facts, ITool tool, ToolInvocation invocation)
+        => AppendPendingAsync(facts, tool.Name, invocation);
+
+    /// <summary>写一条 <c>tool_pending</c>（工具名直接给定；恢复时工具可能已不在注册表，拿不到 <see cref="ITool"/>）。</summary>
+    /// <param name="facts">事实底座（写盘失败原样抛给调用方）。</param>
+    /// <param name="toolName">工具名（写进 <c>data.tool</c>）。</param>
+    /// <param name="invocation">这次调用。</param>
+    /// <returns>落盘完成的 Task。</returns>
+    internal static Task AppendPendingAsync(SessionFacts facts, string toolName, ToolInvocation invocation)
         => facts.AppendAsync(new CustomEntry
         {
             CustomType = ToolPendingType,
-            Data = PendingData(tool, invocation),
+            Data = PendingData(toolName, invocation),
         }, CancellationToken.None);
 
     /// <summary>写一条 <c>tool_dispatched</c>（<c>data = { toolCallId, inputId }</c>）。</summary>
@@ -115,11 +126,15 @@ internal static class Quarantine
     /// <param name="tool">要执行的工具（取 <see cref="ITool.Name"/>）。</param>
     /// <param name="invocation">这次调用；<c>args</c> 取 <see cref="ToolInvocation.Arguments"/> 的深拷贝（原文，不是哈希）。</param>
     /// <returns>可挂到 <see cref="CustomEntry.Data"/> 上的新对象。</returns>
-    internal static JsonObject PendingData(ITool tool, ToolInvocation invocation) => new JsonObject
+    internal static JsonObject PendingData(ITool tool, ToolInvocation invocation)
+        => PendingData(tool.Name, invocation);
+
+    /// <summary><c>tool_pending</c> 的 <c>data</c>（工具名已解出）：四个 camelCase 键。</summary>
+    private static JsonObject PendingData(string toolName, ToolInvocation invocation) => new JsonObject
     {
         ["toolCallId"] = invocation.ToolCallId,
         ["inputId"] = invocation.InputId,
-        ["tool"] = tool.Name,
+        ["tool"] = toolName,
         ["args"] = invocation.Arguments?.DeepClone(),
     };
 
@@ -143,6 +158,169 @@ internal static class Quarantine
                 ["quarantinedAtUtcTicks"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
             },
         }, CancellationToken.None);
+
+    /// <summary>补一条 <c>tool_result</c>（<see cref="MessageEntry"/> + <see cref="ToolResultMessage"/>，单文本块；恢复 / 裁决共用）。</summary>
+    /// <param name="facts">事实底座（写盘失败原样抛给调用方）。</param>
+    /// <param name="toolCallId">provider 侧调用 id（<see cref="ToolResultMessage.ToolCallId"/>）。</param>
+    /// <param name="toolName">工具名（<see cref="ToolResultMessage.ToolName"/>）。</param>
+    /// <param name="text">结果文本（单 <see cref="TextContent"/> 块）。</param>
+    /// <param name="isError">是否标记为错误结果。</param>
+    /// <returns>落盘完成的 <see cref="SessionEntry"/>（盖过章的 entry，供事件用）。</returns>
+    /// <remarks>走 <see cref="SessionFacts.AppendAsync"/>（<see cref="CancellationToken.None"/>）：不做预写；<c>Timestamp</c> = 写入时刻 Unix 毫秒。</remarks>
+    internal static Task<SessionEntry> AppendToolResultAsync(
+        SessionFacts facts, string toolCallId, string toolName, string text, bool isError)
+        => facts.AppendAsync(new MessageEntry
+        {
+            Message = new ToolResultMessage
+            {
+                ToolCallId = toolCallId,
+                ToolName = toolName,
+                Content = new ContentBlock[] { new TextContent { Text = text } },
+                IsError = isError,
+                Timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+            },
+        }, CancellationToken.None);
+
+    /// <summary>写一条 <c>tool_quarantine</c>（与 <see cref="WriteQuarantineAsync"/> 同形状；恢复 / 裁决路径的别名入口）。</summary>
+    /// <param name="facts">事实底座。</param>
+    /// <param name="invocation">不确定的那次调用。</param>
+    /// <param name="reason">为什么进隔离。</param>
+    /// <returns>落盘完成的 Task。</returns>
+    internal static Task AppendQuarantineAsync(SessionFacts facts, ToolInvocation invocation, string reason)
+        => WriteQuarantineAsync(facts, invocation, reason);
+
+    /// <summary>三态恢复（spec §4.2.2–4.2.3）：打开会话时扫一次当前分支，把没闭环的工具调用收口。</summary>
+    /// <param name="facts">事实底座（只扫当前分支；写盘经 <see cref="SessionFacts.AppendAsync"/>，用 <see cref="CancellationToken.None"/>）。</param>
+    /// <param name="tools">工具注册表（恢复执行 / 对账 / 数据损坏判据都看全注册表）。</param>
+    /// <param name="state">会话运行态（结尾刷新两个写保护计数）。</param>
+    /// <param name="ct">只在入口检查一次（取消按 <see cref="OperationCanceledException"/> 出）。</param>
+    /// <returns>本次处置计数：<c>Executed</c>（确定没派发 → 补 journal 后执行）、<c>Reconciled</c>（对账 Applied / NotApplied 补 result）、<c>Quarantined</c>（Unknown / 工具缺失 / 对账抛 → 隔离）。</returns>
+    /// <remarks>
+    /// <para><b>判定表</b>（<c>23</c> §四）：没有 <c>tool_result</c> 的调用——已有 <c>tool_quarantine</c> → 跳过（等人裁决）；
+    /// <c>pending + dispatched</c> → <see cref="ToolRegistry.ReconcileRecoveredAsync"/> 三支；
+    /// 仅 <c>pending</c> → 补 <c>tool_dispatched</c> → 执行（args 取 <c>tool_pending.args</c> 原文）→ 补 result；
+    /// 无 <c>pending</c> → 补 <c>tool_pending</c>（args 取 <c>ToolCall.Arguments</c>）→ <c>tool_dispatched</c> → 执行 → 补 result。</para>
+    /// <para><b>数据损坏</b>（表末行）：有 result 但无 pending、且工具当前仍注册为 <see cref="SideEffectKind.Accumulative"/> → 记一条诊断；
+    /// <c>Idempotent</c> / <c>None</c> 的 result 没有 pending 是正常（层 0 不预写），不报。</para>
+    /// <para><b>容错</b>：每个调用单独 try/catch——意外异常记一条不含正文的诊断（<c>恢复调用 &lt;toolCallId&gt; 失败：&lt;异常类型&gt;</c>）后继续，不阻断打开。
+    /// 执行 / 对账抛由 <see cref="ToolRegistry.ExecuteRecoveredAsync"/> / 本方法的对账分支归一，不走到这里。</para>
+    /// <para><b>不发事件</b>：恢复期还没有 <c>AgentSession</c>，补的 <c>tool_result</c> 不补 <c>EntryAppended</c> / <c>MessageEnded</c>；
+    /// 本方法签名里就没有 events。</para>
+    /// <para><b><see cref="ReconcileVerdict.Unknown"/> 绝不自动重放</b>：进隔离等人裁决（反目标，<c>23</c> §七）。</para>
+    /// </remarks>
+    internal static async Task<QuarantineRecoveryResult> RecoverAsync(
+        SessionFacts facts, ToolRegistry tools, SessionState state, CancellationToken ct)
+    {
+        if (facts is null) throw new ArgumentNullException(nameof(facts));
+        if (tools is null) throw new ArgumentNullException(nameof(tools));
+        if (state is null) throw new ArgumentNullException(nameof(state));
+
+        ct.ThrowIfCancellationRequested();
+
+        var calls = Scan(facts);
+        var executed = 0;
+        var reconciled = 0;
+        var quarantined = 0;
+
+        foreach (var call in calls)
+        {
+            var toolCallId = FirstNonEmpty(call.ToolCallId, call.PendingInputId) ?? string.Empty;
+            try
+            {
+                if (call.HasResult)
+                {
+                    // 数据损坏（23 §四 表末行）：只在「当前仍注册且 Accumulative」且「有 result 无 pending」时报；不猜、不重放。
+                    if (!call.HasPending
+                        && tools.TryResolve(call.ToolName, out var registered)
+                        && registered.SideEffect == SideEffectKind.Accumulative)
+                    {
+                        facts.ReportDiagnostic("数据损坏：" + call.ToolName + " 的 tool_result 早于 tool_pending");
+                    }
+
+                    continue;
+                }
+
+                // 已隔离未裁决：跳过，等人裁决（不自动解除、不自动重放）。
+                if (call.HasQuarantine) continue;
+
+                var toolName = FirstNonEmpty(call.ToolName, call.PendingToolName) ?? string.Empty;
+
+                if (call.HasPending && call.HasDispatched)
+                {
+                    // 不确定：查回执（工具缺失 / 抛 / Unknown → 隔离；Applied / NotApplied → 补 result）。
+                    var inputId = FirstNonEmpty(call.PendingInputId, toolCallId) ?? toolCallId;
+                    var invocation = new ToolInvocation(toolCallId, inputId, toolName, (call.PendingArgs ?? call.Args)?.DeepClone());
+
+                    if (!tools.TryResolve(toolName, out _))
+                    {
+                        await AppendQuarantineAsync(facts, invocation, "工具 " + toolName + " 不存在，无法查回执").ConfigureAwait(false);
+                        quarantined++;
+                        continue;
+                    }
+
+                    ToolReconcile reconcile;
+                    try
+                    {
+                        reconcile = await tools.ReconcileRecoveredAsync(toolName, invocation, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        await AppendQuarantineAsync(facts, invocation, "恢复时查回执抛出 " + ex.GetType().Name).ConfigureAwait(false);
+                        quarantined++;
+                        continue;
+                    }
+
+                    if (reconcile.Verdict == ReconcileVerdict.Applied)
+                    {
+                        var text = string.IsNullOrEmpty(reconcile.Evidence) ? "已生效（恢复对账：Applied）" : reconcile.Evidence!;
+                        await AppendToolResultAsync(facts, toolCallId, toolName, text, false).ConfigureAwait(false);
+                        reconciled++;
+                    }
+                    else if (reconcile.Verdict == ReconcileVerdict.NotApplied)
+                    {
+                        await AppendToolResultAsync(facts, toolCallId, toolName, "未生效（恢复对账：NotApplied，未重放）", true).ConfigureAwait(false);
+                        reconciled++;
+                    }
+                    else
+                    {
+                        await AppendQuarantineAsync(facts, invocation, "恢复时查回执返回 Unknown").ConfigureAwait(false);
+                        quarantined++;
+                    }
+
+                    continue;
+                }
+
+                // 确定没派发 / 没开始：补 journal（pending 已有则只补 dispatched）→ 执行 → 补 tool_result。
+                ToolInvocation executeInvocation;
+                if (call.HasPending)
+                {
+                    var inputId = FirstNonEmpty(call.PendingInputId, toolCallId) ?? toolCallId;
+                    executeInvocation = new ToolInvocation(toolCallId, inputId, toolName, (call.PendingArgs ?? call.Args)?.DeepClone());
+                    await AppendDispatchedAsync(facts, executeInvocation).ConfigureAwait(false);
+                }
+                else
+                {
+                    var inputId = ToolAdapter.InputIdOf(toolCallId);
+                    executeInvocation = new ToolInvocation(toolCallId, inputId, toolName, call.Args?.DeepClone());
+                    await AppendPendingAsync(facts, toolName, executeInvocation).ConfigureAwait(false);
+                    await AppendDispatchedAsync(facts, executeInvocation).ConfigureAwait(false);
+                }
+
+                var result = await tools.ExecuteRecoveredAsync(toolName, executeInvocation, CancellationToken.None).ConfigureAwait(false);
+                var resultText = ToolAdapter.TextOf(result.Content);
+                await AppendToolResultAsync(facts, toolCallId, toolName, resultText, result.IsError).ConfigureAwait(false);
+                executed++;
+            }
+            catch (Exception ex)
+            {
+                // 不带 message / 正文，只留类型（23 附六 的脱敏）；继续下一条，不阻断打开。
+                facts.ReportDiagnostic("恢复调用 " + toolCallId + " 失败：" + ex.GetType().Name);
+            }
+        }
+
+        RefreshCounts(facts, state);
+        return new QuarantineRecoveryResult(executed, reconciled, quarantined);
+    }
 
     /// <summary>扫当前分支（root→leaf）：把 assistant 的 <c>ToolCall</c>、<c>tool_result</c> 与三种写保护 custom entry 对上号。</summary>
     /// <param name="facts">事实底座（只读 <see cref="SessionFacts.Index"/> 的 <c>Path</c>）。</param>
@@ -309,6 +487,12 @@ internal static class Quarantine
         return null;
     }
 }
+
+/// <summary>一次三态恢复的处置计数（<see cref="Quarantine.RecoverAsync"/> 的返回值；供测试与诊断读）。</summary>
+/// <param name="Executed">确定没派发 / 没开始 → 补 journal 后执行并落 <c>tool_result</c> 的调用数。</param>
+/// <param name="Reconciled">dispatched 无 result → 对账 Applied / NotApplied 并补 <c>tool_result</c> 的调用数。</param>
+/// <param name="Quarantined">Unknown / 工具缺失 / 对账抛 → 写 <c>tool_quarantine</c> 的调用数。</param>
+internal sealed record QuarantineRecoveryResult(int Executed, int Reconciled, int Quarantined);
 
 /// <summary>一次工具调用在写保护扫描里的对账结果（<see cref="Quarantine.Scan"/> 的元素；internal，供恢复 / 裁决复用）。</summary>
 internal sealed class PendingCall
