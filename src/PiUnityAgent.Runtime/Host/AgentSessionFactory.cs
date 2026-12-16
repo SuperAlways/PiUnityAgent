@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using PiUnityAgent.Runtime.Contracts;
+using PiUnityAgent.Runtime.Events;
 using PiUnityAgent.Runtime.Host.Assembly;
+using PiUnityAgent.Runtime.Types;
 
 namespace PiUnityAgent.Runtime.Host;
 
@@ -56,6 +58,11 @@ internal static class AgentSessionFactory
     /// <para><b><paramref name="settings"/> 可选</b>（P5.8，spec §4.11）：<c>SessionHost</c> 把自己的 <c>PiSettings</c> 原样透传给
     /// <see cref="AgentLoop"/>（健康阈值 / 重试策略）；<c>null</c> = loop 取 <c>new PiSettings()</c> 的默认——同样放末位带默认值，
     /// 直接调工厂的既有测试不必改。</para>
+    /// <para><b><paramref name="crashLog"/> 可选</b>（P5.8，spec §4.8.2）：<c>SessionHost</c> 每容器一份 <see cref="CrashLog"/> 原样下传
+    /// （共享 <c>crashes.json</c>）；<c>null</c> = 自建 <c>new CrashLog(host.Files)</c>（直接调工厂的测试不必改）。</para>
+    /// <para><b>末尾三件（P5.8，spec §4.8.3）</b>：构造 <see cref="AgentSession"/> 之后依次
+    /// 发 <c>SessionStarted</c> → <c>TakeUnnotifiedAsync</c> 补发 <c>CrashDetected</c>（同 key 才置会话级崩溃标记）→
+    /// 最后一句 <see cref="AgentLoop.MarkOpened"/>。事件在此已可入队（分发器随 agent 一起造好）。</para>
     /// </remarks>
     internal static async Task<IAgentSession> BuildAsync(
         string key,
@@ -65,7 +72,8 @@ internal static class AgentSessionFactory
         AssemblyTrace? trace,
         CancellationToken ct,
         ModelRuntime? models = null,
-        PiSettings? settings = null)
+        PiSettings? settings = null,
+        CrashLog? crashLog = null)
     {
         ct.ThrowIfCancellationRequested();
 
@@ -101,8 +109,12 @@ internal static class AgentSessionFactory
             // 恢复：文件在就先整份读出来（ReadAllAsync 的第 0 个元素是 header，LoadFrom 自己取它的 Id）。
             // Exists 只在这里问一次（裁决 9 只禁 SessionFacts 内部调它）——懒创建之后"文件在不在"由
             // SessionFacts 的 _headerWritten 自己记，不再问盘。
+            var restored = false;
             if (options.Store is { Exists: true })
+            {
                 facts.LoadFrom(await options.Store.ReadAllAsync(ct).ConfigureAwait(false));
+                restored = true;
+            }
 
             // "context" —— 18 §二 第 ③ 步：Context 依赖 Session。
             trace?.Step("context");
@@ -128,8 +140,12 @@ internal static class AgentSessionFactory
             // 同一个 runtime 实例交给 loop（IModelPort 接缝）与 AgentSession（13 个成员的转发目标），不是两份。
             var runtime = models ?? new ModelRuntime(host);
 
+            // 崩溃日志（P5.8 spec §4.8.2）：每容器一份（SessionHost 传入）；直接调工厂未传时自建一份（同一 host.Files 的 crashes.json）。
+            var crashes = crashLog ?? new CrashLog(host.Files);
+
             trace?.Step("loop");
-            var loop = new AgentLoop(facts, context, tools, guards, options, host, events, runtime, state, settings);
+            var loop = new AgentLoop(
+                facts, context, tools, guards, options, host, events, runtime, state, settings, crashLog: crashes);
             created.Add(loop);
 
             // 注入通道接线（P5.8 spec §4.6 / §7.2-22）：ToolContext.InjectMessageAsync → ToolRegistry → loop.InjectMessageAsync。
@@ -161,8 +177,29 @@ internal static class AgentSessionFactory
             trace?.Step("agent");
             var agent = new AgentSession(key, facts, context, tools, loop, extensions, events, options, runtime);
 
+            // 生命周期事件（P5.8 spec §4.8.3）：装配完成（构造之后、MarkOpened 之前）先发 SessionStarted。
+            agent.Publish(AgentSessionEventKind.SessionStarted, new SessionStartedPayload
+            {
+                SessionKey = key,
+                SessionId = facts.SessionId,
+                Origin = restored ? SessionOrigin.Restored : SessionOrigin.New,
+                EntryCount = facts.RestoredEntryCount,
+            });
+
+            // 崩溃补发（spec §4.8.1 / §4.8.2 / §7.2-27）：取最新未通知且未过期的记录 → 发 CrashDetected →
+            // 只有 SessionKey == 本会话 key 才置会话级 crashDetectedAtOpen（别的会话 / 已通知过的都不影响本会话健康）。
+            var crash = await crashes
+                .TakeUnnotifiedAsync(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), ct)
+                .ConfigureAwait(false);
+            if (crash is not null)
+            {
+                agent.Publish(AgentSessionEventKind.CrashDetected, crash);
+                if (string.Equals(crash.SessionKey, key, StringComparison.Ordinal))
+                    loop.MarkCrashDetectedAtOpen();
+            }
+
             // 装配完成（P5.8 spec §4.6）：注入从此"已打开"——空闲 TriggerTurn 立即后台起一轮，并放行装配期攒下的待起一轮。
-            // 必须是构造 agent 之后、返回之前的最后一句（Task 11 会在它之前插事件）。
+            // 必须是构造 agent 之后、返回之前的最后一句。
             loop.MarkOpened();
 
             // 所有权移交：这六件此后由 agent.DisposeAsync 倒序释放，工厂的 finally 不再碰。

@@ -42,6 +42,9 @@ public sealed class SessionHost : ISessionHost
     // → AgentLoop 下传（HealthPolicy / RetryPolicy 已在 loop 上生效）；MaxConcurrentRuns / ColdAfter / IdleThreadTimeout 仍归后续阶段。
     private readonly PiSettings _settings;
 
+    // 崩溃日志（P5.8 spec §4.8.2）：每容器一份（共享 host 根的 crashes.json，跨会话）；工厂与打开的会话都用它。
+    private readonly CrashLog _crashLog;
+
     // 生产路径为 null（零开销）：关闭五步的 ①②③ 只往这里记名字，没有别的观测口（spec §4.1）。
     private readonly AssemblyTrace? _trace;
 
@@ -89,6 +92,7 @@ public sealed class SessionHost : ISessionHost
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
         _worldId = worldId ?? throw new ArgumentNullException(nameof(worldId));
         _trace = trace;
+        _crashLog = new CrashLog(_host.Files);
         // 顺序：先判空赋值 _host，再拿它建运行时（new ModelRuntime(null) 的 ArgumentNullException 会指向 models 而不是 host）。
         _models = models ?? new ModelRuntime(_host);
     }
@@ -181,7 +185,7 @@ public sealed class SessionHost : ISessionHost
             var entry = _live.GetOrAdd(
                 key,
                 k => new Lazy<Task<IAgentSession>>(
-                    () => AgentSessionFactory.BuildAsync(k, opts, _worldId, _host, _trace, ct, _models, _settings),
+                    () => AgentSessionFactory.BuildAsync(k, opts, _worldId, _host, _trace, ct, _models, _settings, _crashLog),
                     LazyThreadSafetyMode.ExecutionAndPublication));
 
             try

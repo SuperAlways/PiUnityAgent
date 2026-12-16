@@ -26,7 +26,8 @@ namespace PiUnityAgent.Runtime.Host;
 // CompactAsync / AbortCompactionAsync / AbortBranchSummaryAsync / SetAutoCompactionEnabled / NavigateTreeAsync）；
 // P5.7 把扩展面的 3 个成员接上 ExtensionRegistry（RegisterExtensionAsync / ReloadAsync / HasExtensionHandlers）；
 // P5.8 把隔离裁决 1 个成员接上 AgentLoop（ResolveQuarantineAsync）、注入 1 个成员接上 AgentLoop（InjectMessageAsync）、
-// 把自动重试 2 个成员接上 AgentLoop（SetAutoRetryEnabled / AbortRetryAsync）、缓存预热 1 个成员接上 AgentLoop（SetCacheWarmingMode）——剩下的 4 个仍是带阶段号的 throw（P5.8 4）。
+// 把自动重试 2 个成员接上 AgentLoop（SetAutoRetryEnabled / AbortRetryAsync）、缓存预热 1 个成员接上 AgentLoop（SetCacheWarmingMode）、
+// 健康与崩溃 2 个成员接上 AgentLoop（GetHealthAsync / GetCrashesAsync）——剩下的 2 个仍是带阶段号的 throw（P5.8 2）。
 // 每个 throw 的 message 形如 "P5.4: RunAsync / 19 A.4"——阶段号取自 39 的归属表（spec §4.3 明写"x 是该成员在 39 里的
 // 归属阶段"），斜杠后是文档坐标，给 P5.3–P5.8 的 implementer 当入口索引。
 // 每个未接线的成员体只有一句 throw：不留待办标记、不返回默认值、不写空实现（反目标 §2.3——"看起来能跑"比"明确没写"贵得多）。
@@ -56,8 +57,9 @@ namespace PiUnityAgent.Runtime.Host;
 /// <b>P5.7 的接线面</b>：<see cref="RegisterExtensionAsync"/> / <see cref="ReloadAsync"/> /
 /// <see cref="HasExtensionHandlers"/> 转发 <see cref="ExtensionRegistry"/>。
 /// <b>P5.8 的接线面</b>：<see cref="ResolveQuarantineAsync"/> / <see cref="InjectMessageAsync"/> 转发 <see cref="AgentLoop"/>；
-/// <see cref="SetAutoRetryEnabled"/> / <see cref="AbortRetryAsync"/> / <see cref="SetCacheWarmingMode"/> 转发 <see cref="AgentLoop"/>。
-/// <b>其余 4 个仍 <c>throw</c></b>（P5.8 4）。</para>
+/// <see cref="SetAutoRetryEnabled"/> / <see cref="AbortRetryAsync"/> / <see cref="SetCacheWarmingMode"/> 转发 <see cref="AgentLoop"/>；
+/// <see cref="GetHealthAsync"/> / <see cref="GetCrashesAsync"/> 转发 <see cref="AgentLoop"/>。
+/// <b>其余 2 个（GetSessionStatsAsync / BuildDiagnosticsAsync）仍 <c>throw</c></b>（P5.8 2）。</para>
 /// <para><b>message 里的阶段号是契约，不是注释</b>（spec §4.3）：P5.3–P5.8 的 implementer 靠它分清"这里还没轮到"
 /// 与"这里写错了"。裸的 <see cref="NotImplementedException"/> 会被当成 bug 修，带阶段号的会被当成进度。</para>
 /// <para><b>构造函数 <c>internal</c></b>（spec §7.3）：<c>public</c> 类不给 mod 开构造口——mod 只能经
@@ -224,12 +226,15 @@ public sealed class AgentSession : IAgentSession
         => Task.FromResult(_loop.State.Partial);
 
     /// <inheritdoc />
+    /// <remarks><b>纯转发</b>（spec §4.8.1）：判定（优先级 / 文案 / 差分发 <c>HealthChanged</c>）都在 <see cref="AgentLoop.GetHealthAsync"/>；
+    /// 本类不缓存、不判断。</remarks>
     public Task<HealthReport> GetHealthAsync(CancellationToken ct)
-        => throw new NotImplementedException("P5.8: GetHealthAsync / 19 B.6.10");
+        => _loop.GetHealthAsync(ct);
 
     /// <inheritdoc />
+    /// <remarks><b>纯转发</b>（spec §4.8.2）：读 <c>crashes.json</c>（旧 → 新；缺文件 / 坏 JSON → 空）在 <see cref="AgentLoop.GetCrashesAsync"/>。</remarks>
     public Task<IReadOnlyList<CrashRecord>> GetCrashesAsync(CancellationToken ct)
-        => throw new NotImplementedException("P5.8: GetCrashesAsync / 19 B.6.10");
+        => _loop.GetCrashesAsync(ct);
 
     /// <inheritdoc />
     /// <remarks><b>纯转发</b>：恒六档（<c>Minimal → Max</c>）、不因当前模型而变——口径在 <see cref="AgentLoop.GetAvailableThinkingLevels"/>。</remarks>

@@ -85,6 +85,7 @@ internal sealed class SessionFacts : IDisposable
     private string _sessionId;
     private bool _headerWritten;
     private bool _disposed;
+    private int _restoredEntryCount;
 
     private SessionFacts(ISessionStore? store, IFileStore? files, string worldId, string key)
     {
@@ -157,6 +158,9 @@ internal sealed class SessionFacts : IDisposable
         }
 
         _index = new EntryIndex(parsed);
+        // 恢复读回的 entry 条数（不含 header；spec §4.8.3 的 SessionStartedPayload.EntryCount）。
+        // 在 header 判空之前记：哪怕文件只剩 entry 没有 header，读回几条就是几条。
+        Volatile.Write(ref _restoredEntryCount, parsed.Count);
 
         if (header is null) return;
 
@@ -183,6 +187,11 @@ internal sealed class SessionFacts : IDisposable
 
     /// <summary>会话 id（第 3 层）：<see cref="LoadFrom"/> 之前是新发的 Guid("N")，之后是 header 的 Id。</summary>
     internal string SessionId => _sessionId;
+
+    /// <summary>上次 <see cref="LoadFrom"/> 从文件读回的 entry 条数（不含 header）；新建 / 未恢复 = 0。</summary>
+    /// <remarks><c>SessionStartedPayload.EntryCount</c> 的来源（spec §4.8.3）：恢复补写发生在工厂发事件之前，
+    /// 但 <c>EntryCount</c> 只算 <see cref="LoadFrom"/> 时读回的那批——补写不改变"打开时文件里有多少条"这个事实。</remarks>
+    internal int RestoredEntryCount => Volatile.Read(ref _restoredEntryCount);
 
     /// <summary>会话文件的相对路径（与 <see cref="ISessionStore.Location"/> 同口径）；<b>懒创建：写过 header 才有</b>。</summary>
     /// <remarks>

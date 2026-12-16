@@ -70,6 +70,15 @@ internal sealed class AgentLoop : IDisposable
     /// <summary>缓存预热（P5.8，spec §4.5）：定时器与续命在它里面；<see cref="Dispose"/> 后置 <c>null</c>。</summary>
     private CacheWarmer? _warmer;
 
+    /// <summary>健康监督（spec §4.8.1）：纯函数判定 + 最近已发布判定的差分（<c>HealthChanged</c> 只在 (Verdict, Issue) 变化时发）。</summary>
+    private readonly Supervisor _supervisor;
+
+    /// <summary>崩溃日志（spec §4.8.2）：<c>RunCoreAsync</c> 捕获逃逸异常时写 <c>UncaughtException</c>（尽力而为）。</summary>
+    private readonly CrashLog _crashLog;
+
+    /// <summary>会话打开时命中"同 key 的未通知崩溃记录"的会话级标记（spec §4.8.1 / §7.2-27）；会话期内保持。</summary>
+    private volatile bool _crashDetectedAtOpen;
+
     /// <summary>当前重试的取消源（退避 sleep 与重试请求在飞时有效）；<c>null</c> = 没有重试在跑（spec §4.4.1）。</summary>
     /// <remarks>写：loop 线程（重试排定时建、<c>EndRetry</c>/<see cref="Dispose"/> 清）；读：<see cref="AbortAsync"/> /
     /// <see cref="AbortRetryAsync"/>（任意线程）——一律 <see cref="Volatile.Read{T}"/> / <see cref="Interlocked.Exchange{T}(ref T, T)"/>，
@@ -145,6 +154,8 @@ internal sealed class AgentLoop : IDisposable
     /// 测试注入立即完成或可阻塞的假实现（不传即默认，生产路径不经这里）。</param>
     /// <param name="cacheWarmDelay">预热定时器延迟接缝（spec §4.5）：<c>null</c> → <see cref="Task.Delay(TimeSpan, CancellationToken)"/>。</param>
     /// <param name="cacheWarmNowTicks">预热时钟接缝（spec §4.5）：<c>null</c> → <see cref="Stopwatch.GetTimestamp()"/>。</param>
+    /// <param name="crashLog">崩溃日志（spec §4.8.2）：<c>SessionHost</c> 经工厂传入同一实例；<c>null</c> = 自建 <c>new CrashLog(host.Files)</c>
+    /// （直接构造 loop 的单测不必改）。</param>
     /// <remarks>
     /// <para><b>参数从 <c>ModelOptions?</c> 换成整份 <see cref="AgentSessionOptions"/></b>（spec §7.12）：本段要的不止模型，
     /// 还有 <c>SystemPrompt</c> 与 <c>ThinkingLevel</c>——再开两个参数只会让装配链多两处"传什么"。</para>
@@ -166,7 +177,8 @@ internal sealed class AgentLoop : IDisposable
         PiSettings? settings = null,
         Func<TimeSpan, CancellationToken, Task>? retryDelay = null,
         Func<TimeSpan, CancellationToken, Task>? cacheWarmDelay = null,
-        Func<long>? cacheWarmNowTicks = null)
+        Func<long>? cacheWarmNowTicks = null,
+        CrashLog? crashLog = null)
     {
         if (options is null) throw new ArgumentNullException(nameof(options));
         if (state is null) throw new ArgumentNullException(nameof(state));
@@ -190,6 +202,9 @@ internal sealed class AgentLoop : IDisposable
         State = state;
         Queue = new TriggerQueue();
 
+        // 健康监督（P5.8 spec §4.8.1）：判定读同一份 Status；crashDetectedAtOpen 由工厂置位的会话级标记提供。
+        _supervisor = new Supervisor(state, _healthPolicy, () => _crashDetectedAtOpen);
+
         // 自动重试（P5.8 spec §4.4）：策略快照 + 初值开关（= policy.Enabled，只在此读一次；此后会话级开关是唯一判据）。
         // 写进 Status.AutoRetryEnabled——不经 loop 构造的裸 SessionState 仍是 false（SessionStateTests 的零值断言不动）。
         _retry = new RetryController(_retryPolicy, _retryPolicy.Enabled, retryDelay);
@@ -201,9 +216,10 @@ internal sealed class AgentLoop : IDisposable
 
         // P5.6 装配（spec §4.11 / §4.13）：工具结果闸门（host.Files 落 artifact）与压缩编排（三回调指回本类）。
         // Compactor 依赖 _model，必须在它之后建。
-        _artifacts = new ArtifactStore(
-            (host ?? throw new ArgumentNullException(nameof(host))).Files,
-            facts.Store?.Location);
+        var resolvedHost = host ?? throw new ArgumentNullException(nameof(host));
+        _artifacts = new ArtifactStore(resolvedHost.Files, facts.Store?.Location);
+        // 崩溃日志（P5.8 spec §4.8.2）：工厂传同一实例；直接构造 loop 未传时自建一份（同一 host.Files 的 crashes.json）。
+        _crashLog = crashLog ?? new CrashLog(resolvedHost.Files);
         _resultGate = new ResultGate(new ToolResultGate(_artifacts), facts);
         _compactor = new Compactor(
             facts, state, events, options, models, _model,
@@ -237,6 +253,33 @@ internal sealed class AgentLoop : IDisposable
 
     /// <summary>重试策略（P5.8 配置通道的出口；<see cref="PiSettings.RetryPolicy"/> 的快照）。</summary>
     internal RetryPolicy RetryPolicy => _retryPolicy;
+
+    /// <summary>崩溃日志（spec §4.8.2；Task 12 的 <c>BuildDiagnosticsAsync</c> 经 <c>AgentSession → 本属性</c> 读）。</summary>
+    internal CrashLog CrashLog => _crashLog;
+
+    /// <summary>标会话级 <c>crashDetectedAtOpen</c>（spec §4.8.1 / §7.2-27）：工厂在 <c>CrashDetected</c> 命中同 key 记录时调；会话期内保持。</summary>
+    internal void MarkCrashDetectedAtOpen() => _crashDetectedAtOpen = true;
+
+    /// <summary>健康报告（spec §4.8.1；<c>AgentSession.GetHealthAsync</c> 的转发目标）：<c>ct</c> 只取消等待。</summary>
+    /// <exception cref="ObjectDisposedException">loop 已 <see cref="Dispose"/>。</exception>
+    internal Task<HealthReport> GetHealthAsync(CancellationToken ct)
+    {
+        ThrowIfDisposed();
+        ct.ThrowIfCancellationRequested();
+
+        var facts = _facts ?? throw new ObjectDisposedException(nameof(AgentLoop));
+        var dispatcher = _dispatcher ?? throw new ObjectDisposedException(nameof(AgentLoop));
+        return Task.FromResult(_supervisor.GetHealth(facts, dispatcher));
+    }
+
+    /// <summary>崩溃记录（spec §4.8.2；<c>AgentSession.GetCrashesAsync</c> 的转发目标）：读 <c>crashes.json</c>，旧 → 新。</summary>
+    /// <exception cref="ObjectDisposedException">loop 已 <see cref="Dispose"/>。</exception>
+    internal Task<IReadOnlyList<CrashRecord>> GetCrashesAsync(CancellationToken ct)
+    {
+        ThrowIfDisposed();
+        ct.ThrowIfCancellationRequested();
+        return _crashLog.ReadAsync(ct);
+    }
 
     /// <summary>本会话的运行态：<c>Messages</c> / <c>Status</c> / <c>Partial</c>（spec §4.4）。</summary>
     /// <remarks><b>写者只有本类</b>（在 <see cref="_gate"/> 之内）：<c>AgentSession</c> 只转发读面。</remarks>
@@ -466,6 +509,10 @@ internal sealed class AgentLoop : IDisposable
             held = true;
             _ = EnsureIdleSignal();
 
+            // 心跳泵（spec §4.8.1）：压缩也可能很久，同样包一段泵；放门之前停泵并等收尾。
+            var heartbeatCts = new CancellationTokenSource();
+            var heartbeatTask = HeartbeatLoopAsync(heartbeatCts.Token);
+
             // 持门深度（D-353）：压缩期间 OnBeforeCompact 回调与 run 内同权——回调里重入注册 / 压缩 / 导航
             // 会看到深度 > 0 当场抛，而不是等门自锁。与放门 finally 的 −1 成对（同一方法内）。
             _runDepth.Value = _runDepth.Value + 1;
@@ -478,6 +525,7 @@ internal sealed class AgentLoop : IDisposable
             }
             finally
             {
+                await StopHeartbeatAsync(heartbeatCts, heartbeatTask).ConfigureAwait(false);
                 _runDepth.Value = _runDepth.Value - 1;
                 _gate.Release();
             }
@@ -1370,6 +1418,11 @@ internal sealed class AgentLoop : IDisposable
     {
         // 本次 run 的嵌套深度（spec §4.13）：入口 +1、外层 finally（放门那一处）−1。
         _runDepth.Value = _runDepth.Value + 1;
+
+        // 心跳泵（spec §4.8.1）：进入时启动、离开时取消并等收尾（外层 finally，放门之前）——
+        // 长工具 / 流式 / 退避期间没有 Phase 迁移，LastHeartbeatTicks 靠这里推进。
+        var heartbeatCts = new CancellationTokenSource();
+        var heartbeatTask = HeartbeatLoopAsync(heartbeatCts.Token);
         try
         {
             // ★ 局部捕获（builder check Q3 / spec §4.8-10）：Dispose() 会把字段置 null；关闭超时后仍在飞的 run
@@ -1862,7 +1915,9 @@ internal sealed class AgentLoop : IDisposable
                     {
                         // 不吞、也不重新抛（§4.6）：RunResult 就是"这次 run 怎么了"的报告载体；重新抛会让调用方
                         // 拿不到已经累出来的 Usage 与终态。真正的异常文本进 LastError。
+                        // 逃逸异常记一条崩溃记录（spec §4.8.2；只此一路，模型 StopReason.Error 是正常失败不记）。
                         failure = error;
+                        await RecordCrashAsync(error, options.SessionKey).ConfigureAwait(false);
                     }
                     finally
                     {
@@ -1977,8 +2032,9 @@ internal sealed class AgentLoop : IDisposable
                     }
                     catch (Exception error)
                     {
-                        // 落盘失败与 emit 的落盘失败同口径：成为本次 run 的失败原因（不再重试）。
+                        // 落盘失败与 emit 的落盘失败同口径：成为本次 run 的失败原因（不再重试）；同样是逃逸异常 → 记崩溃。
                         failure = error;
+                        await RecordCrashAsync(error, options.SessionKey).ConfigureAwait(false);
                         EndRetry(false, lastAssistant.ErrorMessage);
                         break;
                     }
@@ -2116,6 +2172,9 @@ internal sealed class AgentLoop : IDisposable
         }
         finally
         {
+            // 停心跳泵（spec §4.8.1）：放门之前取消并等它收尾——不留下未观察的后台任务，也不让放门后的静默期被旧泵写心跳。
+            await StopHeartbeatAsync(heartbeatCts, heartbeatTask).ConfigureAwait(false);
+
             // 嵌套深度出栈（spec §4.13）：与入口的 +1 配对，放在放门之前/之后都不影响（AsyncLocal 只沿本执行流）。
             _runDepth.Value = _runDepth.Value - 1;
 
@@ -2125,6 +2184,64 @@ internal sealed class AgentLoop : IDisposable
 
             // 注入触发的下一轮只在放门之后泵（P5.8 spec §4.6 / §7.2-24）：此刻门空闲，不会撞门 / 撞压缩校验。
             PumpInjectedTurns();
+        }
+    }
+
+    /// <summary>心跳泵（spec §4.8.1）：每 <c>min(1s, HeartbeatTimeout / 3)</c>（钳 ≥50ms）到点写一次 <see cref="SessionState.Beat"/>。</summary>
+    private async Task HeartbeatLoopAsync(CancellationToken ct)
+    {
+        var intervalMs = Math.Max(50.0, Math.Min(1000.0, _healthPolicy.HeartbeatTimeout.TotalMilliseconds / 3.0));
+        var interval = TimeSpan.FromMilliseconds(intervalMs);
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(interval, ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+
+            State.Beat();
+        }
+    }
+
+    /// <summary>停泵：取消 → 等它收尾 → 释放 CTS。<b>不抛</b>（收尾失败不能覆盖 run 的终态）。</summary>
+    private static async Task StopHeartbeatAsync(CancellationTokenSource cts, Task pump)
+    {
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        try
+        {
+            await pump.ConfigureAwait(false);
+        }
+        catch
+        {
+            // 泵只吞取消后退出；即使意外抛也不让它从 finally 出去（Dispatcher 已释放 / 门还没放）。
+        }
+
+        cts.Dispose();
+    }
+
+    /// <summary>写一条 <c>UncaughtException</c> 崩溃记录（spec §4.8.2）：尽力而为，任何失败都不影响 run 的终态。</summary>
+    private async Task RecordCrashAsync(Exception error, string sessionKey)
+    {
+        try
+        {
+            await _crashLog
+                .RecordAsync(CrashKind.UncaughtException, error.Message, error.StackTrace, sessionKey, CancellationToken.None)
+                .ConfigureAwait(false);
+        }
+        catch
+        {
+            // 崩溃记录是排障副本：写失败不能把 run 从 Failed 变成抛异常。
         }
     }
 
