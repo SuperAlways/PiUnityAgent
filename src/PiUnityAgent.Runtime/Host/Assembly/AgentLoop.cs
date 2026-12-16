@@ -82,6 +82,16 @@ internal sealed class AgentLoop : IDisposable
     private ContextSnapshotRecorder? _snapshots;
     private volatile bool _closing;
 
+    // —— 消息注入（P5.8，spec §4.6 / §7.2-16 / §7.2-24）——
+    // 忙时（_gate.CurrentCount == 0：run / 压缩 / 导航 / 注册事务持门）注入的普通消息先进 _pendingInjected，
+    // 在各持门操作释放门之前 / 之后的统一 flush 点按序落盘（保序：本轮所有 tool_result 之后才出现 custom_message）。
+    // _pendingTriggerTurns 是「待起一轮」标记：_opened == false（装配期）时留着，MarkOpened 后由 PumpInjectedTurns 起步。
+    // 三者都由 _injectedGate 护；_opened 用 volatile（MarkOpened 写、任意线程读）。
+    private readonly object _injectedGate = new object();
+    private readonly List<InjectedMessage> _pendingInjected = new List<InjectedMessage>();
+    private readonly List<string> _pendingTriggerTurns = new List<string>();
+    private volatile bool _opened;
+
     /// <summary>当前异步流持有会话门（<see cref="_gate"/>）的深度；<c>&gt; 0</c> = 门在手里（spec §4.13；D-353）。</summary>
     /// <remarks>
     /// <para><b>四个入口各自在同一方法内成对 +1 / −1</b>（AsyncLocal 只向被 await 的调用传播，不向调用方回写）：
@@ -393,6 +403,8 @@ internal sealed class AgentLoop : IDisposable
         if (mode == CompactionMode.Interrupt)
             await AbortAsync(AbortReason.Caller).ConfigureAwait(false);
 
+        CompactionResult? result = null;
+        var held = false;
         var reqCts = compactor.BeginPending(ct);
         try
         {
@@ -406,6 +418,7 @@ internal sealed class AgentLoop : IDisposable
                 return new CompactionResult(CompactionStatus.Cancelled, null, 0, 0, 0, 0, TimeSpan.Zero, null, null);
             }
 
+            held = true;
             _ = EnsureIdleSignal();
 
             // 持门深度（D-353）：压缩期间 OnBeforeCompact 回调与 run 内同权——回调里重入注册 / 压缩 / 导航
@@ -413,19 +426,34 @@ internal sealed class AgentLoop : IDisposable
             _runDepth.Value = _runDepth.Value + 1;
             try
             {
-                return await compactor.RunAsync(mode, p, reqCts.Token).ConfigureAwait(false);
+                result = await compactor.RunAsync(mode, p, reqCts.Token).ConfigureAwait(false);
             }
             finally
             {
                 _runDepth.Value = _runDepth.Value - 1;
                 _gate.Release();
-                SignalIdle();
             }
         }
         finally
         {
             compactor.EndPending(reqCts);
+
+            if (held)
+            {
+                // 注入排队（P5.8 spec §4.6 / §7.2-24）：门已释放 → 把压缩期间排队的注入按序落盘，再起待起一轮。
+                try
+                {
+                    await FlushPendingInjectedAsync().ConfigureAwait(false);
+                    PumpInjectedTurns();
+                }
+                finally
+                {
+                    SignalIdle();
+                }
+            }
         }
+
+        return result!;
     }
 
     /// <summary>中止正在跑与排队中的压缩，并等正在跑的那一个真正停下（spec §4.8；<c>AgentSession.AbortCompactionAsync</c> 的转发目标）。</summary>
@@ -666,7 +694,17 @@ internal sealed class AgentLoop : IDisposable
         {
             _runDepth.Value = _runDepth.Value - 1;
             _gate.Release();
-            SignalIdle();
+
+            // 注入排队（P5.8 spec §4.6 / §7.2-24）：门已释放 → 把导航期间排队的注入按序落盘，再起待起一轮。
+            try
+            {
+                await FlushPendingInjectedAsync().ConfigureAwait(false);
+                PumpInjectedTurns();
+            }
+            finally
+            {
+                SignalIdle();
+            }
         }
     }
 
@@ -719,6 +757,182 @@ internal sealed class AgentLoop : IDisposable
 
         // 裁决落盘后 UnresolvedQuarantineCount 归 0（IsIdle 可能变 true）：叫醒空闲等待者重查五项。
         SignalIdle();
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
+    // 消息注入（P5.8 spec §4.6 / §7.2-16 / §7.2-24）
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// <summary>注入一条消息（spec §4.6 / §7.2-16 / §7.2-24；<c>AgentSession</c> / <c>IToolContext</c> / <c>IExtensionHost</c> 三个入口共用）。</summary>
+    /// <param name="msg">注入消息（开关：<c>Display</c> / <c>Summarizable</c> / <c>TriggerTurn</c> / <c>ExcludeFromContext</c>）。</param>
+    /// <param name="ct">取消：入口检查一次（已取消 → <see cref="OperationCanceledException"/>）。</param>
+    /// <returns>
+    /// 落盘 / 入队完成的 Task（空闲立即写、忙时入队，都不等 run）；<c>TriggerTurn=true</c> 时后台起的一轮不 await。
+    /// </returns>
+    /// <remarks>
+    /// <para><b>时机</b>：空闲（含装配期）立即写 <c>custom_message</c> entry 并发 <c>EntryAppended</c> / <c>MessageInjected</c>；
+    /// 忙（<c>_gate.CurrentCount == 0</c>：run / 压缩 / 导航 / 注册事务持门）时普通消息进内存 <c>_pendingInjected</c>（保序），
+    /// 由各持门操作释放门前的 flush 点按序落盘（不会破坏 <c>toolCall</c> → <c>toolResult</c> 相邻）。
+    /// <c>ExcludeFromContext=true</c> 投影会跳过它，忙时也立即写。</para>
+    /// <para><b>TriggerTurn</b>：空闲且已 <see cref="MarkOpened"/> → 后台 <c>RunAsync(InjectedTrigger)</c>（不 await 调用方）；
+    /// 忙 / 装配期（<c>_opened == false</c>）只排「待起一轮」标记，由放门后的 <see cref="PumpInjectedTurns"/> 或
+    /// <see cref="MarkOpened"/> 起步。</para>
+    /// <para><b>守卫顺序</b>（spec §4.6）：disposed → ODE；<c>msg is null</c> → ANE；<c>ct</c> 已取消 → OCE；
+    /// 正在关闭 → <see cref="InvalidOperationException"/>(<c>session is closing</c>)。</para>
+    /// </remarks>
+    /// <exception cref="ObjectDisposedException">loop 已 <see cref="Dispose"/>。</exception>
+    /// <exception cref="ArgumentNullException"><paramref name="msg"/> 为 <c>null</c>。</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="ct"/> 已取消。</exception>
+    /// <exception cref="InvalidOperationException">会话正在关闭（<c>session is closing</c>）。</exception>
+    internal Task InjectMessageAsync(InjectedMessage msg, CancellationToken ct)
+    {
+        ThrowIfDisposed();
+        if (msg is null) throw new ArgumentNullException(nameof(msg));
+        ct.ThrowIfCancellationRequested();
+        if (_closing) throw new InvalidOperationException("session is closing");
+
+        return InjectCoreAsync(msg);
+    }
+
+    /// <summary><see cref="InjectMessageAsync"/> 的本体（守卫已过）：空闲立即写 / 忙时入队，均不等 run 完成。</summary>
+    private async Task InjectCoreAsync(InjectedMessage msg)
+    {
+        var facts = _facts ?? throw new ObjectDisposedException(nameof(AgentLoop));
+        var dispatcher = _dispatcher ?? throw new ObjectDisposedException(nameof(AgentLoop));
+
+        var busy = _gate.CurrentCount == 0;
+
+        if (!busy || msg.ExcludeFromContext)
+        {
+            await ExtensionRegistry.AppendInjectedMessageAsync(facts, dispatcher, msg).ConfigureAwait(false);
+
+            if (msg.TriggerTurn)
+            {
+                if (busy || !_opened)
+                {
+                    // 忙时 / 装配期只排标记：放门后的 Pump / MarkOpened 才起步（不在当前 run 里开新 run）。
+                    lock (_injectedGate) _pendingTriggerTurns.Add(msg.CustomType);
+                }
+                else
+                {
+                    ScheduleInjectedTurn(msg.CustomType);
+                }
+            }
+
+            return;
+        }
+
+        // 忙时普通消息（含 TriggerTurn）：进内存队列（保序），flush 时按序落盘并收集 TriggerTurn 标记。
+        int pendingCount;
+        lock (_injectedGate)
+        {
+            _pendingInjected.Add(msg);
+            pendingCount = _pendingInjected.Count;
+        }
+
+        State.SetPendingInjectedCount(pendingCount);
+    }
+
+    /// <summary>装配完成（工厂构造 <c>AgentSession</c> 之后的最后一句）：此后空闲 <c>TriggerTurn</c> 立即后台起一轮，并放行装配期攒下的标记。</summary>
+    internal void MarkOpened()
+    {
+        _opened = true;
+        PumpInjectedTurns();
+    }
+
+    /// <summary>把忙时排队的注入按入队顺序落盘（spec §4.6 / §7.2-24），并刷新 <c>PendingInjectedCount</c>。</summary>
+    /// <remarks>
+    /// <para><b>调用点</b>：<see cref="RunCoreAsync"/>（Core 循环返回之后、⑧ 收尾 / <c>RunEnded</c> 之前，仍持门）、
+    /// <see cref="CompactAsync"/> / <see cref="NavigateTreeAsync"/>（放门之后）、<c>ExtensionRegistry.RegisterAsync</c>（释放注册租约之前）。</para>
+    /// <para><b>TriggerTurn</b>：逐条如实写 <c>MessageInjected.TriggerTurn</c>，并把 customType 记入 <c>_pendingTriggerTurns</c>——
+    /// 由各自的放门后调用点 <see cref="PumpInjectedTurns"/> 起步。</para>
+    /// </remarks>
+    internal async Task FlushPendingInjectedAsync()
+    {
+        List<InjectedMessage> batch;
+        lock (_injectedGate)
+        {
+            if (_pendingInjected.Count == 0) return;
+            batch = new List<InjectedMessage>(_pendingInjected);
+            _pendingInjected.Clear();
+        }
+
+        var facts = _facts;
+        var dispatcher = _dispatcher;
+
+        try
+        {
+            if (facts is not null && dispatcher is not null)
+            {
+                foreach (var msg in batch)
+                {
+                    await ExtensionRegistry.AppendInjectedMessageAsync(facts, dispatcher, msg).ConfigureAwait(false);
+                    if (msg.TriggerTurn)
+                    {
+                        lock (_injectedGate) _pendingTriggerTurns.Add(msg.CustomType);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            int remaining;
+            lock (_injectedGate) remaining = _pendingInjected.Count;
+            State.SetPendingInjectedCount(remaining);
+            SignalIdle();
+        }
+    }
+
+    /// <summary>放门之后的统一时机：取走「待起一轮」标记，每个 customType 后台起一轮（spec §4.6 / §7.2-24）。</summary>
+    /// <remarks>
+    /// <para><b>调用点</b>：<see cref="RunCoreAsync"/> 最外层 finally 的 <c>_gate.Release()</c> 之后、
+    /// <see cref="CompactAsync"/> / <see cref="NavigateTreeAsync"/> 放门之后、<c>ExtensionRegistry.RegisterAsync</c>
+    /// 释放注册租约之后、<see cref="MarkOpened"/> 末尾。<b>不在 <c>RunAsync</c> 的等结果返回后调</b>——调用方 ct
+    /// 取消时 run 还在跑，此刻起下一轮会撞门 / 撞压缩校验。</para>
+    /// <para><c>_opened == false</c>（装配期）时列表留着，等 <see cref="MarkOpened"/>；closing / disposed 时不再起新 run。</para>
+    /// </remarks>
+    internal void PumpInjectedTurns()
+    {
+        if (!_opened) return;
+        if (_closing || Volatile.Read(ref _disposed) != 0) return;
+
+        string[] triggers;
+        lock (_injectedGate)
+        {
+            if (_pendingTriggerTurns.Count == 0) return;
+            triggers = _pendingTriggerTurns.ToArray();
+            _pendingTriggerTurns.Clear();
+        }
+
+        foreach (var customType in triggers) StartInjectedRun(customType);
+    }
+
+    /// <summary>排一个「待起一轮」：未 <see cref="MarkOpened"/> 时入列等装配完成；否则立即后台起一轮。</summary>
+    private void ScheduleInjectedTurn(string customType)
+    {
+        if (!_opened)
+        {
+            lock (_injectedGate) _pendingTriggerTurns.Add(customType);
+            return;
+        }
+
+        StartInjectedRun(customType);
+    }
+
+    /// <summary>后台起一轮注入触发的 run（fire-and-forget：不 await、异常记诊断、不炸调用方；spec §4.6）。</summary>
+    private void StartInjectedRun(string customType)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await RunAsync(new InjectedTrigger(customType), CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _facts?.ReportDiagnostic("注入触发的 run 失败：" + ex.GetType().Name);
+            }
+        });
     }
 
     /// <summary>设自动压缩开关：空闲立刻生效（<c>SetEnabledNow</c>），run 在跑则排队（<c>SetEnabledQueued</c>）等下一个边界（spec §4.8 / §7.14）。</summary>
@@ -1471,6 +1685,11 @@ internal sealed class AgentLoop : IDisposable
                     failure = error;
                 }
 
+                // 注入排队落盘（P5.8 spec §4.6 / §7.2-24）：Core 循环返回（本轮所有 tool_result 都已落盘）之后、
+                // ⑧ 收尾 / RunEnded 之前，把忙时排队的 custom_message 按入队顺序写出——保序：绝不会出现
+                // assistant(toolCalls) → custom_message → tool_result 的非法序列。
+                await FlushPendingInjectedAsync().ConfigureAwait(false);
+
                 // ⑧ 收尾：清队列（23 附四：run 结束必须清空——要么消费、要么报告）→ 算 RunResult（§4.6.1 的三档）
                 //    → 发 RunEnded → Phase→Idle → 同步丢弃计数。
                 //    剩余项**必须**随 RunResult.PendingAtEnd 交出去：只清不报就是把排队的句子静默丢掉（"投进去了、消失了"），
@@ -1534,6 +1753,9 @@ internal sealed class AgentLoop : IDisposable
             // 放门：**唯一一次** Release，且只有真拿到门才会执行到这里。
             // ④–⑦ 里任何一处抛——包括 emit 的落盘失败——都从这里走：门漏一次，这个会话此后再也跑不动。
             _gate.Release();
+
+            // 注入触发的下一轮只在放门之后泵（P5.8 spec §4.6 / §7.2-24）：此刻门空闲，不会撞门 / 撞压缩校验。
+            PumpInjectedTurns();
         }
     }
 
@@ -1858,6 +2080,14 @@ internal sealed class AgentLoop : IDisposable
         _extensions = null;
         _repeat = null;
         _snapshots = null;
+
+        // 注入（P5.8 spec §4.6）：关闸后不再起步；排队中的注入随拆件一起丢弃（已无落盘对象）。
+        _opened = false;
+        lock (_injectedGate)
+        {
+            _pendingInjected.Clear();
+            _pendingTriggerTurns.Clear();
+        }
     }
 
     /// <summary>租约：持 <see cref="_gate"/> 的凭据，<see cref="Dispose"/> 时还门（幂等）。</summary>

@@ -922,13 +922,27 @@ public sealed class ExtensionPrimitiveTests
         var transcript = rig.Recording!.Transcripts[^1];
         Assert.Contains(transcript, m => m is UserMessage && TextOf(m) == "张三好感 40 → 25");
 
+        // P5.8：两个开关不再抛——TriggerTurn 写出 entry 且事件如实（未 MarkOpened → 不开轮）；
+        // ExcludeFromContext 写出 entry（ExcludeFromContext = true）。
         var count = rig.Facts.Index.Path.Count;
-        var t = await Assert.ThrowsAsync<NotSupportedException>(() => host.InjectMessageAsync(
-            new InjectedMessage("x", "m.x", TriggerTurn: true), CancellationToken.None));
-        Assert.Equal("P5.8: InjectMessageAsync 的 TriggerTurn / ExcludeFromContext 还未实现", t.Message);
-        await Assert.ThrowsAsync<NotSupportedException>(() => host.InjectMessageAsync(
-            new InjectedMessage("x", "m.x", ExcludeFromContext: true), CancellationToken.None));
-        Assert.Equal(count, rig.Facts.Index.Path.Count);
+        await host.InjectMessageAsync(new InjectedMessage("x", "m.x", TriggerTurn: true), CancellationToken.None);
+        while (rig.Events.Drain(64) > 0) { }
+        var triggeredEntry = Assert.IsType<CustomMessageEntry>(rig.Facts.Index.Path[^1]);
+        Assert.Equal("m.x", triggeredEntry.CustomType);
+        Assert.Equal(count + 1, rig.Facts.Index.Path.Count);
+        var triggered = Assert.IsType<MessageInjectedPayload>(
+            seen.Last(e => e.Kind == AgentSessionEventKind.MessageInjected).Payload);
+        Assert.True(triggered.TriggerTurn);
+
+        await host.InjectMessageAsync(new InjectedMessage("x", "m.x", ExcludeFromContext: true), CancellationToken.None);
+        while (rig.Events.Drain(64) > 0) { }
+        var excludedEntry = Assert.IsType<CustomMessageEntry>(rig.Facts.Index.Path[^1]);
+        Assert.Equal(count + 2, rig.Facts.Index.Path.Count);
+        Assert.Equal(true, excludedEntry.ExcludeFromContext);
+        Assert.Equal(false, excludedEntry.Summarizable);
+        var excluded = Assert.IsType<MessageInjectedPayload>(
+            seen.Last(e => e.Kind == AgentSessionEventKind.MessageInjected).Payload);
+        Assert.False(excluded.TriggerTurn);
         await Assert.ThrowsAsync<ArgumentNullException>(() => host.InjectMessageAsync(null!, CancellationToken.None));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => host.InjectMessageAsync(
             new InjectedMessage("x", "m.x"), new CancellationToken(true)));

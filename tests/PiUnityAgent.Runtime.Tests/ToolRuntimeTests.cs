@@ -579,18 +579,34 @@ public sealed class ToolRuntimeTests
     }
 
     [Fact]
-    public async Task InjectMessageAsync_is_a_P5_8_placeholder()
+    public async Task InjectMessageAsync_routes_to_the_attached_injector()
     {
         var (registry, facts, state, _) = ToolRegistryFixtures.Create(tools: Array.Empty<ITool>());
+        var seen = new List<InjectedMessage>();
+        registry.AttachInjector((m, c) =>
+        {
+            seen.Add(m);
+            return Task.CompletedTask;
+        });
         var ctx = new ToolContext(
             facts, state, "k",
             new ToolInvocation("call-1", "call-1", "probe", new JsonObject()),
             new NestedCallRecorder("call-1"), registry);
 
-        var ex = await Assert.ThrowsAsync<NotImplementedException>(
-            () => ctx.InjectMessageAsync(new InjectedMessage("hi", "test.type"), CancellationToken.None));
+        var msg = new InjectedMessage("hi", "test.type");
+        await ctx.InjectMessageAsync(msg, CancellationToken.None);
+        Assert.Same(msg, Assert.Single(seen));
 
-        Assert.Contains("P5.8", ex.Message);
+        // 未接线的注册表 → InvalidOperationException("注入通道未接线")；接线拒收 null
+        var (bare, _, _, _) = ToolRegistryFixtures.Create(tools: Array.Empty<ITool>());
+        Assert.Throws<ArgumentNullException>(() => bare.AttachInjector(null!));
+        var bareCtx = new ToolContext(
+            facts, state, "k",
+            new ToolInvocation("call-1", "call-1", "probe", new JsonObject()),
+            new NestedCallRecorder("call-1"), bare);
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => bareCtx.InjectMessageAsync(msg, CancellationToken.None));
+        Assert.Equal("注入通道未接线", ex.Message);
     }
 
     [Fact]

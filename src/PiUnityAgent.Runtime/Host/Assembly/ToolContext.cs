@@ -22,8 +22,11 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 /// （<see cref="NestedCallRecorder"/>）与所属注册表（<see cref="IToolContext.ExecuteToolAsync"/> 的落点）。</para>
 /// <para><b><see cref="AppendEntry"/> 不发 <c>EntryAppended</c></b>（<c>21</c> §九 的生产端判据）：
 /// 工具私有状态不是会话事件，P5.6 才有扩展条目的广播。</para>
-/// <para><b><see cref="InjectMessageAsync"/> 是 P5.8 的票</b>：没有注入通道前明确抛
-/// <see cref="NotImplementedException"/>，不做"悄悄成功"的空实现。</para>
+/// <para><b><see cref="InjectMessageAsync"/> 转发到所属注册表</b>（P5.8，spec §4.6 / §7.2-22）：装配期
+/// <see cref="ToolRegistry.AttachInjector"/> 把它指向 <c>AgentLoop.InjectMessageAsync</c>（与
+/// <c>AgentSession.InjectMessageAsync</c> / <c>IExtensionHost.InjectMessageAsync</c> 同一路径）；未接线
+/// （如单测直接 new 的 <see cref="ToolContext"/>）→ <see cref="InvalidOperationException"/>（<c>注入通道未接线</c>），
+/// 不做"悄悄成功"的空实现。</para>
 /// </remarks>
 internal sealed class ToolContext : IToolContext
 {
@@ -84,7 +87,7 @@ internal sealed class ToolContext : IToolContext
 
     /// <inheritdoc />
     public Task InjectMessageAsync(InjectedMessage msg, CancellationToken ct = default)
-        => throw new NotImplementedException("P5.8: InjectMessageAsync");
+        => _registry.InjectAsync(msg, ct);
 
     /// <inheritdoc />
     public ValueTask<AgentToolCallOutcome> ExecuteToolAsync(string name, JsonNode? args, CancellationToken ct = default)

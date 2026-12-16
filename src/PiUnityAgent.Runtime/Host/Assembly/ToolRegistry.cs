@@ -97,6 +97,9 @@ internal sealed class ToolRegistry : IDisposable
     /// <summary>正在执行的顶层 <c>Accumulative</c> 写（<see cref="InFlightWrite"/> 的后备字段；<see cref="Volatile"/> 读写）。</summary>
     private ToolInvocation? _inFlightWrite;
 
+    /// <summary>注入通道（P5.8 spec §4.6 / §7.2-22）：装配期由工厂 <see cref="AttachInjector"/> 指向 <c>AgentLoop.InjectMessageAsync</c>；<c>null</c> = 未接线。</summary>
+    private Func<InjectedMessage, CancellationToken, Task>? _injector;
+
     private bool _disposed;
 
     /// <summary>合并 <paramref name="builtin"/> 与 <paramref name="user"/> 并登记全部注册项为初始 active。</summary>
@@ -946,6 +949,30 @@ internal sealed class ToolRegistry : IDisposable
 
     private static string Truncate(string text, int max)
         => text.Length <= max ? text : text.Substring(0, max);
+
+    // ═══════════════════════════════════════════════════════════════════
+    // 消息注入接线（P5.8 spec §4.6 / §7.2-22）
+    // ═══════════════════════════════════════════════════════════════════
+
+    /// <summary>挂上注入通道：工厂装配期把它指向 <c>AgentLoop.InjectMessageAsync</c>（三个入口共用同一条路径）。</summary>
+    /// <param name="injector">注入委托。</param>
+    /// <exception cref="ArgumentNullException"><paramref name="injector"/> 为 <c>null</c>。</exception>
+    internal void AttachInjector(Func<InjectedMessage, CancellationToken, Task> injector)
+    {
+        _injector = injector ?? throw new ArgumentNullException(nameof(injector));
+    }
+
+    /// <summary><see cref="ToolContext.InjectMessageAsync"/> 的落点：转发给已挂的注入器；未挂 → 明确抛。</summary>
+    /// <param name="msg">注入消息。</param>
+    /// <param name="ct">取消（透传给注入器）。</param>
+    /// <returns>注入器返回的 Task。</returns>
+    /// <exception cref="InvalidOperationException">尚未 <see cref="AttachInjector"/>（<c>注入通道未接线</c>）。</exception>
+    internal Task InjectAsync(InjectedMessage msg, CancellationToken ct)
+    {
+        var injector = Volatile.Read(ref _injector);
+        if (injector is null) throw new InvalidOperationException("注入通道未接线");
+        return injector(msg, ct);
+    }
 
     /// <summary>幂等（重复调用不抛）：置 <c>_disposed</c>，<b>不清任何依赖引用</b>。</summary>
     /// <remarks>

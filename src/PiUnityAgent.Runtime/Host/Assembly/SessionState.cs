@@ -45,6 +45,10 @@ internal sealed class SessionState
     /// <summary>本会话累计用量（<b>跨 run 累加</b>，不清零）。</summary>
     private Usage _usage = new Usage();
 
+    /// <summary><see cref="SetQueueState"/> 记下的队列积压条数：<c>PendingMessageCount = 本值 + PendingInjectedCount</c>（P5.8 Task 7）。</summary>
+    /// <remarks>受 <see cref="_gate"/> 护；两个 setter 都重算合成值（<c>AgentStatus.PendingMessageCount</c> 是派生快照，不单独存真相）。</remarks>
+    private int _queuePending;
+
     /// <summary>建一个空状态；<see cref="Status"/> 的 <c>SessionKey</c> 在这里定下来，其余字段取默认值。</summary>
     /// <exception cref="ArgumentNullException"><paramref name="sessionKey"/> 或 <paramref name="events"/> 为 <c>null</c>。</exception>
     internal SessionState(string sessionKey, EventDispatcher events)
@@ -278,10 +282,12 @@ internal sealed class SessionState
 
     /// <summary>换队列快照：排空策略 + 积压条数（spec §4.4 #15 / #29）。</summary>
     /// <remarks>
-    /// <c>AgentLoop</c> 在每次入队 / 出队 / 清空的<b>离散点</b>上各调一次，
+    /// <para><c>AgentLoop</c> 在每次入队 / 出队 / 清空的<b>离散点</b>上各调一次，
     /// 让 <see cref="Status"/> 保持新鲜而不用每帧重算（<c>19</c> §四）。<paramref name="pendingCount"/> 由调用方报，
-    /// 本类不持有队列（spec §4.4 分工：排队归 <c>TriggerQueue</c>）。
-    /// <b>可来自主线程</b>（入队后的离散点刷新，<c>AgentLoop.Enqueue</c>）——与 loop 线程的其它 setter 靠 <see cref="_gate"/> 串行化。
+    /// 本类不持有队列（spec §4.4 分工：排队归 <c>TriggerQueue</c>）。</para>
+    /// <para><b>可来自主线程</b>（入队后的离散点刷新，<c>AgentLoop.Enqueue</c>）——与 loop 线程的其它 setter 靠 <see cref="_gate"/> 串行化。</para>
+    /// <para><b>P5.8 起 <c>PendingMessageCount</c> 是合成值</b>（spec §4.6 / §7.2-16）：<paramref name="pendingCount"/> 是队列积压，
+    /// 再加当前 <see cref="AgentStatus.PendingInjectedCount"/>（忙时注入的排队数）。同值早退不换引用。</para>
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="policy"/> 为 <c>null</c>。</exception>
     internal void SetQueueState(QueuePolicy policy, int pendingCount)
@@ -290,11 +296,36 @@ internal sealed class SessionState
 
         lock (_gate)
         {
+            _queuePending = pendingCount;
             var current = Volatile.Read(ref _status);
+            var pendingMessageCount = pendingCount + current.PendingInjectedCount;
+            if (ReferenceEquals(current.QueuePolicy, policy) && current.PendingMessageCount == pendingMessageCount) return;
+
             Volatile.Write(ref _status, current with
             {
                 QueuePolicy = policy,
-                PendingMessageCount = pendingCount,
+                PendingMessageCount = pendingMessageCount,
+            });
+        }
+    }
+
+    /// <summary>换"忙时注入排队条数"（<c>Status.PendingInjectedCount</c>；P5.8 Task 7，spec §4.6 / §7.2-16）。</summary>
+    /// <remarks>
+    /// <para><c>PendingMessageCount</c> 重算为「队列积压（<see cref="_queuePending"/>）+ <paramref name="count"/>」——
+    /// <c>IsIdle</c> 派生读它，所以排队期间不算空闲。</para>
+    /// <para>同值早退不换引用（<c>19</c> §四：只在离散变化点换引用）。</para>
+    /// </remarks>
+    internal void SetPendingInjectedCount(int count)
+    {
+        lock (_gate)
+        {
+            var current = Volatile.Read(ref _status);
+            if (current.PendingInjectedCount == count) return;
+
+            Volatile.Write(ref _status, current with
+            {
+                PendingInjectedCount = count,
+                PendingMessageCount = _queuePending + count,
             });
         }
     }

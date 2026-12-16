@@ -133,61 +133,81 @@ internal sealed class ExtensionRegistry : IDisposable
         await _registerGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            using (await _loop.WaitRegistrationLeaseAsync(ct).ConfigureAwait(false))
+            var heldLease = false;
+            try
             {
-                // 注册事务自身也计入持门深度（D-353）：必须放在 WaitRegistrationLeaseAsync 之后（那一步保留
-                // _runDepth > 0 的 run 内检查）；与 finally 的 −1 成对，覆盖整个 InitializeAsync / 回滚 / 释放。
-                _loop.EnterGateDepth();
-                try
+                using (await _loop.WaitRegistrationLeaseAsync(ct).ConfigureAwait(false))
                 {
-                    var record = new ExtensionRecord(extension);
-                    lock (_lock) record.DiagnosticBase = _conflictDiagnostics.Count;
-                    var window = new ExtensionHost(this, record);
+                    heldLease = true;
+
+                    // 注册事务自身也计入持门深度（D-353）：必须放在 WaitRegistrationLeaseAsync 之后（那一步保留
+                    // _runDepth > 0 的 run 内检查）；与 finally 的 −1 成对，覆盖整个 InitializeAsync / 回滚 / 释放。
+                    _loop.EnterGateDepth();
                     try
                     {
+                        var record = new ExtensionRecord(extension);
+                        lock (_lock) record.DiagnosticBase = _conflictDiagnostics.Count;
+                        var window = new ExtensionHost(this, record);
                         try
                         {
-                            await extension.InitializeAsync(window, ct).ConfigureAwait(false);
+                            try
+                            {
+                                await extension.InitializeAsync(window, ct).ConfigureAwait(false);
+                            }
+                            catch
+                            {
+                                window.Close();
+                                Rollback(record);
+                                BestEffortDispose(extension);
+                                throw;
+                            }
+
+                            window.Close();
+
+                            bool disposed;
+                            lock (_lock)
+                            {
+                                disposed = _disposed;
+                                if (!disposed)
+                                {
+                                    record.Undo.Clear();
+                                    _records.Add(record);
+                                }
+                            }
+
+                            if (disposed)
+                            {
+                                Rollback(record);
+                                BestEffortDispose(extension);
+                                throw new ObjectDisposedException(nameof(ExtensionRegistry));
+                            }
+
+                            _context.InvalidateCatalog();
                         }
-                        catch
+                        finally
                         {
                             window.Close();
-                            Rollback(record);
-                            BestEffortDispose(extension);
-                            throw;
                         }
-
-                        window.Close();
-
-                        bool disposed;
-                        lock (_lock)
-                        {
-                            disposed = _disposed;
-                            if (!disposed)
-                            {
-                                record.Undo.Clear();
-                                _records.Add(record);
-                            }
-                        }
-
-                        if (disposed)
-                        {
-                            Rollback(record);
-                            BestEffortDispose(extension);
-                            throw new ObjectDisposedException(nameof(ExtensionRegistry));
-                        }
-
-                        _context.InvalidateCatalog();
                     }
                     finally
                     {
-                        window.Close();
+                        try
+                        {
+                            // 注入排队（P5.8 spec §4.6）：注册期间（持门）排队的 custom_message 在释放注册租约（放门）前
+                            // 按序落盘，避免永远滞留在 _pendingInjected 里（否则 PendingMessageCount 非 0、IsIdle 恒假）。
+                            await _loop.FlushPendingInjectedAsync().ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            _loop.ExitGateDepth();
+                        }
                     }
                 }
-                finally
-                {
-                    _loop.ExitGateDepth();
-                }
+            }
+            finally
+            {
+                // 放门之后才起「待起一轮」的后台 run（Pump 内部判 _opened：装配期保留给 MarkOpened）。
+                if (heldLease) _loop.PumpInjectedTurns();
             }
         }
         finally
@@ -759,20 +779,24 @@ internal sealed class ExtensionRegistry : IDisposable
         return _facts.GetCustomEntries(customType, max);
     }
 
-    /// <summary>说一句话：落成 <c>custom_message</c> 并依次发 <c>EntryAppended</c> / <c>MessageInjected</c>。</summary>
+    /// <summary>说一句话：落成 <c>custom_message</c> 并依次发 <c>EntryAppended</c> / <c>MessageInjected</c>（转发 loop 的同一路径）。</summary>
+    /// <remarks>
+    /// <para><b>P5.8 起不再有 <c>NotSupportedException</c> 边界</b>（spec §4.6）：三个入口（<c>AgentSession</c> /
+    /// <see cref="IToolContext"/> / <see cref="IExtensionHost"/>）共用 <see cref="AgentLoop.InjectMessageAsync"/>——
+    /// 空闲立即写、忙时排队、<c>ExcludeFromContext</c> 立即可写且投影跳过、<c>TriggerTurn</c> 由 loop 后台起一轮。</para>
+    /// <para>窗口关闭后（<c>InitializeAsync</c> 返回）本方法<b>照样可用</b>（不是注册面 8 个）；只受注册表销毁状态约束。</para>
+    /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="msg"/> 为 <c>null</c>。</exception>
     /// <exception cref="OperationCanceledException"><paramref name="ct"/> 已取消。</exception>
-    /// <exception cref="NotSupportedException"><c>TriggerTurn</c> 或 <c>ExcludeFromContext</c> 为 <c>true</c>（归 P5.8）。</exception>
+    /// <exception cref="InvalidOperationException">会话正在关闭（<c>session is closing</c>）。</exception>
     /// <exception cref="ObjectDisposedException">注册表已销毁。</exception>
     internal async Task InjectMessageAsync(InjectedMessage msg, CancellationToken ct)
     {
         ThrowIfDisposed();
         if (msg is null) throw new ArgumentNullException(nameof(msg));
         ct.ThrowIfCancellationRequested();
-        if (msg.TriggerTurn || msg.ExcludeFromContext)
-            throw new NotSupportedException("P5.8: InjectMessageAsync 的 TriggerTurn / ExcludeFromContext 还未实现");
 
-        await AppendInjectedMessageAsync(_facts, _events, msg).ConfigureAwait(false);
+        await _loop.InjectMessageAsync(msg, ct).ConfigureAwait(false);
     }
 
     /// <summary>会话状态快照（扩展在 <c>InitializeAsync</c> 里判断"现在什么状态"）。</summary>
@@ -791,6 +815,12 @@ internal sealed class ExtensionRegistry : IDisposable
     /// <param name="events">事件分发器（<c>EntryAppended</c> → <c>MessageInjected</c>）。</param>
     /// <param name="msg">注入消息。</param>
     /// <returns>盖过章的 <see cref="CustomMessageEntry"/>。</returns>
+    /// <remarks>
+    /// <para><b>P5.8 字段口径</b>（spec §4.6 / §7.2-16）：<c>ExcludeFromContext = true</c> 时
+    /// <c>Summarizable</c> 无意义 → 短路写 <c>false</c>；<c>ExcludeFromContext</c> 只在 <c>true</c> 时存 <c>true</c>，
+    /// 否则 <c>null</c>（正常投影）。<c>MessageInjected.TriggerTurn</c> 从此如实。</para>
+    /// <para><b>仍静态共用</b>：R16 劝告（<c>PrepareRequest</c>）与 <see cref="AgentLoop"/> 的注入排队都走这里。</para>
+    /// </remarks>
     internal static async Task<SessionEntry> AppendInjectedMessageAsync(SessionFacts facts, EventDispatcher events, InjectedMessage msg)
     {
         var entry = await facts.AppendAsync(new CustomMessageEntry
@@ -798,7 +828,8 @@ internal sealed class ExtensionRegistry : IDisposable
             CustomType = msg.CustomType,
             Content = MessageContent.From(msg.Text ?? string.Empty),
             Display = msg.Display,
-            Summarizable = msg.Summarizable,
+            Summarizable = msg.ExcludeFromContext ? false : msg.Summarizable,
+            ExcludeFromContext = msg.ExcludeFromContext ? true : null,
         }, CancellationToken.None).ConfigureAwait(false);
 
         events.Publish(AgentSessionEventKind.EntryAppended, new EntrySummary
@@ -812,7 +843,7 @@ internal sealed class ExtensionRegistry : IDisposable
             CustomType = msg.CustomType,
             Display = msg.Display,
             Summarizable = msg.Summarizable,
-            TriggerTurn = false,
+            TriggerTurn = msg.TriggerTurn,
         });
 
         return entry;

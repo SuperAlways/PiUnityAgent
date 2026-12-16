@@ -132,6 +132,9 @@ internal static class AgentSessionFactory
             var loop = new AgentLoop(facts, context, tools, guards, options, host, events, runtime, state, settings);
             created.Add(loop);
 
+            // 注入通道接线（P5.8 spec §4.6 / §7.2-22）：ToolContext.InjectMessageAsync → ToolRegistry → loop.InjectMessageAsync。
+            tools.AttachInjector(loop.InjectMessageAsync);
+
             // "extensions" —— 18 §二 第 ⑤ 步：扩展注册表 + 目录贡献（P5.7）。
             // 必须在 tools / context 之后造（要往上挂东西）、在收口之前（收口时要算初始工具表）；
             // 目录贡献回调指回注册表：下一次 GetCatalogAsync 起三栏（提示词 / 命令 / 扩展）与冲突诊断由它合成。
@@ -157,6 +160,10 @@ internal static class AgentSessionFactory
             // "agent" —— 18 §二 第 ⑥ 步：收口。mod 唯一能看到的对象。
             trace?.Step("agent");
             var agent = new AgentSession(key, facts, context, tools, loop, extensions, events, options, runtime);
+
+            // 装配完成（P5.8 spec §4.6）：注入从此"已打开"——空闲 TriggerTurn 立即后台起一轮，并放行装配期攒下的待起一轮。
+            // 必须是构造 agent 之后、返回之前的最后一句（Task 11 会在它之前插事件）。
+            loop.MarkOpened();
 
             // 所有权移交：这六件此后由 agent.DisposeAsync 倒序释放，工厂的 finally 不再碰。
             handedOff = true;

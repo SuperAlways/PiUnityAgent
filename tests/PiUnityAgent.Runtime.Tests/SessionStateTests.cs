@@ -453,6 +453,46 @@ public sealed class SessionStateTests
         Assert.Equal(2, state.Status.PendingWriteCount);     // 只动自己的字段
     }
 
+    /// <summary>P5.8 Task 7：<c>PendingMessageCount = 队列积压 + PendingInjectedCount</c>；两个 setter 都重算并支持同值早退。</summary>
+    [Fact]
+    public void PendingMessageCount_composes_queue_and_pending_injected_counts()
+    {
+        var (state, _) = NewState();
+        var policy = new QueuePolicy(QueueMode.All, QueueMode.All);
+
+        Assert.Equal(0, state.Status.PendingMessageCount);
+        Assert.Equal(0, state.Status.PendingInjectedCount);
+
+        state.SetQueueState(policy, 2);
+        Assert.Equal(2, state.Status.PendingMessageCount);
+        Assert.Equal(0, state.Status.PendingInjectedCount);
+
+        state.SetPendingInjectedCount(3);
+        Assert.Equal(3, state.Status.PendingInjectedCount);
+        Assert.Equal(5, state.Status.PendingMessageCount);
+        Assert.False(state.Status.IsIdle);
+
+        var afterInjected = state.Status;
+        state.SetPendingInjectedCount(3);                    // 同值早退：不换引用
+        Assert.Same(afterInjected, state.Status);
+
+        state.SetQueueState(policy, 1);                     // 队列变 → 重算 1 + 3
+        Assert.Equal(4, state.Status.PendingMessageCount);
+        Assert.Equal(3, state.Status.PendingInjectedCount);
+
+        state.SetPendingInjectedCount(0);
+        Assert.Equal(1, state.Status.PendingMessageCount);
+        Assert.Equal(0, state.Status.PendingInjectedCount);
+
+        var afterZero = state.Status;
+        state.SetPendingInjectedCount(0);
+        Assert.Same(afterZero, state.Status);
+
+        state.SetQueueState(policy, 0);
+        Assert.Equal(0, state.Status.PendingMessageCount);
+        Assert.True(state.Status.IsIdle);
+    }
+
     private static (SessionState State, EventDispatcher Events) NewState()
     {
         var events = new EventDispatcher(Key);
