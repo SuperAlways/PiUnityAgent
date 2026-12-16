@@ -1,6 +1,6 @@
 # 19 · AgentSession 对外面：38 项读 + 角色接口划分（2026-11-29）
 
-> **状态**：**v5.41**。**v5.41 改动（P5.6 收口，2026-12-15）**：A.3 与 B.6.3 补实现期记实——`ContextPreview` 4 字段定稿（D-306）；`GetContextUsageAsync.Tokens` 与 `Status.ContextTokens` 的**口径差**（spec §7.12）；`GetResourceCatalogAsync` 按 `IResourceSource.Roots` 扫描（D-308）。**v5.40 改动（P5.3 Task 1）**：**§四 `AgentStatus` 加第 32 个存值 `DroppedEventCount`**（`int`，`21` §7.3「丢事件必须可观测」一直要求，P5.0 按 `24-b` 冻结时漏了，**D-285**）；**B.6.10 的 `HealthIssue` 加第 7 个值 `EventBacklog`**（**追加在末尾**，不动已有顺序；同一决策）。
+> **状态**：**v5.42**。**v5.42 改动（P5.7 收口，2026-12-16）**：A.4e 补 `IExtensionHost.InjectMessageAsync` 的 P5.7 边界（普通路径写 `custom_message` + `EntryAppended` + `MessageInjected`；`TriggerTurn` / `ExcludeFromContext` → `NotSupportedException`；`AgentSession.InjectMessageAsync` 仍 P5.8）；A.5 记实 `RegisterExtensionAsync`（串行 + 等门 + 回滚 + 失败扩展 `DisposeAsync` 一次）/ `HasExtensionHandlers`（只认扩展 `On` 订阅）/ `ReloadAsync`（空闲检查 + 三档）；A.5c 记实 `Settings` / `Templates` no-op + 诊断、`All`；B.6.7 记实目录三栏填法（`Prompts` / `Commands` / `Extensions`）、`ExtensionInfo` 来源、缓存单引用 + 换引用触发点。**v5.41 改动（P5.6 收口，2026-12-15）**：A.3 与 B.6.3 补实现期记实——`ContextPreview` 4 字段定稿（D-306）；`GetContextUsageAsync.Tokens` 与 `Status.ContextTokens` 的**口径差**（spec §7.12）；`GetResourceCatalogAsync` 按 `IResourceSource.Roots` 扫描（D-308）。**v5.40 改动（P5.3 Task 1）**：**§四 `AgentStatus` 加第 32 个存值 `DroppedEventCount`**（`int`，`21` §7.3「丢事件必须可观测」一直要求，P5.0 按 `24-b` 冻结时漏了，**D-285**）；**B.6.10 的 `HealthIssue` 加第 7 个值 `EventBacklog`**（**追加在末尾**，不动已有顺序；同一决策）。
 > **v5.39 改动（P5.2 开工前）**：B.6.1 的 `SessionInfoEntry` **把「`ParentId` 恒 null」改成「可空，实现写当前 leaf，`Path` 跳过」**——恒 null 会让它是末条时 `leafId` 落在它身上、`Path` 只剩自己，**改名后重开游戏历史全丢**（**D-282**）。
 > **v5.38 改动**：B.6.1 的 `SessionInfoEntry` 补时代注——D-268⑦ 推翻「不带 `ParentId`」，改为继承 + 投影跳过。
 > **v5.37**。读面逐条重审完成；附录 A 角色接口（5 使用面 + 6 实现面 + 76 完整映射）；**附录 B 逐面定稿 A~I 全部完成（9 面收口）**。**对外成员 `Read 23 + Control 23 + Admin 9 = 55`**。
@@ -991,6 +991,8 @@ public sealed record InjectedMessage(
 
 **为什么扩展必须能调**：`26` §4.2 的 worldstate 全靠它——工具读到状态变化，扩展要把 delta 说给模型听。没有这个入口，“状态观测”这个能力就不存在（只存在于文档里）。
 
+> **P5.7 落点注（2026-12-16）**：`IExtensionHost.InjectMessageAsync` 已落 P5.7，但**只支持普通路径**（`TriggerTurn == false && ExcludeFromContext == false`）：写一条 `custom_message` entry（`CustomType` / `Text` → `Content` / `Display` / `Summarizable`），随后发 `EntryAppended(Kind=CustomMessage)` + `MessageInjected`（payload 的 `TriggerTurn` 恒 `false`）；`Source` 与 `TriggerTurn` / `ExcludeFromContext` 不持久化。两个开关任一为 `true` → `NotSupportedException("P5.8: InjectMessageAsync 的 TriggerTurn / ExcludeFromContext 还未实现")`（fail-closed，不写语义错误的 entry）。**`AgentSession.InjectMessageAsync` 与 `IToolContext.InjectMessageAsync` 仍是 `throw new NotImplementedException("P5.8: …")`**——P5.8 接上同一静态助手 `AppendInjectedMessageAsync` 并补 `TriggerTurn` 开轮 / 流式排队 / `ExcludeFromContext`。R16 劝告走同一个静态助手（`customType = "tool_repeat_advisory"`）。
+
 ### A.4f 扩展读回自己的状态
 
 `AppendEntry` 只写不读就是半个功能。扩展必须能读回自己的抽屉，否则“重启后恢复状态”“读上次基线做 diff”都做不了。
@@ -1046,6 +1048,11 @@ public interface IAgentSessionAdmin
 }
 // NavigateTreeAsync 不在 Admin：它移动 leafId（改会话状态），而且玩家会直接用它 → 归 Control（v5.25）
 ```
+
+> **P5.7 记实（2026-12-16）**：三个成员在 `AgentSession` 里都是一行转发到 `ExtensionRegistry`——
+> - **`RegisterExtensionAsync(ext, ct)`**：`RegisterAsync` 用 `SemaphoreSlim(1,1)` **串行**（并发两次排队）；等 `AgentLoop` 的 run / 压缩门（`WaitRegistrationLeaseAsync`）：空闲时立即初始化并生效，run / 压缩在飞时**等门**，在 run 内（工具 / 拦截 / 订阅回调里）调 → `InvalidOperationException`（不死等），closing → IOE，`ct` 取消 → OCE；`null` → ANE，disposed → ODE。`InitializeAsync` 抛 → **原样上抛**，已注册项按 undo 逆序**回滚**，失败扩展的 `DisposeAsync` 被调**一次**（异常吞）。成功不发新事件；同实例重复注册不查重。
+> - **`HasExtensionHandlers(kind)`**：`EventDispatcher.HasExtensionSubscriber`——**只认扩展的 `On` 订阅**（`isExtension: true`）；mod 直接 `session.Subscribe(...)` **不算**，6 个拦截 handler 也不算；退订或 5 连败自动退订后变 `false`；disposed → ODE。
+> - **`ReloadAsync(scope, ct)`**：空闲检查（`RequireIdleLease`：忙 → `InvalidOperationException`，**不等待**；closing → IOE）+ 按位执行三档（实际效果见 A.5c）；**不发事件**（D-178）；未知位 → `ArgumentOutOfRangeException`；`scope == 0` → no-op；disposed → ODE。
 
 ### A.5b 两个窄接口：凭据与目录管理
 
@@ -1122,6 +1129,8 @@ public sealed record ProbeResult(bool Ok, int? HttpStatus, string? Message);
 | 重建整个会话 | `DisposeAsync()` + 新建 |
 
 **前置条件**：要求空闲；有 run 在跑就抛 `InvalidOperationException`。不给 `waitForIdle` 参数——`WaitForIdleAsync` 已经有了，让调用方写两行，比框架多一种状态干净。
+
+> **P5.7 记实（2026-12-16）**：`ReloadAsync` 落 `ExtensionRegistry.ReloadAsync`——① 离开 run 门（`RequireIdleLease`）才执行：忙 → `InvalidOperationException("会话不空闲：有 run 正在运行")`；closing → IOE；disposed → ODE；`scope` 含未知位 → `ArgumentOutOfRangeException`；`scope == 0` → no-op。② **三档实际效果**：`Resources` = `ContextAssembler.InvalidateCatalog()` + 重扫 + `Status.ResourceErrorCount = 目录诊断中非 Info 的条数`（`GetResourceCatalogAsync` 换新引用，旧引用不变）；`Settings` / `Templates` 本阶段没有磁盘来源（设置是构造入参、系统提示词模板概念不存在）→ **no-op + 各记一条诊断**（不含正文，不抛）；`All` = `Resources` 重扫 + 两条诊断。③ **不发事件**（D-178）。
 
 ## A.6 76 个方法的完整映射
 
@@ -1628,7 +1637,7 @@ public sealed record TokenUsage(int Input, int Output, int CacheRead, int CacheW
 > **P5.6 记实（2026-12-15，D-306 / spec §7.12）**：
 > - **`ContextPreview` 4 字段**（`TODO` #39 关）：`public sealed record ContextPreview(string SystemPrompt, IReadOnlyList<Message> Messages, IReadOnlyList<ToolInfo> Tools, IReadOnlyList<SectionUsage> Sections);`。`SystemPrompt` = 生效的 system 文本（有 compaction 快照取快照、否则现拼四段）；`Messages` = 投影消息**不含 system**（`[SystemMessage(SystemPrompt), ..Messages]` 才是请求 messages，工具声明 `SystemMessage{ToolsAdded}` 除外）；`Tools` = active 工具目录项；`Sections` = 三分类分段（system / tools / messages）。
 > - **`GetContextUsageAsync.Tokens` 与 `Status.ContextTokens` 口径差**：前者是「**现在投影**」的混合估算（最后一次 assistant 实测 usage + 之后每条消息估算，`int?`，空上下文 → null）；后者是「**上一轮实际 usage**」（`TurnEnd` 用 `assistant.Usage` 的 `CalculateContextTokens` 写，压缩 / 导航完成 → null）。两者**可能不一致**：高频的数进 Status，明细按需查 `GetContextUsageAsync`；`Status.ContextWindow` / `ContextPercent` 随模型与响应更新（`SetModel` 重算 Percent）。
-> - **`GetResourceCatalogAsync` 的扫描记实**：按 `IResourceSource.Roots` 逐根扫描（`ResourceScanner` 直接 `System.IO` 读物理目录）；只认 `skills` / `lore` / `personas` 三前缀；`skills` 读 `SKILL.md` frontmatter（pi 格式），`lore` 的 `*.md` 正文进 system 的 `[lore]` 段，`personas` 只登记目录项；`Prompts` / `Commands` / `Extensions` 三栏留空（P5.7）；缓存单一引用，`ReloadAsync` 换引用归 P5.7。
+> - **`GetResourceCatalogAsync` 的扫描记实**：按 `IResourceSource.Roots` 逐根扫描（`ResourceScanner` 直接 `System.IO` 读物理目录）；只认 `skills` / `lore` / `personas` 三前缀；`skills` 读 `SKILL.md` frontmatter（pi 格式），`lore` 的 `*.md` 正文进 system 的 `[lore]` 段，`personas` 只登记目录项；`Prompts` / `Commands` / `Extensions` 三栏 P5.6 留空，**P5.7 已由注册表贡献填入**（见 B.6.7）；缓存单一引用，`ReloadAsync(Resources)` 换引用（P5.7 已落）；`Settings` / `Templates` 两档 no-op + 各一条诊断。
 
 **E 面净结果**：3 → **4**（Status 3 字段 + 3 查询，去重后），无砍；两个"改"一个为性能（每帧重建）、一个为正确性（统计被放弃分支）。
 
@@ -1969,6 +1978,8 @@ public enum DiagnosticSeverity { Info, Warning, Error }
 | 1 | `ResourceCatalog.Extensions` **要，只给摘要** | 工坊看"装了哪几个包、各注册几个工具"；否则只能从 `SourceName` 反推且拿不到版本 |
 | 2 | `extendResources` 由 `IResourceSource` 自聚合替代，**并在 `IExtensionApi` 加 `RegisterResourceSource`** | 扩展（编译期传入）也能贡献资源 |
 | 3 | `Status.ResourceErrorCount`（int）+ 详情走 catalog | 每帧带诊断列表太重；0 表示正常，点开再看 |
+
+> **P5.7 记实（2026-12-16）**：三栏已由 `ContextAssembler` 合成（`AttachExtensionCatalog(Func<ExtensionCatalogContribution>)` 回调；扫描列 + 注册表贡献列；诊断按 `(SourcePath, Message)` Ordinal 合并排序）——`Prompts` = 注册的 `IPromptTemplate` → `ResourceItem(Name, Description, SourcePath = SourceId, ModelVisible: true)`（**仍 `ResourceItem`**，`TODO` #51 关账）；`Commands` = `CommandDefinition`（`IsExpand: false`）+ `IPromptTemplate`（`IsExpand: true`），按 `(Name, IsExpand)` 排序；`Extensions` = 已注册扩展（**注册序**）→ `ExtensionInfo(Name = 扩展类型名, Version = 程序集版本, ToolCount = 成功 RegisterTool 调用次数)`（列表不排序；同名类型不合并）。工具同名原位覆盖（`ToolInfo.SourceName` 填扩展名）；命令 / 模板同名先注册者胜 + 一条 `Warning` 诊断（不抛不覆盖）；虚拟模型与物理模型撞名 → 诊断 + 忽略。**`ResourceCatalog` 缓存同一引用**，换引用触发点 = 注册成功（`RegisterAsync` / `RegisterTool` / `RegisterPromptTemplate` / `RegisterCommand`，含冲突诊断路径）/ 注册表 `InvalidateCatalog` / `ReloadAsync(Resources)`；`GetCatalogAsync` 恒回同一引用直到失效。
 
 **G 面净结果**：4 项 / 88 方法 → **16 个入口**；收敛最狠（88 → 16），但能力保留最完整——88 个里 70 多个本来就不是给外部用的。
 

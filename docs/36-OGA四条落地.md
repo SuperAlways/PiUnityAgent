@@ -1,6 +1,6 @@
 # 36 · OGA 四条落地：R16 / R17 / R18a / R18b（2026-12-13）
 
-> **状态**：**v1.1（2026-12-15，P5.6 收口落点注）**。**v1.1 改动**：§5.2 / §5.5 记 R18a 落点——**P5.6 闸门（`ToolResultGate`）/ P5.7 扩展链 + `tool_result_invalid`**（D-309 / D-319）；§6.1 记 **`IArtifactStore` 实现归 P5.6**（`ArtifactStore`；`read(artifact://)` 分支归 P6.1）（D-320）。本文是 `oga/90` 判定表的**落点定档**——判定（要不要引入）早已做完，本文只答"落在哪、什么形状、怎么删"。
+> **状态**：**v1.2（2026-12-16，P5.7 收口落点注）**。**v1.2 改动**：§3.3 注「默认值走 `RepeatGuard` 常量、不建实现类（F2 不动）」；§3.5 注「劝告在 `PrepareRequest` 写 `custom_message` entry + 当次请求 `AgentContext`；`EntryAppended` + `MessageInjected`」；§5.2 注「P5.7 完成：链 → 闸门」；§5.5 注「`tool_result_invalid` 已落 `ToolResultGate.Apply` 第一步（invalid 先于 16 KB）」。**v1.1（2026-12-15，P5.6 收口落点注）**。**v1.1 改动**：§5.2 / §5.5 记 R18a 落点——**P5.6 闸门（`ToolResultGate`）/ P5.7 扩展链 + `tool_result_invalid`**（D-309 / D-319）；§6.1 记 **`IArtifactStore` 实现归 P5.6**（`ArtifactStore`；`read(artifact://)` 分支归 P6.1）（D-320）。本文是 `oga/90` 判定表的**落点定档**——判定（要不要引入）早已做完，本文只答"落在哪、什么形状、怎么删"。
 > **上游**：`oga/90-判定表.md`（15 条判定，已有 6 / 部分 2 / 缺 4 / 改造 1 / 不引入 2）、`oga/10-四个设计详解.md`（四条的设计）、`jianghu/90`（需求池 R16–R18）。
 > **下游**：`35-扩展形状.md`（拦截顺序与注册面）、`24`（接口形状）、`20`（`customType` 登记）、`28`（配额与 `read`）、`29`（历史预算的洞）。
 > **本文不改 `Core`、不改 `Ai`、不新增 entry 类型、不改 55 个成员。** 四条全部靠 `Core` 已有的钩子 + 已有的 `AppendEntry` / `InjectMessageAsync` / `Details` 承载。
@@ -186,6 +186,8 @@ public interface IExactToolRepeatPolicy
 
 **至多一个**：注册两个抛 `InvalidOperationException`。理由：它只有一个消费者（框架的计数器），不像工具表可以多个；"两个策略谁生效"没有无需协商的答案。
 
+> **P5.7 落点注（2026-12-16）**：默认值走 `RepeatGuard` 常量（`DefaultAdvisoryThreshold = 3` / `DefaultTerminationThreshold = 5` / `DefaultExemptToolNames = { read, ls, grep }`），**不建实现 `IExactToolRepeatPolicy` 的默认类** → `ContractShapeDebtTests.F2` 白名单不动（仍只 `DefaultCompactionStrategy`）。`RegisterExactToolRepeatPolicy` 落 `ExtensionRegistry`（第二个 → IOE）；`RepeatGuard` 构造可注入 `reportDiagnostic` / `canonicalize` 可选回调（依赖方向不认 `SessionFacts`）。
+
 ### 3.4 拦截顺序：R16 在 Guard **之前**（修正上一轮的说法）
 
 > **修正记录**：上一轮（讲 A5 前因后果时）我说"R16 插在 Guard 之后、扩展之前"，理由是"策略不能绕过机制"。**这个顺序是错的**——R16 与 Guard **都是机制**，真正的分界线是"机制 vs 扩展拦截"；而 Guard 之后会让**被拒循环永远看不见**。
@@ -238,6 +240,8 @@ await host.InjectMessageAsync(new InjectedMessage(
 ```
 
 **七个字段全部有落点**（`19` v5.24 的 `InjectedMessage`）。
+
+> **P5.7 落点注（2026-12-16）**：劝告在 `AgentLoop` 的 `PrepareRequest` 注入——`ExtensionRegistry.AppendInjectedMessageAsync` 写一条 `custom_message` entry（`customType = "tool_repeat_advisory"`、`Display=false`、`Summarizable=false`）并发 `EntryAppended(Kind=CustomMessage)` + `MessageInjected`，同时把同文本 `UserMessage` 追进**当次请求**的 `AgentContext`（不改 `State.Messages`）；每请求最多一条（`TryTakeAdvisory` 取走即清）。计数 3 与 4 都落在 `[advisory, termination)` → 各暂存一条：5 次同参调用产生**两条**劝告 entry（「已连续 3 次」与「已连续 4 次」各一条；spec §9.1 T27 已按此改口径）。豁免工具仍更新计数；`CanonicalJson.Serialize` 异常 → 不计数 + 诊断、不拦（fail-open）。
 
 ### 3.6 两条必须认的账
 
@@ -407,6 +411,8 @@ Core.AfterToolCall（R2 接线的单个 delegate）
 **为什么闸门在最后**：mod 的改写是"业务加工"，框架的截断是"预算闸门"。闸门必须在最后——否则 mod 把 `Content` 换成一个更大的东西，闸门就形同虚设。
 
 > **P5.6 落点注（2026-12-15，D-319）**：**P5.6 = 闸门本体 `ToolResultGate`；P5.7 = 扩展链 + `tool_result_invalid`**。P5.6 在 `AgentLoopConfig.AfterToolCall` 先挂**单一 delegate**（`ToolResultGate.Apply`：16 KB = 16384 bytes，按 `TextContent` 块边界切、单块按 UTF-8 字符边界截、保留块 + 指路块 + `Details.code = tool_result_limit_exceeded` + 截断版落 entry）；P5.7 把同一 delegate 换成「扩展 `OnAfterToolCall` 链 → `ToolResultGate.Apply`」——**闸门代码不动**。只挂模型发起的顶层工具调用（`ToolRegistry.RunToolAsync` / 嵌套调用不进上下文、不挂闸门）。
+>
+> **P5.7 落地注（2026-12-16）**：**完成：链 → 闸门**——`AgentLoopConfig.AfterToolCall` 换成 `ResultGate.RunAsync(ctx, extensionRegistry, ct)`：先按注册序跑 `OnAfterToolCall` 快照链（改写型接力、Core `Finalize` 同款 patch 语义、异常跳过 + 诊断），再把结果交 `ToolResultGate.Apply`；未改任何东西回 `null`，改过则回完整终态 patch。闸门只加了 `tool_result_invalid` 第一步。
 
 **为什么不是"工具自己截断"**：`28` 的 `read` / `grep` 已经在自己截断了，但那是**工具语义**（保护工具自己的内存 / IO / 渲染），不是**预算语义**。而且 `28` 的 `read` 截断线是 50KB ≈ 12.5K token，**本身就超预算**。
 
@@ -460,6 +466,8 @@ Core.AfterToolCall（R2 接线的单个 delegate）
 **`tool_policy_changed` 不需要**（没有 `policyRevision`，锚点三）。
 
 > **P5.6 落点注（2026-12-15）**：`tool_result_limit_exceeded` 已随 `ToolResultGate` 在 P5.6 落地（`Details.code` 写 `ToolFailureCode.tool_result_limit_exceeded`，`IsError` 不变，原有 `Details` 字段深拷贝保留）；**`tool_result_invalid`（`Content` 块类型检查）归 P5.7**——与扩展链一起落，三码的第三个。
+>
+> **P5.7 落地注（2026-12-16）**：`tool_result_invalid` 已落 `ToolResultGate.Apply` 第一步——`Content` 块只许 `TextContent` / `ImageContent`（其余块含 `null` 元素 → invalid）→ 单一 `TextContent`（逐字 `"Tool result contains unsupported content blocks: only text and image are allowed."`）+ `IsError = true` + `Details` 深拷贝写 `code = tool_result_invalid`（原不是 `JsonObject` 则新建只带 `code`）；**invalid 先于 16 KB 截断**（不落 artifact）。合法块仍走原截断逻辑（一个字不改）。
 
 **`Details.code` 的所有权归框架**：mod 要自定义分类用 `Details.modCode` 或自己的键。理由：`code` 是跨 mod 的统计口径，允许多人写就没有口径。
 
