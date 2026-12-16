@@ -118,6 +118,92 @@ file sealed class InjectThenThrowCompactionStrategy : ICompactionStrategy
         => throw new InvalidOperationException("unreachable");
 }
 
+/// <summary>工具内执行回调的测试工具（<c>RunCoreAsync</c> 边界 flush 竞态回归用）。</summary>
+file sealed class InjectOnExecuteTool : ITool
+{
+    private readonly Func<IToolContext, CancellationToken, Task> _onExecute;
+
+    internal InjectOnExecuteTool(string name, Func<IToolContext, CancellationToken, Task> onExecute)
+    {
+        Name = name;
+        _onExecute = onExecute;
+    }
+
+    public string Name { get; }
+    public string Description => string.Empty;
+    public JsonObject Parameters { get; } = new JsonObject { ["type"] = "object" };
+    public SideEffectKind SideEffect => SideEffectKind.Idempotent;
+    public ToolExecutionMode ExecutionMode => ToolExecutionMode.Sequential;
+    public JsonNode? PrepareArguments(JsonObject raw) => raw;
+
+    public async Task<AgentToolResult> ExecuteAsync(ToolInvocation invocation, IToolContext ctx, CancellationToken ct)
+    {
+        await _onExecute(ctx, ct).ConfigureAwait(false);
+        return new AgentToolResult { Content = new ContentBlock[] { new TextContent { Text = "ok" } } };
+    }
+}
+
+/// <summary>按正文分闸门阻塞 <see cref="CustomMessageEntry"/> 落盘的 store（F2 residual 确定性交错回归用）。</summary>
+/// <remarks>非 custom_message 的 entry（header / MessageEntry 等）直接完成；每个正文的首次写会卡在对应闸门上，
+/// 等测试 <see cref="Release"/> 后放行。</remarks>
+file sealed class GatedCustomMessageStore : ISessionStore
+{
+    private readonly object _gate = new object();
+    private readonly Dictionary<string, TaskCompletionSource<bool>> _entered = new Dictionary<string, TaskCompletionSource<bool>>(StringComparer.Ordinal);
+    private readonly Dictionary<string, TaskCompletionSource<bool>> _release = new Dictionary<string, TaskCompletionSource<bool>>(StringComparer.Ordinal);
+
+    internal Task Entered(string text)
+    {
+        lock (_gate) return GateOf(_entered, text).Task;
+    }
+
+    internal void Release(string text)
+    {
+        TaskCompletionSource<bool> tcs;
+        lock (_gate) tcs = GateOf(_release, text);
+        tcs.TrySetResult(true);
+    }
+
+    public string? Location => "gated-custom-message.jsonl";
+
+    public bool Exists => true;
+
+    public async Task AppendAsync(FileEntry entry, CancellationToken ct)
+    {
+        if (entry is CustomMessageEntry custom)
+        {
+            var text = EntrySerializer.ExtractText(custom.Content);
+            TaskCompletionSource<bool> entered, release;
+            lock (_gate)
+            {
+                entered = GateOf(_entered, text);
+                release = GateOf(_release, text);
+            }
+
+            entered.TrySetResult(true);
+            await release.Task.ConfigureAwait(false);
+        }
+    }
+
+    public Task<IReadOnlyList<FileEntry>> ReadAllAsync(CancellationToken ct)
+        => Task.FromResult<IReadOnlyList<FileEntry>>(Array.Empty<FileEntry>());
+
+    public Task FlushAsync(CancellationToken ct) => Task.CompletedTask;
+
+    public Task DeleteAsync(CancellationToken ct) => Task.CompletedTask;
+
+    private static TaskCompletionSource<bool> GateOf(Dictionary<string, TaskCompletionSource<bool>> map, string key)
+    {
+        if (!map.TryGetValue(key, out var tcs))
+        {
+            tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            map[key] = tcs;
+        }
+
+        return tcs;
+    }
+}
+
 /// <summary>摘要挂起、由测试放行的压缩策略（自动压缩窗口的注入回归用）。</summary>
 file sealed class GatedCompactionStrategy : ICompactionStrategy
 {
@@ -389,13 +475,15 @@ public sealed class InjectionDrainTests
         })).ToArray();
         await Task.WhenAll(workersTasks);
 
+        // 最后一条注入留在队列里（不手动 flush）：必须由 run 放门后的统一收尾刷走。
+        await loop.InjectMessageAsync(new InjectedMessage("final", "yaolao.final"), CancellationToken.None);
+        Assert.Equal(1, loop.State.Status.PendingInjectedCount);
+
         gate.Release();
         var result = await runTask.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(RunStatus.Completed, result.Status);
 
-        // 收尾空队列 flush：旧实现在空队列早退时不会把计数写回 0（陈旧 1 会一直留着）。
-        await loop.FlushPendingInjectedAsync();
-        await loop.FlushPendingInjectedAsync();
+        // 不再调用任何手动 flush：放门后的收尾必须已把队列清空、计数归 0、IsIdle 成立。
         Assert.Equal(0, loop.State.Status.PendingInjectedCount);
         Assert.Equal(0, loop.State.Status.PendingMessageCount);
 
@@ -448,5 +536,114 @@ public sealed class InjectionDrainTests
             .Select(e => Assert.IsType<RunStartedPayload>(e.Payload)));
         Assert.Equal(TriggerKind.Injected, run.Trigger.Kind);
         Assert.Equal("yaolao.trigger", Assert.IsType<InjectedTrigger>(run.Trigger).CustomType);
+    }
+
+    /// <summary>F2 residual 回归（RunCoreAsync finally）：在边界 flush 已取快照、仍持门写盘的窗口里入队的注入，
+    /// 必须在放门后的统一收尾里被刷走（不再需要下一次操作 / 手动 flush）。</summary>
+    [Fact]
+    public async Task Run_finally_flushes_injection_queued_while_the_boundary_flush_is_in_flight()
+    {
+        var store = new GatedCustomMessageStore();
+        var faux = new FauxProvider();
+        var port = new FauxModelPort(faux);
+        AgentLoop? loopRef = null;
+        var tool = new InjectOnExecuteTool("inject-a", async (_, _) =>
+        {
+            await loopRef!.InjectMessageAsync(new InjectedMessage("A", "t.a"), CancellationToken.None).ConfigureAwait(false);
+        });
+        var (loop, _, _, facts) = TestLoop.Create(store: store, models: port, tools: new ITool[] { tool });
+        loopRef = loop;
+
+        faux.SetResponses(new[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage(
+                new ContentBlock[] { Faux.ToolCall("inject-a", new JsonObject(), "c1") }, StopReason.ToolUse)),
+            new FauxResponseStep.Response(Faux.AssistantMessage("done")),
+        });
+
+        var runTask = loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+
+        // ① 工具里注入的 A 进队列；run 收尾的主 flush 取走 A 后卡在写盘（仍持门）。
+        await store.Entered("A").WaitAsync(TimeSpan.FromSeconds(5));
+        await loop.InjectMessageAsync(new InjectedMessage("C", "t.c"), CancellationToken.None);
+        Assert.Equal(1, loop.State.Status.PendingInjectedCount);
+        store.Release("A");
+
+        // ② 放门后的统一收尾把 C 刷出并卡在写盘；此刻再注入 D（与边界 flush 竞态）。
+        await store.Entered("C").WaitAsync(TimeSpan.FromSeconds(5));
+        await loop.InjectMessageAsync(new InjectedMessage("D", "t.d"), CancellationToken.None);
+        Assert.Equal(1, loop.State.Status.PendingInjectedCount);
+        store.Release("C");
+
+        // ③ 旧实现（放门前 flush + 放门后只 Pump）在这里永远等不到 D；修复后统一收尾的多轮 drain 会刷出 D。
+        await store.Entered("D").WaitAsync(TimeSpan.FromSeconds(5));
+        store.Release("D");
+
+        var result = await runTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(RunStatus.Completed, result.Status);
+        Assert.Equal(0, loop.State.Status.PendingInjectedCount);
+        Assert.Equal(0, loop.State.Status.PendingMessageCount);
+        Assert.True(loop.State.Status.IsIdle);
+        Assert.Equal(
+            new[] { "t.a", "t.c", "t.d" },
+            facts.Index.Path.OfType<CustomMessageEntry>().Select(e => e.CustomType).ToArray());
+    }
+
+    /// <summary>F2 residual 回归（RegisterAsync）：注册租约释放后、post-release flush 写盘途中入队的注入
+    /// 必须被多轮 drain 刷走；<c>TriggerTurn</c> 也要在放门后 Pump 起步。</summary>
+    [Fact]
+    public async Task Register_flushes_injection_queued_while_post_release_flush_is_in_flight_and_pumps()
+    {
+        var store = new GatedCustomMessageStore();
+        using var rig = new ExtensionTestRig(store: store);
+        rig.Loop.MarkOpened();
+        await rig.Facts.AppendAsync(new MessageEntry
+        {
+            Message = new UserMessage { Content = MessageContent.From("hi"), Timestamp = 1 },
+        }, CancellationToken.None);   // 先写 header：之后 custom_message 直接落 store
+
+        var seen = new List<AgentSessionEvent>();
+        using var sub = rig.Events.Subscribe(seen.Add, kinds: null);
+        rig.Faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("注册触发的一轮")) });
+
+        var ext = new RecordingExtension(async (host, ct) =>
+        {
+            await host.InjectMessageAsync(new InjectedMessage("A", "t.a"), CancellationToken.None).ConfigureAwait(false);
+        });
+        var registerTask = rig.Registry.RegisterAsync(ext, CancellationToken.None);
+
+        // ① 初始化期注入的 A 进队列；释放租约后的统一收尾取走 A 写盘并卡住。
+        await store.Entered("A").WaitAsync(TimeSpan.FromSeconds(5));
+        await rig.Loop.InjectMessageAsync(new InjectedMessage("C", "t.c"), CancellationToken.None);
+        Assert.Equal(1, rig.State.Status.PendingInjectedCount);
+        store.Release("A");
+
+        // ② C 写入途中再注入 D（TriggerTurn）；旧实现（租约内 flush，释放后只 Pump）不会刷出 C / D。
+        await store.Entered("C").WaitAsync(TimeSpan.FromSeconds(5));
+        await rig.Loop.InjectMessageAsync(
+            new InjectedMessage("D", "t.d", TriggerTurn: true), CancellationToken.None);
+        Assert.Equal(1, rig.State.Status.PendingInjectedCount);
+        store.Release("C");
+
+        await store.Entered("D").WaitAsync(TimeSpan.FromSeconds(5));
+        store.Release("D");
+        await registerTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // 注册租约放门后的 Pump：D 的 TriggerTurn 起了一轮 InjectedTrigger。
+        await WaitUntilAsync(() => rig.Faux.State.CallCount == 1, "register post-release pump");
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        await rig.Loop.WaitForIdleAsync(cts.Token);
+        rig.Events.Drain();
+
+        Assert.Equal(0, rig.State.Status.PendingInjectedCount);
+        Assert.Equal(0, rig.State.Status.PendingMessageCount);
+        Assert.True(rig.State.Status.IsIdle);
+        Assert.Equal(
+            new[] { "t.a", "t.c", "t.d" },
+            rig.Facts.Index.Path.OfType<CustomMessageEntry>().Select(e => e.CustomType).ToArray());
+        var run = Assert.Single(seen.Where(e => e.Kind == AgentSessionEventKind.RunStarted)
+            .Select(e => Assert.IsType<RunStartedPayload>(e.Payload)));
+        Assert.Equal(TriggerKind.Injected, run.Trigger.Kind);
+        Assert.Equal("t.d", Assert.IsType<InjectedTrigger>(run.Trigger).CustomType);
     }
 }

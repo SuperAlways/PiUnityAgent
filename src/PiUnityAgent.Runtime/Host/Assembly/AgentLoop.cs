@@ -110,13 +110,18 @@ internal sealed class AgentLoop : IDisposable
 
     // —— 消息注入（P5.8，spec §4.6 / §7.2-16 / §7.2-24）——
     // 忙时（_gate.CurrentCount == 0：run / 压缩 / 导航 / 注册事务持门）注入的普通消息先进 _pendingInjected，
-    // 在各持门操作释放门之前 / 之后的统一 flush 点按序落盘（保序：本轮所有 tool_result 之后才出现 custom_message）。
+    // 在各持门操作释放门 / 租约**之后**的统一 flush 点按序落盘（保序：本轮所有 tool_result 之后才出现 custom_message）。
     // _pendingTriggerTurns 是「待起一轮」标记：_opened == false（装配期）时留着，MarkOpened 后由 PumpInjectedTurns 起步。
     // 三者都由 _injectedGate 护；_opened 用 volatile（MarkOpened 写、任意线程读）。
     private readonly object _injectedGate = new object();
     private readonly List<InjectedMessage> _pendingInjected = new List<InjectedMessage>();
     private readonly List<string> _pendingTriggerTurns = new List<string>();
     private volatile bool _opened;
+
+    // 注入批落盘的串行门（F2 residual）：边界 flush 与注入方自排的 drain 可能并发调用 FlushPendingInjectedAsync——
+    // 串行化保证批次快照 / 写盘顺序 / 计数收尾不交错（避免两批同时写盘导致后入队的消息先落盘）。
+    // 锁序：_gate（drain 占门时）→ _flushGate → _injectedGate；Flush 自身不回头拿 _gate。
+    private readonly SemaphoreSlim _flushGate = new SemaphoreSlim(1, 1);
 
     /// <summary>当前异步流持有会话门（<see cref="_gate"/>）的深度；<c>&gt; 0</c> = 门在手里（spec §4.13；D-353）。</summary>
     /// <remarks>
@@ -892,46 +897,57 @@ internal sealed class AgentLoop : IDisposable
     }
 
     /// <summary><see cref="InjectMessageAsync"/> 的本体（守卫已过）：空闲立即写 / 忙时入队，均不等 run 完成。</summary>
+    /// <remarks>
+    /// <para><b>F2 residual（判定 busy + 入队原子化）</b>：<c>_gate.CurrentCount == 0</c> 的读取与
+    /// <c>_pendingInjected.Add</c> 放在同一把 <c>_injectedGate</c> 里。所有持门操作都在<b>真正放门之后</b>做边界
+    /// flush（且 flush 取快照也拿 <c>_injectedGate</c>）：注入方要么在放门前入队（边界 flush 看得见），要么在放门后
+    /// 读到空闲走空闲直写——不存在「看到 busy 入队、但边界 flush 已跑完」的永久滞留。</para>
+    /// <para><b>自排 drain 兜底</b>：入队后仍尝试 <see cref="DrainPendingInjectedIfGateFreeAsync"/>（门空闲则抢门刷干净；
+    /// 门仍被占则它会在放门后收尾）。</para>
+    /// </remarks>
     private async Task InjectCoreAsync(InjectedMessage msg)
     {
         var facts = _facts ?? throw new ObjectDisposedException(nameof(AgentLoop));
         var dispatcher = _dispatcher ?? throw new ObjectDisposedException(nameof(AgentLoop));
 
-        var busy = _gate.CurrentCount == 0;
-
-        if (!busy || msg.ExcludeFromContext)
+        bool busy;
+        bool queued = false;
+        lock (_injectedGate)
         {
-            await ExtensionRegistry.AppendInjectedMessageAsync(facts, dispatcher, msg).ConfigureAwait(false);
-
-            if (msg.TriggerTurn)
+            // 与 enqueue 同一临界区：见 remarks 的 F2 residual 说明。锁序 _injectedGate → SessionState._gate。
+            busy = _gate.CurrentCount == 0;
+            if (busy && !msg.ExcludeFromContext)
             {
-                if (busy || !_opened)
-                {
-                    // 忙时 / 装配期只排标记：放门后的 Pump / MarkOpened 才起步（不在当前 run 里开新 run）。
-                    lock (_injectedGate) _pendingTriggerTurns.Add(msg.CustomType);
-                }
-                else
-                {
-                    ScheduleInjectedTurn(msg.CustomType);
-                }
+                // 忙时普通消息（含 TriggerTurn）：进内存队列（保序），flush 时按序落盘并收集 TriggerTurn 标记。
+                // Finding 2b：队列与 State.PendingInjectedCount 同锁更新（在锁外写会被并发 flush 写 0 后回写成 1）。
+                _pendingInjected.Add(msg);
+                State.SetPendingInjectedCount(_pendingInjected.Count);
+                queued = true;
             }
+        }
 
+        if (queued)
+        {
+            // 入队后门可能已经放了（且它的边界 flush 可能已取过快照）：立刻尝试自排 drain——
+            // 门空闲则抢门刷干净；门被占则由当前持门操作的放门后边界 flush 收尾。
+            await DrainPendingInjectedIfGateFreeAsync().ConfigureAwait(false);
             return;
         }
 
-        // 忙时普通消息（含 TriggerTurn）：进内存队列（保序），flush 时按序落盘并收集 TriggerTurn 标记。
-        // Finding 2b：队列与 State.PendingInjectedCount 在同一把 _injectedGate 里一起改（锁序 _injectedGate → SessionState._gate）——
-        // 在锁外写计数会被并发的 flush 写 0 覆盖后又写回 1（队列已空、计数非 0 → IsIdle 永假）。
-        lock (_injectedGate)
-        {
-            _pendingInjected.Add(msg);
-            State.SetPendingInjectedCount(_pendingInjected.Count);
-        }
+        await ExtensionRegistry.AppendInjectedMessageAsync(facts, dispatcher, msg).ConfigureAwait(false);
 
-        // Finding 2 边界竞态：判定 busy 时门还被占着，但入队前门已经放了 —— 此刻没人会替我们做边界 flush。
-        // 自己抢一次空闲门把队列落盘并起待起一轮（抢不到说明别的操作正持门，它会走自己的边界收尾）。
-        if (_gate.CurrentCount > 0)
-            await DrainPendingInjectedIfGateFreeAsync().ConfigureAwait(false);
+        if (msg.TriggerTurn)
+        {
+            if (busy || !_opened)
+            {
+                // 忙时 / 装配期只排标记：放门后的 Pump / MarkOpened 才起步（不在当前 run 里开新 run）。
+                lock (_injectedGate) _pendingTriggerTurns.Add(msg.CustomType);
+            }
+            else
+            {
+                ScheduleInjectedTurn(msg.CustomType);
+            }
+        }
     }
 
     /// <summary>装配完成（工厂构造 <c>AgentSession</c> 之后的最后一句）：此后空闲 <c>TriggerTurn</c> 立即后台起一轮，并放行装配期攒下的标记。</summary>
@@ -944,71 +960,81 @@ internal sealed class AgentLoop : IDisposable
     /// <summary>把忙时排队的注入按入队顺序落盘（spec §4.6 / §7.2-24），并刷新 <c>PendingInjectedCount</c>。</summary>
     /// <remarks>
     /// <para><b>调用点</b>：<see cref="RunCoreAsync"/>（Core 循环返回之后、⑧ 收尾 / <c>RunEnded</c> 之前，仍持门）、
-    /// <see cref="CompactAsync"/> / <see cref="NavigateTreeAsync"/>（放门之后）、<c>ExtensionRegistry.RegisterAsync</c>（释放注册租约之前）。</para>
+    /// 各持门操作的<b>放门之后</b>统一收尾（<see cref="FinishGateReleaseAsync"/> / <see cref="DrainPendingInjectedIfGateFreeAsync"/>，
+    /// 含 <c>RunCoreAsync</c> 最外层 finally、<see cref="CompactAsync"/> / <see cref="NavigateTreeAsync"/> / <c>ExtensionRegistry.RegisterAsync</c>）。</para>
+    /// <para><b>串行</b>（F2 residual）：整段由 <c>_flushGate</c> 串行——边界 flush 与注入方自排 drain 并发时不会互相抢批 / 乱序落盘。</para>
     /// <para><b>TriggerTurn</b>：逐条如实写 <c>MessageInjected.TriggerTurn</c>，并把 customType 记入 <c>_pendingTriggerTurns</c>——
     /// 由各自的放门后调用点 <see cref="PumpInjectedTurns"/> 起步。</para>
     /// </remarks>
     internal async Task FlushPendingInjectedAsync()
     {
-        List<InjectedMessage> batch;
-        lock (_injectedGate)
-        {
-            if (_pendingInjected.Count == 0)
-            {
-                // Finding 2b：空队列也把计数写回 0（与队列同锁），不留陈旧计数。
-                State.SetPendingInjectedCount(0);
-                return;
-            }
-
-            batch = new List<InjectedMessage>(_pendingInjected);
-            _pendingInjected.Clear();
-        }
-
-        var facts = _facts;
-        var dispatcher = _dispatcher;
-        var written = 0;
-
+        await _flushGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (facts is not null && dispatcher is not null)
+            List<InjectedMessage> batch;
+            lock (_injectedGate)
             {
-                for (; written < batch.Count; written++)
+                if (_pendingInjected.Count == 0)
                 {
-                    var msg = batch[written];
-                    await ExtensionRegistry.AppendInjectedMessageAsync(facts, dispatcher, msg).ConfigureAwait(false);
-                    if (msg.TriggerTurn)
+                    // Finding 2b：空队列也把计数写回 0（与队列同锁），不留陈旧计数。
+                    State.SetPendingInjectedCount(0);
+                    return;
+                }
+
+                batch = new List<InjectedMessage>(_pendingInjected);
+                _pendingInjected.Clear();
+            }
+
+            var facts = _facts;
+            var dispatcher = _dispatcher;
+            var written = 0;
+
+            try
+            {
+                if (facts is not null && dispatcher is not null)
+                {
+                    for (; written < batch.Count; written++)
                     {
-                        lock (_injectedGate) _pendingTriggerTurns.Add(msg.CustomType);
+                        var msg = batch[written];
+                        await ExtensionRegistry.AppendInjectedMessageAsync(facts, dispatcher, msg).ConfigureAwait(false);
+                        if (msg.TriggerTurn)
+                        {
+                            lock (_injectedGate) _pendingTriggerTurns.Add(msg.CustomType);
+                        }
                     }
                 }
+                else
+                {
+                    // Dispose 之后没有落盘对象：与拆件丢弃口径一致，不重排回队列。
+                    written = batch.Count;
+                }
             }
-            else
+            catch
             {
-                // Dispose 之后没有落盘对象：与拆件丢弃口径一致，不重排回队列。
-                written = batch.Count;
+                // Finding 3：批中失败不能丢未写的剩余消息——按原顺序放回队头（排在并发新入队的消息之前），计数如实。
+                var remaining = batch.Count - written;
+                if (remaining > 0)
+                {
+                    lock (_injectedGate)
+                    {
+                        _pendingInjected.InsertRange(0, batch.GetRange(written, remaining));
+                    }
+                }
+
+                throw;
             }
-        }
-        catch
-        {
-            // Finding 3：批中失败不能丢未写的剩余消息——按原顺序放回队头（排在并发新入队的消息之前），计数如实。
-            var remaining = batch.Count - written;
-            if (remaining > 0)
+            finally
             {
                 lock (_injectedGate)
                 {
-                    _pendingInjected.InsertRange(0, batch.GetRange(written, remaining));
+                    State.SetPendingInjectedCount(_pendingInjected.Count);
                 }
+                SignalIdle();
             }
-
-            throw;
         }
         finally
         {
-            lock (_injectedGate)
-            {
-                State.SetPendingInjectedCount(_pendingInjected.Count);
-            }
-            SignalIdle();
+            _flushGate.Release();
         }
     }
 
@@ -1028,12 +1054,15 @@ internal sealed class AgentLoop : IDisposable
         }
     }
 
-    /// <summary>放门之后的统一收尾（Finding 2/3）：落盘排队注入（吞异常记诊断）→ 起待起一轮 → 叫醒空闲等待者。<b>不抛</b>。</summary>
-    private async Task FinishGateReleaseAsync()
+    /// <summary>放门 / 释放租约之后的统一收尾（Finding 2/3/F2）：门空闲则抢门把排队注入刷干净 → 起待起一轮 → 叫醒空闲等待者。<b>不抛</b>。</summary>
+    /// <remarks><b>调用前提</b>：调用方必须已经真正释放 <c>_gate</c>（或注册租约）。若此刻门已被别的操作抢走，
+    /// 跳过 flush 交给那个操作的放门后边界（drain 内含多轮循环，迟到的入队会在下一轮被刷走；与注入方的
+    /// <c>_injectedGate</c> 同锁握手保证没有漏网）。</remarks>
+    internal async Task FinishGateReleaseAsync()
     {
         try
         {
-            await FlushPendingInjectedQuietAsync().ConfigureAwait(false);
+            await DrainPendingInjectedIfGateFreeAsync(includePumpAndSignal: false).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -1046,26 +1075,52 @@ internal sealed class AgentLoop : IDisposable
         }
     }
 
-    /// <summary>若会话门此刻空闲，抓门把排队注入落盘并起待起一轮（Finding 2 的竞态兜底）；门被占则交给持门操作的边界收尾。</summary>
-    private async Task DrainPendingInjectedIfGateFreeAsync()
+    /// <summary>若会话门此刻空闲，抓门把排队注入刷干净（循环直到队列空或 flush 失败）；门被占则交给持门操作的边界收尾。</summary>
+    /// <param name="includePumpAndSignal"><c>true</c> = 放门后顺带 Pump + SignalIdle（自排 drain 用）；<c>false</c> = 由调用方统一做。</param>
+    private async Task DrainPendingInjectedIfGateFreeAsync(bool includePumpAndSignal = true)
     {
         if (!_gate.Wait(0)) return;
 
+        var released = false;
         try
         {
             while (true)
             {
                 bool any;
-                lock (_injectedGate) any = _pendingInjected.Count > 0;
+                lock (_injectedGate)
+                {
+                    any = _pendingInjected.Count > 0;
+                    if (!any)
+                    {
+                        // F2 residual：空队列检查与放门必须在同一把 _injectedGate 里——
+                        // 注入方的 busy 判定 + 入队也在这把锁里（二者只能有一方先拿到锁）：
+                        //  * 注入方先拿锁 → 看到门仍被本 drain 占着 → 入队 → 本 loop 下一轮看见并刷走；
+                        //  * 本 drain 先拿锁 → 放门 → 注入方再拿锁看到门空闲 → 走空闲直写（不进队列）。
+                        _gate.Release();
+                        released = true;
+                    }
+                }
+
                 if (!any) break;
                 if (!await FlushPendingInjectedQuietAsync().ConfigureAwait(false)) break;
             }
         }
         finally
         {
-            _gate.Release();
-            PumpInjectedTurns();
-            SignalIdle();
+            if (!released)
+            {
+                // 异常 / flush 失败退出：仍在同锁内放门，保持与注入方握手的不变量。
+                lock (_injectedGate)
+                {
+                    _gate.Release();
+                }
+            }
+
+            if (includePumpAndSignal)
+            {
+                PumpInjectedTurns();
+                SignalIdle();
+            }
         }
     }
 
@@ -1082,7 +1137,7 @@ internal sealed class AgentLoop : IDisposable
         {
             try
             {
-                await DrainPendingInjectedIfGateFreeAsync().ConfigureAwait(false);
+                await FinishGateReleaseAsync().ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -2311,10 +2366,6 @@ internal sealed class AgentLoop : IDisposable
             // 停心跳泵（spec §4.8.1）：放门之前取消并等它收尾——不留下未观察的后台任务，也不让放门后的静默期被旧泵写心跳。
             await StopHeartbeatAsync(heartbeatCts, heartbeatTask).ConfigureAwait(false);
 
-            // Finding 2/3：放门之前再兜一次注入队列（自动压缩 / 心跳停泵 / 异常路径期间排队的注入都在这里落盘；
-            // 落盘失败吞掉记诊断，未写出的消息已放回队头，不逃出 RunCoreAsync）。
-            await FlushPendingInjectedQuietAsync().ConfigureAwait(false);
-
             // 嵌套深度出栈（spec §4.13）：与入口的 +1 配对，放在放门之前/之后都不影响（AsyncLocal 只沿本执行流）。
             _runDepth.Value = _runDepth.Value - 1;
 
@@ -2322,8 +2373,11 @@ internal sealed class AgentLoop : IDisposable
             // ④–⑦ 里任何一处抛——包括 emit 的落盘失败——都从这里走：门漏一次，这个会话此后再也跑不动。
             _gate.Release();
 
-            // 注入触发的下一轮只在放门之后泵（P5.8 spec §4.6 / §7.2-24）：此刻门空闲，不会撞门 / 撞压缩校验。
-            PumpInjectedTurns();
+            // Finding 2/3/F2 residual：注入队列的统一收尾必须在**真正放门之后**——放门前的 flush 会漏掉
+            // 「flush 取完快照→放门」窗口里入队的注入（它们看到门被占而进队列，却再没有边界 flush）。
+            // FinishGateReleaseAsync = 重新抢空闲门循环刷干净（含自动压缩 / 心跳停泵 / 异常路径期间排队的注入）
+            // → 放门 → Pump 待起一轮 → SignalIdle；flush 失败吞掉记诊断，未写出的消息已放回队头。
+            await FinishGateReleaseAsync().ConfigureAwait(false);
         }
     }
 

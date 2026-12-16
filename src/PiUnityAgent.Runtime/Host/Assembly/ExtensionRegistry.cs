@@ -191,24 +191,16 @@ internal sealed class ExtensionRegistry : IDisposable
                     }
                     finally
                     {
-                        try
-                        {
-                            // 注入排队（P5.8 spec §4.6 + Finding 3）：注册期间（持门）排队的 custom_message 在释放注册租约
-                            // （放门）前按序落盘，避免永远滞留在 _pendingInjected 里（否则 PendingMessageCount 非 0、IsIdle 恒假）。
-                            // flush 失败吞掉记诊断：不盖过 InitializeAsync 的原始异常，也不阻断租约释放 / 放门后的 Pump。
-                            await _loop.FlushPendingInjectedQuietAsync().ConfigureAwait(false);
-                        }
-                        finally
-                        {
-                            _loop.ExitGateDepth();
-                        }
+                        _loop.ExitGateDepth();
                     }
                 }
             }
             finally
             {
-                // 放门之后才起「待起一轮」的后台 run（Pump 内部判 _opened：装配期保留给 MarkOpened）。
-                if (heldLease) _loop.PumpInjectedTurns();
+                // F2 residual + Finding 2/3：注入队列的 flush 与 Pump 必须在注册租约**真正释放之后**
+                // （using 已 Dispose → 门已放）——否则「flush 取完快照到放门」之间入队的注入会永久滞留。
+                // FinishGateReleaseAsync 自带多轮 drain、吞异常记诊断、Pump 待起一轮与 SignalIdle（不盖过原始异常）。
+                if (heldLease) await _loop.FinishGateReleaseAsync().ConfigureAwait(false);
             }
         }
         finally
