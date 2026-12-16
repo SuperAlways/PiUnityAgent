@@ -1,6 +1,6 @@
 # 24-b · DTO 汇总：被 55 行签名引用的全部类型（2026-12-13）
 
-> **状态**：**v1.9（2026-12-16，P5.7 收口）**。**v1.9 改动**：**不 reshape**；§4.3 补 P5.7 口径旁注——`ExtensionInfo` 字段口径 = 类型名 / 程序集版本 / `RegisterTool` 调用次数（`19` B.6.7、`35` §7.10），`CommandInfo.IsExpand` 命令 `false` / 模板 `true`，`ResourceCatalog.Prompts` 仍 `ResourceItem`（`TODO` #51 关账）。**v1.8（2026-12-15，P5.6 收口）**。**v1.8 改动**：§二 地雷 4 与 §五 的 `ContextPreview` 从「挂账（`TODO` #39）」改为 **4 字段定义**（`TODO` #39 关，**D-306**）——`(string SystemPrompt, IReadOnlyList<Message> Messages, IReadOnlyList<ToolInfo> Tools, IReadOnlyList<SectionUsage> Sections)`；`Messages` 不含 system（`[SystemMessage(SystemPrompt), ..Messages]` 才是请求 messages，工具声明 `SystemMessage{ToolsAdded}` 除外）；形状锁 `ContractShapeDebtTests.D1_ContextPreview_has_exactly_four_fields_and_Diagnostics_stays_empty`。**v1.7（2026-12-14，P5.3 Task 1）**。**v1.7 改动**：补两个漏抄的可观测载体（**D-285**）——§3.4 的 `AgentStatus` 加第 **32** 个存值 `DroppedEventCount`（`int`，`21` §7.3）；§4.3 的 `HealthIssue` 加第 **7** 个值 `EventBacklog`（**追加在末尾**，不插中间——枚举值与本文书写顺序绑定）。`21` §7.3 早就要求「丢事件必须可观测」，P5.0 按本文冻结时漏了这两个载体。
+> **状态**：**v1.10（2026-12-16，P5.8 收口）**。**v1.10 改动**：三处已批准的公共形状补字段 + 一处挂账关账——§3.4 `AgentStatus` 第 **33** 存值 `CacheWarmingStatus? CacheWarming`（`null` = Off / 未启用；形状锁 `A1` / `A2` 33 字段 + `A4` 可空性）；§4.1 `CustomMessageEntry` 第 6 字段 `bool? ExcludeFromContext`（`true` → 投影跳过；形状锁 `G1`）；§五 `Diagnostics` 从挂账改为 **8 字段**（`TODO` #36 关；形状锁 `D1` 改写）；§4.3 `RetryPolicy.RetryOn` 防御性复制（`init` 复制进数组、`null` → 空集，形状不变）。**不新增对外成员 / 事件 / entry 种类**。**v1.9（2026-12-16，P5.7 收口）**。**v1.9 改动**：**不 reshape**；§4.3 补 P5.7 口径旁注——`ExtensionInfo` 字段口径 = 类型名 / 程序集版本 / `RegisterTool` 调用次数（`19` B.6.7、`35` §7.10），`CommandInfo.IsExpand` 命令 `false` / 模板 `true`，`ResourceCatalog.Prompts` 仍 `ResourceItem`（`TODO` #51 关账）。**v1.8（2026-12-15，P5.6 收口）**。**v1.8 改动**：§二 地雷 4 与 §五 的 `ContextPreview` 从「挂账（`TODO` #39）」改为 **4 字段定义**（`TODO` #39 关，**D-306**）——`(string SystemPrompt, IReadOnlyList<Message> Messages, IReadOnlyList<ToolInfo> Tools, IReadOnlyList<SectionUsage> Sections)`；`Messages` 不含 system（`[SystemMessage(SystemPrompt), ..Messages]` 才是请求 messages，工具声明 `SystemMessage{ToolsAdded}` 除外）；形状锁 `ContractShapeDebtTests.D1_ContextPreview_has_exactly_four_fields_and_Diagnostics_stays_empty`。**v1.7（2026-12-14，P5.3 Task 1）**。**v1.7 改动**：补两个漏抄的可观测载体（**D-285**）——§3.4 的 `AgentStatus` 加第 **32** 个存值 `DroppedEventCount`（`int`，`21` §7.3）；§4.3 的 `HealthIssue` 加第 **7** 个值 `EventBacklog`（**追加在末尾**，不插中间——枚举值与本文书写顺序绑定）。`21` §7.3 早就要求「丢事件必须可观测」，P5.0 按本文冻结时漏了这两个载体。
 > **v1.6（2026-12-14，P5.2 开工前）**。**v1.6 改动**：§4.1 的 `SessionInfoEntry` 把「`ParentId` 可空**恒 null**」改成「可空，**实现写当前 leaf**」，`Path` 与投影都按 `EntryKind.SessionInfo` 跳过（**D-282**）——恒 null 会让它是末条时 `leafId` 落在它身上、`Path` 只剩自己，**改名后重开游戏历史全丢**。另：§三 的 `TODO` #40 行同步。
 > **v1.5（2026-12-13，P5.1 开工前）**。**v1.5 改动**：§4.4 的标题与正文按 **D-280** 拆开——"8 个实现面类型 = 6 接口 + 2 record"，"mod 实现面 = 7 个"。原写"这 8 个是 mod 实现的"把 record 也算成了实现面。**v1.4（2026-12-13，P5.0 收口）**。**v1.4 改动**：§4.1 的 `SessionInfoEntry` 裁决按 **D-268⑦** 回改——原写"state-only 不带 `ParentId`"（D-241），现为"继承 `SessionEntry` + `ParentId` 可空恒 null + 投影按 `EntryKind` 跳过"，`TODO` #40 关账；§三 的"净变化 27→29"补时代注（D-267① 后是 31）。原状态行：**v1.3（2026-12-13，A6 收口；v1.2 补 `ResourceErrorCount`=int 与 `ToolInfo`=11 字段；v1.3 改 `ITool`=8 成员并澄清"8 个实现面"）**。本文是 `24` 的第二次交付——`24-a`（骨架表：名字 / 签名 / 面 / 层 / 形态 / 委托目标）+ **本文 `24-b`**（被签名引用的类型的形状）。
 > **性质**：**冻结**。P5 实现期照抄本文；本文写错的字段就是代码里写错的字段。
@@ -167,7 +167,7 @@ A6 不是"抄写"，因为**有四处同名不同形**。逐个裁决，每条�
 | `NavigateDecision` | 同上 | **必须定**（§三） |
 | `ModelRef` | **`SetModel` / `SetModelScope` / `ModelChangeOutcome` / `ModelRoute` / `IModelCatalog.Resolve` / `VirtualModelDefinition` 等 12 处** | **必须定**（§三）——它是 Read + Control 两面都用的核心值类型 |
 | `ContextPreview` | `BuildContextPreviewAsync` | ✅ **已定（P5.6，`TODO` #39 关，D-306）——4 字段**：`public sealed record ContextPreview(string SystemPrompt, IReadOnlyList<Message> Messages, IReadOnlyList<ToolInfo> Tools, IReadOnlyList<SectionUsage> Sections);`。`SystemPrompt` = 生效的 system 文本（有 compaction 快照取快照、否则现拼四段）；`Messages` = 投影消息**不含 system**（`[SystemMessage(SystemPrompt), ..Messages]` 才是请求 messages，工具声明 `SystemMessage{ToolsAdded}` 除外）；`Tools` = active 工具目录项；`Sections` = 三分类分段（system / tools / messages）。形状锁见 `ContractShapeDebtTests.D1_…`（`Diagnostics` 仍空，归 `TODO` #36 / P5.8） |
-| `Diagnostics` | `BuildDiagnosticsAsync` + `36` §4.5 的 `RecentContextSnapshots` | **挂账**（`TODO` #36 已有）——`36` 只给了"最多 5 条、只含哈希 + 计数 + 模型名，不含原文"的**约束**，不是字段 |
+| `Diagnostics` | `BuildDiagnosticsAsync` + `36` §4.5 的 `RecentContextSnapshots` | ✅ **已定（P5.8，`TODO` #36 关）——8 字段**：`public sealed record Diagnostics(string Environment, string ConfigSummary, IReadOnlyList<CrashRecord> Crashes, IReadOnlyList<ResourceDiagnostic> ResourceDiagnostics, int PendingWriteCount, int UnresolvedQuarantineCount, IReadOnlyList<ModelContextSnapshot> RecentContextSnapshots, IReadOnlyList<string> LogTail);`。`Environment` = `"framework=<版本>; os=<OS>; runtime=<运行时>"`；`ConfigSummary` = 脱敏的 `key=value; ...` 一行（model / sessionKey / sessionFile / thinking / autoCompaction / autoRetry，不含任何 key）；`Crashes` = `CrashLog.ReadAsync`；`ResourceDiagnostics` = catalog 诊断 + `facts.Diagnostics`；两计数**现算**（`Quarantine.Count`）；`RecentContextSnapshots` = 最近 **5** 条（旧→新，只五字段）；`LogTail` = **本期恒空数组**（无 trace 管线，归 P6）。形状锁 `ContractShapeDebtTests.D1_ContextPreview_has_exactly_four_fields_and_Diagnostics_has_exactly_eight_fields` |
 | `SessionKey` | `ISessionHost.GetOrCreateSessionAsync(key, ...)` | ✅ **已收口（A9 / `38` §2.3）—— 是 `string`，不是类型。** `08` §7.1 那个 `readonly record struct SessionKey(WorldId, TaiwuId, NpcId)` **已更名 `StorageKey`**（D-255）：它是**存储路径生成手段**（构造时校验、不合规抛），与业务键是两个东西。`18` 的两处签名已改 `string`（D-257）。**另挖出一条缺口**：`WorldId` 没有生产端（`TODO` #49） |
 
 ---
@@ -325,6 +325,7 @@ public sealed record AgentStatus
     public int    ConsecutiveFailures           { get; init; }
     public int    DroppedEventCount             { get; init; }   // v1.7 补：因队列满丢的事件数，单调只增（21 §7.3）
     public long?  NextRetryAtTicks              { get; init; }   // 非空 = 正在退避，UI 算倒计时
+    public CacheWarmingStatus? CacheWarming     { get; init; }   // v1.10 补（P5.8）：第 33 存值；null = Off / 未启用（19 §四，D-156）
 
     // —— 三个计数（派生谓词的输入，也是 UI 直接要的数字）——
     public int PendingMessageCount              { get; init; }   // 三类之和：steer + followUp + 等待注入
@@ -352,6 +353,8 @@ public sealed record AgentStatus
 > **✅ 已收口（v1.2，2026-12-13，D-267）**：`ResourceErrorCount` **算 `AgentStatus` 的存值字段，类型 `int`**。依据：`19` B.6.7 的"已定决策 3"明确写了 `Status.ResourceErrorCount`（`int`）、`24-b` 已把它写进冻结形状、`19` §四 已补上它。
 >
 > **存值合计 = 32**（v1.7 起；此前 31）。此前 `19` §四 标题写"27 → 29"、本文写"29 或 30"，**两处都比各自列出的少 1**——漏数是「三个计数」那组实际有 **4** 个字段（`PendingMessageCount` / `PendingInjectedCount` / `PendingWriteCount` / `UnresolvedQuarantineCount`）。**31 是代码块数出来的数，不是推算的。** v1.7 加的 `DroppedEventCount` 是第 32 个：`21` §7.3 明写"丢事件必须可观测：`Status.DroppedEventCount`"，P5.0 按本文冻结时漏了（**D-285**）。
+>
+> **存值合计 = 33**（v1.10 起，P5.8）：第 33 个是 `CacheWarming`（`CacheWarmingStatus?`）——`23` §6.2.5 / `D-156` 的 `Status.CacheWarming` 要求给 UI 四样（状态 / 下次预热时刻 / 上次决策 / `ExtensionOverride`），P5.0 冻结时漏了；`null` = Off / 未启用。`19` §四 代码块与本节同步 33 字段；形状锁 `ContractShapeDebtTests.A1`（33 字段名）/ `A2`（33 字段类型）/ `A4_AgentStatus_CacheWarming_is_nullable`（`Nullable.GetUnderlyingType` 为 `CacheWarmingStatus`）。`A3` 三个 `string?` 可空不动。
 
 ---
 
@@ -364,7 +367,7 @@ public sealed record AgentStatus
 | # | `EntryKind` | record | 字段（以源码 / pi 为准） |
 |---|---|---|---|
 | 1 | `Message` | `MessageEntry` | `required Message Message` |
-| 2 | `CustomMessage` | `CustomMessageEntry` | `required string CustomType` / `MessageContent? Content` / `JsonNode? Details` / `bool? Display` / **`bool? Summarizable`**（我们加的，`20` §4） |
+| 2 | `CustomMessage` | `CustomMessageEntry` | `required string CustomType` / `MessageContent? Content` / `JsonNode? Details` / `bool? Display` / **`bool? Summarizable`**（我们加的，`20` §4） / **`bool? ExcludeFromContext`**（v1.10 补，P5.8：`true` → 投影跳过；`null` / `false` 正常投影；`Summarizable` 此时写 `false`。原 5 字段不变，形状锁 `ContractShapeDebtTests.G1_CustomMessageEntry_has_ExcludeFromContext_and_keeps_five_fields`） |
 | 3 | `BranchSummary` | `BranchSummaryEntry` | `required string FromId` / `required string Summary` / `JsonNode? Details` / `Usage? UsageStats` / `bool? FromHook` |
 | 4 | `Compaction` | `CompactionEntry` | 见 §二 地雷 3（7 字段，`FirstKeptEntryId` 必填） |
 | 5 | `ThinkingLevelChange` | `ThinkingLevelChangeEntry` | `required string ThinkingLevel` |
@@ -489,7 +492,7 @@ public enum RetryKind { ModelRequest, Compaction, BranchSummary }
 | `GenerationParams` | `int? MaxOutputTokens` / `float? Temperature` / `float? TopP` / `IReadOnlyList<string>? Stop` | `19` A.4b |
 | `ModelChangeOutcome` | `ModelChangeStatus Status` / `ModelRef? From` / `ModelRef? To` / `ThinkingLevel EffectiveThinkingLevel` / `string? RejectReason` | `19` A.4b |
 | `QueuePolicy` | `QueueMode Steering = OneAtATime` / `QueueMode FollowUp = OneAtATime` | `19` B.6.5 |
-| `RetryPolicy` | `bool Enabled = true` / `int MaxAttempts = 3` / `int BaseDelayMs = 1000` / `float Multiplier = 2f` / `int MaxDelayMs = 30_000` / `IReadOnlyCollection<RetryableError> RetryOn` | `19` A.4d |
+| `RetryPolicy` | `bool Enabled = true` / `int MaxAttempts = 3` / `int BaseDelayMs = 1000` / `float Multiplier = 2f` / `int MaxDelayMs = 30_000` / `IReadOnlyCollection<RetryableError> RetryOn`（**v1.10 旁注**：`RetryOn` 的 `init` 防御性复制进新数组、`null` → 空集；形状不变，P5.8） | `19` A.4d |
 | `CacheWarmingStatus` | `CacheWarmingState State` / `string? Reason` / `long? NextWarmAtTicks` / `CacheWarmingDecision? Decision` / `bool ExtensionOverride` | `19` A.4e2 |
 | `CacheWarmingDecision` | `CacheWarmingPhase Phase` / `decimal WarmCost` / `decimal MissCost` / `float ContinuationProbability` / `decimal ExpectedSavings` / `bool EconomicsAvailable` / `CacheWarmingAction Action` | `19` A.4e2 |
 | `VirtualModelDefinition` | `required string Provider` / `required string Id` / `required string Name` / `int? ContextWindow` / `int? MaxOutputTokens` / `IReadOnlyList<ThinkingLevel>? ThinkingLevels` / `required Func<ModelRouteRequest, CancellationToken, Task<ModelRoute>> Route` | `19` A.4e3 |
@@ -543,7 +546,7 @@ public enum RetryKind { ModelRequest, Compaction, BranchSummary }
 |---|---|---|
 | ~~`IModelCatalog` / `ILlmGateway` / `ICredentialStore` / `IModelCatalogAdmin`~~ | ✅ **已定**（A7 / [`37-四个窄接口`](37-四个窄接口.md)，2026-12-13）——原写"等 Pi.NET 对照"**是错账**：对照物就在 `src/PiUnityAgent.Ai/Providers/`，且 `19` 里已有 7 处互相冲突的定义。**四个接口 13 个成员、依赖 10 个类型**（D-242~D-246） | **A7 ✅** |
 | ~~`ContextPreview`~~ | ✅ **已定（P5.6，`TODO` #39 关，D-306）**：4 字段 `(SystemPrompt, Messages, Tools, Sections)`——见 §二 地雷 4 行；`D1` 已拆两半（`ContextPreview` 4 字段 / `Diagnostics` 仍空） | **P5.6 ✅** |
-| `Diagnostics` | `36` §4.5 只给了**约束**（最多 5 条、只含哈希 + 计数 + 模型名、不含原文），不是字段 | `TODO` #36（已有） |
+| ~~`Diagnostics`~~ | ✅ **已定（P5.8，`TODO` #36 关）**：**8 字段** `(Environment, ConfigSummary, Crashes, ResourceDiagnostics, PendingWriteCount, UnresolvedQuarantineCount, RecentContextSnapshots, LogTail)`——见 §二 地雷 4 行 / §五；`D1` 改写为 `D1_ContextPreview_has_exactly_four_fields_and_Diagnostics_has_exactly_eight_fields` | **P5.8 ✅** |
 | ~~`SessionKey`~~ | ✅ **已收口**（A9 / `38` §2.3，2026-12-13）——**是 `string`，不是类型**（D-256）。`08` §7.1 那个 struct **更名 `StorageKey`**（D-255），`18` 两处签名已改 `string`（D-257）。**另挖出 `WorldId` 没有生产端**（`TODO` #49） | **A9 ✅** |
 | `ISessionStore` | `TODO` #16 只给了名字 | `TODO` #16 |
 | `IResourceSource` | **`19` B.6.7（4 个 `Read*` 方法）与 `29` §七（只有 `Roots`）形状不同** —— 见 §六 | `TODO` #16 |
@@ -574,7 +577,7 @@ public enum RetryKind { ModelRequest, Compaction, BranchSummary }
 | **8 个实现面接口** | **不变**（`ICompactionStrategy` 只改返回类型名） |
 | **`Core` / `Ai`** | **不变** |
 | **类型总数** | `24` §八 的"约 85" → **实测 150 个名字**（剔掉示例与 `Core`/`Ai` 后，**Runtime 自己的约 110 个**） |
-| **零形状类型** | 3 → **8 个**，其中 **5 个本文定了**（`ModelRef` + 4 个拦截点），**3 个挂账/转出**；另补 **5 个只给取值没给类型的枚举**（§4.2.1）。（**v1.8 注**：`ContextPreview` 已由 P5.6 定稿 4 字段（D-306），`SessionKey` 已判为 `string`（D-256）；只剩 `Diagnostics` 仍挂 `TODO` #36） |
+| **零形状类型** | 3 → **8 个**，其中 **5 个本文定了**（`ModelRef` + 4 个拦截点），**3 个挂账/转出**；另补 **5 个只给取值没给类型的枚举**（§4.2.1）。（**v1.8 注**：`ContextPreview` 已由 P5.6 定稿 4 字段（D-306），`SessionKey` 已判为 `string`（D-256）；只剩 `Diagnostics` 仍挂 `TODO` #36）。（**v1.10 注**：`Diagnostics` 已由 P5.8 定稿 8 字段，**`TODO` #36 关**；零形状类型清零） |
 
 **新增决策 D-234 ~ D-241**（8 条）；**新增 `TODO` #39 ~ #43**（5 条）。
 

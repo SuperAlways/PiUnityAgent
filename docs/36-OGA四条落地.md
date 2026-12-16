@@ -1,6 +1,6 @@
 # 36 · OGA 四条落地：R16 / R17 / R18a / R18b（2026-12-13）
 
-> **状态**：**v1.2（2026-12-16，P5.7 收口落点注）**。**v1.2 改动**：§3.3 注「默认值走 `RepeatGuard` 常量、不建实现类（F2 不动）」；§3.5 注「劝告在 `PrepareRequest` 写 `custom_message` entry + 当次请求 `AgentContext`；`EntryAppended` + `MessageInjected`」；§5.2 注「P5.7 完成：链 → 闸门」；§5.5 注「`tool_result_invalid` 已落 `ToolResultGate.Apply` 第一步（invalid 先于 16 KB）」。**v1.1（2026-12-15，P5.6 收口落点注）**。**v1.1 改动**：§5.2 / §5.5 记 R18a 落点——**P5.6 闸门（`ToolResultGate`）/ P5.7 扩展链 + `tool_result_invalid`**（D-309 / D-319）；§6.1 记 **`IArtifactStore` 实现归 P5.6**（`ArtifactStore`；`read(artifact://)` 分支归 P6.1）（D-320）。本文是 `oga/90` 判定表的**落点定档**——判定（要不要引入）早已做完，本文只答"落在哪、什么形状、怎么删"。
+> **状态**：**v1.3（2026-12-16，P5.8 收口落点注）**。**v1.3 改动**：§4.4 注 R17 落盘条件已实现（`ContextSnapshotRecorder.RecordIfChangedAsync`：四字段比对、`MessageCount` 只记录不触发、写失败记诊断不阻断、不发事件）；§4.5 注读路径已实现（`Diagnostics.RecentContextSnapshots` 最近 5 条旧→新 / `GetRecentEntries(max, [Custom])` 可按 `customType` 过滤）；§八 注五个保留 `customType` 全有写者（R17 的 `model_context_snapshot` 在 P5.8 落地）。**v1.2（2026-12-16，P5.7 收口落点注）**。**v1.2 改动**：§3.3 注「默认值走 `RepeatGuard` 常量、不建实现类（F2 不动）」；§3.5 注「劝告在 `PrepareRequest` 写 `custom_message` entry + 当次请求 `AgentContext`；`EntryAppended` + `MessageInjected`」；§5.2 注「P5.7 完成：链 → 闸门」；§5.5 注「`tool_result_invalid` 已落 `ToolResultGate.Apply` 第一步（invalid 先于 16 KB）」。**v1.1（2026-12-15，P5.6 收口落点注）**。**v1.1 改动**：§5.2 / §5.5 记 R18a 落点——**P5.6 闸门（`ToolResultGate`）/ P5.7 扩展链 + `tool_result_invalid`**（D-309 / D-319）；§6.1 记 **`IArtifactStore` 实现归 P5.6**（`ArtifactStore`；`read(artifact://)` 分支归 P6.1）（D-320）。本文是 `oga/90` 判定表的**落点定档**——判定（要不要引入）早已做完，本文只答"落在哪、什么形状、怎么删"。
 > **上游**：`oga/90-判定表.md`（15 条判定，已有 6 / 部分 2 / 缺 4 / 改造 1 / 不引入 2）、`oga/10-四个设计详解.md`（四条的设计）、`jianghu/90`（需求池 R16–R18）。
 > **下游**：`35-扩展形状.md`（拦截顺序与注册面）、`24`（接口形状）、`20`（`customType` 登记）、`28`（配额与 `read`）、`29`（历史预算的洞）。
 > **本文不改 `Core`、不改 `Ai`、不新增 entry 类型、不改 55 个成员。** 四条全部靠 `Core` 已有的钩子 + 已有的 `AppendEntry` / `InjectMessageAsync` / `Details` 承载。
@@ -349,6 +349,8 @@ public sealed record ModelContextSnapshot
 
 > **不要为了压膨胀而把 `ContextHash` 收窄成"只覆盖稳定前缀（不含现场段）"**：现场段是"它为什么突然改口"最常见的原因，而 `oga/10` §2.1 的三个问题里第三个（"为什么两次回答不一样"）正需要它。收窄等于把 R17 的价值砍掉一半。
 
+> **P5.8 落点记实（2026-12-16，`ContextSnapshotRecorder`）**：`RecordIfChangedAsync` 只在 `AgentLoop.PrepareRequestAsync`（R16 劝告 / `OnThinkingLevelSelect` 之后、构造 `AgentRequestUpdate` 之前，取 `finalContext = updatedContext ?? req.Context` 与 `req.Model`）每请求调一次；写 `custom("model_context_snapshot", { contextHash, messageCount, toolsHash, modelName, paramsHash })`，**不发 `EntryAppended`**。**落盘条件**：与内存里「上一条已落盘的 snapshot」比 `ContextHash` / `ToolsHash` / `ModelName` / `ParamsHash` 四字段（`Ordinal`），任一不同（或基线为空）才写；**`MessageCount` 只记录、不参与比较**。基线：构造后首次 `PrepareRequest` 从当前分支最后一条 `model_context_snapshot` 取（`Reseed`，解析失败当没有）；`NavigateTreeAsync` 后按新分支重取。哈希：`Hash(node) = 小写 hex(SHA-256(UTF8(CanonicalJson.Serialize(node))))`（手写 `"x2"` 循环，netstandard2.1 无 `Convert.ToHexString`）；`ContextHash` = `Messages` 里每条 `SystemMessage` 文本（`TextContent` 拼接）按顺序组成的数组；`ToolsHash` = 每条 `{ name, description, parameters }` 按 `Tools` 顺序（`parameters` null 显式写 null）；`ParamsHash` = `{ maxOutputTokens, temperature, topP, stop }` 四键恒显式（未设 null）取自 `ModelController.CurrentParams`。**写失败不阻断请求**：`AppendAsync` 抛 → 只记一条 `ReportDiagnostic("R17 上下文快照写入失败：<异常类型名>")`（不带正文），**不更新基线**（下次同四字段再试）。压缩 / 分支摘要的直连模型调用不走 `PrepareRequest`，不写 snapshot。
+
 ### 4.5 读路径（`custom` 默认不返回）
 
 `20` §8 的表写 `custom` → **原料 ❌**「只有它的扩展能读」，但 `19` 的 `GetRecentEntries(max, kinds)` 默认 `kinds = null`（全部）——**两处口径不一致**。本文定死：
@@ -362,6 +364,8 @@ public sealed record ModelContextSnapshot
 | mod / 排障 | `GetRecentEntries(max, new[]{ EntryKind.Custom })` → 按 `customType == "model_context_snapshot"` 过滤 |
 | 运维一条命令 | `BuildDiagnosticsAsync()` 的 `Diagnostics.RecentContextSnapshots`（**最多 5 条**，只有哈希 + 计数 + 模型名，不含原文） |
 | 玩家 UI | **不读**（玩家不看哈希） |
+
+> **P5.8 落点记实（2026-12-16）**：① `Diagnostics.RecentContextSnapshots` 由 `DiagnosticsBuilder.BuildAsync` 填 `ContextSnapshotRecorder.ReadRecent(facts, 5)`——取**当前分支**最近 5 条原始 `model_context_snapshot` custom entry（`GetCustomEntries(CustomType, 5)`，旧→新），只映射五字段（`ContextHash` / `MessageCount` / `ToolsHash` / `ModelName` / `ParamsHash`）——**不含上下文原文**；窗口里混着坏数据则解析跳过（条数少于 5，不向后补）。② `GetRecentEntries(max, new[]{ EntryKind.Custom })` 读路径照旧（`kinds` 显式含 `Custom` 才返回 custom；`custom` 不进默认列表）；`GetCustomEntries("model_context_snapshot", n)` 也能读（当前分支、旧→新、坏数据跳过）。③ `Diagnostics.LogTail` 本期恒空数组（trace 管线归 P6）。
 
 ### 4.6 与 `09` 的关系：同一套规范化，两种用途
 
@@ -641,6 +645,8 @@ root/sessions/World_<worldId>/
 mod 要写自己的 `customType`，必须带点（如 `yaolao.state-delta`——`26` 的示例已经是这个形状）。
 
 **六个都"不进上下文"或"只进上下文一次"**：`custom` 永不进上下文（零 token）；`tool_repeat_advisory` 进上下文但 `Summarizable = false`（不进摘要）。
+
+> **P5.8 写者记实（2026-12-16）**：五个保留 `customType` **全部已有写者**——`tool_pending` / `tool_dispatched` / `tool_quarantine` → `Quarantine`（写保护链，P5.8）；`model_context_snapshot` → `ContextSnapshotRecorder`（R17，P5.8）；`tool_repeat_advisory` → `ExtensionRegistry.AppendInjectedMessageAsync`（R16，P5.7）。`todo` #36 关（`Diagnostics` 8 字段）。
 
 ---
 

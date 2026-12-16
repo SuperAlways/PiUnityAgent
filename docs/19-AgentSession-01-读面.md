@@ -1,6 +1,6 @@
 # 19 · AgentSession 对外面：38 项读 + 角色接口划分（2026-11-29）
 
-> **状态**：**v5.42**。**v5.42 改动（P5.7 收口，2026-12-16）**：A.4e 补 `IExtensionHost.InjectMessageAsync` 的 P5.7 边界（普通路径写 `custom_message` + `EntryAppended` + `MessageInjected`；`TriggerTurn` / `ExcludeFromContext` → `NotSupportedException`；`AgentSession.InjectMessageAsync` 仍 P5.8）；A.5 记实 `RegisterExtensionAsync`（串行 + 等门 + 回滚 + 失败扩展 `DisposeAsync` 一次）/ `HasExtensionHandlers`（只认扩展 `On` 订阅）/ `ReloadAsync`（空闲检查 + 三档）；A.5c 记实 `Settings` / `Templates` no-op + 诊断、`All`；B.6.7 记实目录三栏填法（`Prompts` / `Commands` / `Extensions`）、`ExtensionInfo` 来源、缓存单引用 + 换引用触发点。**v5.41 改动（P5.6 收口，2026-12-15）**：A.3 与 B.6.3 补实现期记实——`ContextPreview` 4 字段定稿（D-306）；`GetContextUsageAsync.Tokens` 与 `Status.ContextTokens` 的**口径差**（spec §7.12）；`GetResourceCatalogAsync` 按 `IResourceSource.Roots` 扫描（D-308）。**v5.40 改动（P5.3 Task 1）**：**§四 `AgentStatus` 加第 32 个存值 `DroppedEventCount`**（`int`，`21` §7.3「丢事件必须可观测」一直要求，P5.0 按 `24-b` 冻结时漏了，**D-285**）；**B.6.10 的 `HealthIssue` 加第 7 个值 `EventBacklog`**（**追加在末尾**，不动已有顺序；同一决策）。
+> **状态**：**v5.43**。**v5.43 改动（P5.8 收口，2026-12-16）**：§四 `AgentStatus` 第 **33** 存值 `CacheWarming`（`CacheWarmingStatus?`，可空；`null` = Off / 未启用）；§六 补三处 `*Ticks` 口径（`LastHeartbeatTicks` / `NextRetryAtTicks` / `NextWarmAtTicks` 一律 `Stopwatch.GetTimestamp()` 基线，UI 用 `Stopwatch.Frequency` 换算）；A.4d 记实重试（`RetryPolicy.RetryOn` 防御性复制 / 四类分类 / `SetAutoRetryEnabled` / `AbortRetryAsync` / 三事件 / `context_edit` 摘除 / 心跳退避）；A.4e 记实注入三入口、排队与 `ExcludeFromContext` 持久化（P5.7 的 `NotSupportedException` 边界已被取代）；A.4e2 记实预热（默认 `Off` / 定时器 / 钩子 / 状态字段 / 12 个 reason）；A.5 记实 `ResolveQuarantineAsync` / `BuildDiagnosticsAsync` / `GetSessionStatsAsync`；B.6.3 记实统计口径（`GetSessionStatsAsync`）；B.6.10 记实健康判定（`Supervisor.Evaluate` 六级优先级）与崩溃记录（`CrashLog`）。**v5.42 改动（P5.7 收口，2026-12-16）**：A.4e 补 `IExtensionHost.InjectMessageAsync` 的 P5.7 边界（普通路径写 `custom_message` + `EntryAppended` + `MessageInjected`；`TriggerTurn` / `ExcludeFromContext` → `NotSupportedException`；`AgentSession.InjectMessageAsync` 仍 P5.8）；A.5 记实 `RegisterExtensionAsync`（串行 + 等门 + 回滚 + 失败扩展 `DisposeAsync` 一次）/ `HasExtensionHandlers`（只认扩展 `On` 订阅）/ `ReloadAsync`（空闲检查 + 三档）；A.5c 记实 `Settings` / `Templates` no-op + 诊断、`All`；B.6.7 记实目录三栏填法（`Prompts` / `Commands` / `Extensions`）、`ExtensionInfo` 来源、缓存单引用 + 换引用触发点。**v5.41 改动（P5.6 收口，2026-12-15）**：A.3 与 B.6.3 补实现期记实——`ContextPreview` 4 字段定稿（D-306）；`GetContextUsageAsync.Tokens` 与 `Status.ContextTokens` 的**口径差**（spec §7.12）；`GetResourceCatalogAsync` 按 `IResourceSource.Roots` 扫描（D-308）。**v5.40 改动（P5.3 Task 1）**：**§四 `AgentStatus` 加第 32 个存值 `DroppedEventCount`**（`int`，`21` §7.3「丢事件必须可观测」一直要求，P5.0 按 `24-b` 冻结时漏了，**D-285**）；**B.6.10 的 `HealthIssue` 加第 7 个值 `EventBacklog`**（**追加在末尾**，不动已有顺序；同一决策）。
 > **v5.39 改动（P5.2 开工前）**：B.6.1 的 `SessionInfoEntry` **把「`ParentId` 恒 null」改成「可空，实现写当前 leaf，`Path` 跳过」**——恒 null 会让它是末条时 `leafId` 落在它身上、`Path` 只剩自己，**改名后重开游戏历史全丢**（**D-282**）。
 > **v5.38 改动**：B.6.1 的 `SessionInfoEntry` 补时代注——D-268⑦ 推翻「不带 `ParentId`」，改为继承 + 投影跳过。
 > **v5.37**。读面逐条重审完成；附录 A 角色接口（5 使用面 + 6 实现面 + 76 完整映射）；**附录 B 逐面定稿 A~I 全部完成（9 面收口）**。**对外成员 `Read 23 + Control 23 + Admin 9 = 55`**。
@@ -173,7 +173,7 @@ pi 的成员建立在「单线程、进程内、可直接读字段」上。我�
 
 ---
 
-## 四、`AgentStatus`：32 个存值 + 3 个派生（**唯一权威**）
+## 四、`AgentStatus`：33 个存值 + 3 个派生（**唯一权威**）
 
 > **v5.33 重数与裁决（A6 / D-236）。** 本文原有**四处** `AgentStatus` 定义（§四 / B.6.3 / B.6.4 / B.6.5），**互相冲突**。已按"谁的论证更硬"裁决，**附录 B 三处改为指针**（只留推导过程，不再给 `record`），**本节是唯一形状来源**。
 >
@@ -185,7 +185,7 @@ pi 的成员建立在「单线程、进程内、可直接读字段」上。我�
 >
 > **两处保持 v5.6**：`ActiveToolNames`（附录 B.6.4 的 `ActiveToolCalls` 是 pi `state.pendingToolCalls` 的推导残留）、`IsIdle` 含 `!HasUnresolvedQuarantine`（`23` §七 要求有未裁决隔离时不算空闲；B.6.4 那版是 v5.6 之前的）。
 >
-> **存值 27 → 31**。v5.37 核准：`ContextPercent` / `HasPendingCommandOutput` 是 v5.33 补的两个确证漏抄；`ResourceErrorCount`（`int`，B.6.7 已定决策 3）是第三个。**代码块实际数 = 31**——此前标题写"29"、`24-b` 写"29 或 30"，**两处都比各自列出的少 1**（漏数是「三个计数」那组实际有 4 个字段：`PendingMessageCount` / `PendingInjectedCount` / `PendingWriteCount` / `UnresolvedQuarantineCount`）。**冻结形状见 [`24-b`](24-b-DTO汇总.md) §3.4。** **v5.40 再补第 32 个：`DroppedEventCount`（`int`，`21` §7.3）**——「丢了要能看见」否则「UI 有时候不刷新」会变成玄学 bug（**D-285**）。
+> **存值 27 → 31**。v5.37 核准：`ContextPercent` / `HasPendingCommandOutput` 是 v5.33 补的两个确证漏抄；`ResourceErrorCount`（`int`，B.6.7 已定决策 3）是第三个。**代码块实际数 = 31**——此前标题写"29"、`24-b` 写"29 或 30"，**两处都比各自列出的少 1**（漏数是「三个计数」那组实际有 4 个字段：`PendingMessageCount` / `PendingInjectedCount` / `PendingWriteCount` / `UnresolvedQuarantineCount`）。**冻结形状见 [`24-b`](24-b-DTO汇总.md) §3.4。** **v5.40 再补第 32 个：`DroppedEventCount`（`int`，`21` §7.3）**——「丢了要能看见」否则「UI 有时候不刷新」会变成玄学 bug（**D-285**）。**v5.43（P5.8）再补第 33 个：`CacheWarming`（`CacheWarmingStatus?`，可空）**——`23` §6.2.5 / `D-156` 要求 `Status.CacheWarming` 给 UI 四样（状态 / 下次预热时刻 / 上次决策 / `ExtensionOverride`）；`null` = Off / 未启用（默认），首次 `SetCacheWarmingMode`（非 Off 或 Off）或首次捕获真实请求后写非 null 状态对象；**`IsIdle` 不看 `CacheWarming`**（预热不是 run）。形状锁 `ContractShapeDebtTests.A1` / `A2`（33 字段名与类型）+ `A4_AgentStatus_CacheWarming_is_nullable`。
 
 ```csharp
 public sealed record AgentStatus
@@ -229,6 +229,7 @@ public sealed record AgentStatus
     public int           ConsecutiveFailures { get; init; }
     public int           DroppedEventCount   { get; init; }   // v5.40 补（21 §7.3）：因队列满丢的事件数，单调只增；订阅者看 Seq 空洞也能自己算
     public long?         NextRetryAtTicks    { get; init; }   // 非空 = 正在退避，UI 算倒计时
+    public CacheWarmingStatus? CacheWarming  { get; init; }   // v5.43 补（P5.8，第 33 存值）：null = Off / 未启用（D-156 / 23 §6.2.5）
 
     // —— 三个计数（派生谓词的输入，也是 UI 直接要的数字）——
     public int           PendingMessageCount       { get; init; }   // 三类之和：steer + followUp + 等待注入
@@ -359,6 +360,8 @@ IReadOnlyList<AgentMessage> Messages => Volatile.Read(ref _published);
 | steer / followUp / **控制队列** | 主线程入队（加锁），loop 出队 |
 
 **只要守住单写者，就不需要锁，也不需要“两份对账”。**
+
+> **P5.8 记实：三处 `*Ticks` 的统一口径（2026-12-16）**——`LastHeartbeatTicks`（`AgentStatus`）、`NextRetryAtTicks`（`AgentStatus`）、`NextWarmAtTicks`（`CacheWarmingStatus`）一律是 **`Stopwatch.GetTimestamp()` 基线**（单调时钟，不是 UTC，也不是 `TimestampUtcTicks` 的 Unix 毫秒）；UI 倒计时用 `(ticks - Stopwatch.GetTimestamp()) * 1000 / Stopwatch.Frequency` 换算。`NextRetryAtTicks = now + delayMs * Stopwatch.Frequency / 1000`，只在退避期非 null（`RetryStarted` 后清 null）；`NextWarmAtTicks` 只在 `Scheduled` 排定期非 null；`LastHeartbeatTicks == 0` 表示还没开始过（`Supervisor.Evaluate` 不判过期，`SinceLastHeartbeatMs = 0`）。`LastHeartbeatTicks` 的写者：`SessionState.SetPhase`（阶段迁移）与 `SessionState.Beat()`（`RunCoreAsync` / `CompactAsync` 的心跳泵，间隔 `min(1s, HeartbeatTimeout / 3)` 钳 ≥ 50ms；重试退避每段 ≤ 1s 直接 `Beat()`）——`Status` 仍是后台 loop 单写者。
 
 ---
 
@@ -844,6 +847,15 @@ public enum RetryableError { RateLimit, ServerError, Timeout, NetworkError }
 
 **为什么 `AuthError` 不在枚举里**：这是**机制不是策略**——重试一个 401 永远得到 401，只是多花一次钱。mod 想加也加不进去。
 
+> **P5.8 记实（2026-12-16）**：
+> - **`RetryOn` 防御性复制**：`init` 时把传入集合复制进新数组（`null` → 空集——谁都不重试，保守）；构造后外部改源集合 / 强转 `HashSet` 都改不到会话用的快照（`RetryPolicy.RetryOn` 背后是 `RetryableError[]`，构造后不再可变）。
+> - **四类分类**（`RetryController.Classify`：有序正则、先命中先得、`IgnoreCase | CultureInvariant` + 1s `MatchTimeout`，超时按不命中走兜底）：`RateLimit`（`rate.?limit` / `too many requests` / `429`（前后非数字）/ `throttl` / `slow_down` / `rate increased` / `overloaded` / `server_busy` / `high demand` / `capacity` / `ResourceExhausted` / `admission ceiling`）→ `Timeout`（`timeout` / `timed out` / `ETIMEDOUT` / `cut short`）→ `NetworkError`（`ECONN` / `ENOTFOUND` / `EAI_AGAIN` / `connection` / `socket` / `network` / `fetch failed` / `websocket` / `http/?2` / `reset` / `closed` / `upstream`）→ 其余兜底 `ServerError`。**可重试性仍由 `Ai.Utils.Retry.IsRetryableAssistantError` 判定（不重写那套表）**；分类只决定 `RetryOn` 过滤与事件载荷。
+> - **`SetAutoRetryEnabled(bool)`**：写**会话级开关**（初值 = `policy.Enabled`），更新 `Status.AutoRetryEnabled`，返回生效值；**会话开关是唯一判据**（`policy.Enabled == false` 时 `SetAutoRetryEnabled(true)` 仍真正启用并返回 `true`）；只影响下一次重试判定，不取消已在进行的退避 / 重试；disposed → ODE。
+> - **`AbortRetryAsync()`**：无重试在跑 → 已完成 Task（no-op）；退避或重试请求在飞 → 取消（`_retryAbort` CTS）→ run 以 **`Failed`** 结束（不是 `Aborted`），发 `RetryEnded{Success=false, FinalError=<最近错误>}`，状态清零；不影响压缩 / 分支总结；disposed → ODE。
+> - **判定顺序**（每次 Core 请求以 `StopReason.Error` 返回后）：`IsRetryableAssistantError` 放行 → 会话开关开 → `retryCount < max(0, MaxAttempts - 1)` → `Classify` ∈ `RetryOn`。**不重试**：`StopReason.Aborted` / `Length` / `ToolUse`、401/403/400/404、配额 / 计费 / 溢出（`IsRetryableAssistantError` 的 NonRetryable 表挡住）。
+> - **退避与事件**：`delayMs = (int)min(MaxDelayMs, BaseDelayMs * Multiplier^(n-1))`（≤0 钳 0）；先状态后事件（`RetryScheduled` → 状态 `IsRetrying=true` / `RetryAttempt=n` / `NextRetryAtTicks`），分段 ≤1s 退避每段 `Beat()`，退避结束清 `NextRetryAtTicks` + `RetryStarted{Reason=null}`。**一次重试串只发一条 `RetryEnded`**（成功 `Success=true` / 终败 `Success=false, FinalError`）。失败尝试用 append-only 的 `ContextEditEntry{TargetId=失败 assistant entryId, Replacement=null}` 摘出投影并发 `EntryAppended(Kind=ContextEdit)`，原 message 仍在 entries 与 `State.Messages`；重试用 `Core.AgentLoop.RunContinueAsync` 在同一份 transcript（从 `State.Messages` 重建、引用相等移除末尾失败 assistant）上续发，**不重投影、不重跑工具**；不满足 `Continue` 的「末条为 user / toolResult」前提 → 不重试、按 `Failed` 收尾。`ConsecutiveFailures`：`Failed` +1、`Completed` 归 0、`Aborted` 不变。
+> - `RetryScheduled` 载荷：`Kind=ModelRequest`、`Attempt=n`（从 1 起）、`MaxAttempts = max(0, MaxAttempts - 1)`（`MaxAttempts` 含首次）、`DelayMs`、`Cause = ErrorMessage ?? "Unknown error"`。
+
 ### A.4e2 缓存预热：类型与语义
 
 ```csharp
@@ -886,6 +898,14 @@ public sealed record CacheWarmingDecision(
 | 说书人（长文生成） | `Streaming` | 同上，prompt 大，收益高 |
 
 mod 在 `ModelOptions.CacheWarming` 给档位，玩家可在设置里改。**这是“给能力不给决定”的标准例子**——包括默认值在内：默认开等于替 mod 做了“你愿意为续缓存花钱”的决定。
+
+> **P5.8 记实（2026-12-16）**：
+> - **默认 `Off`**：`CacheWarming` 初值 = `options.Model?.CacheWarming ?? Off`；`Status.CacheWarming` 默认 `null`；`SetCacheWarmingMode(Off)` 后写 `Inactive` + reason `"cache warming disabled"`。未知枚举值 → `ArgumentOutOfRangeException`；disposed → `ODE`；返回生效值。
+> - **`SetCacheWarmingMode` 按档重判（`OnModeChanged`，不是无条件清空）**：新档 `Off` → `Stop("cache warming disabled")`；`Streaming` 且已 settle（`Phase == Idle`）→ `Stop("agent run settled")`；未 settle → 保留 run；`Idle` 且已 settle → 保留（已是 Idle 档）。
+> - **捕获**：`AgentLoop` 的 `StreamFn` 包装在每次**真实请求**拿到终态 assistant（非 `Error` / `Aborted`）后调 `CacheWarmer.OnRequestCompleted(model, transcript, options)`：`Off` → 不动；不可重放 → `"request cannot be replayed safely"`；TTL 不可得 / delay 不可得 → `"cache lifetime unavailable"`；否则记 run + `NextWarmAtTicks = now + delayMs` + 排定时器 → `Scheduled`（`Task.Delay` + `CancellationToken`；定时器寿命随 session，`DisposeAsync` 取消）。
+> - **定时器到点（`FireAsync`）**：校验 run 有效 → 安全窗（streaming 1h / idle 30min）→ 刷新截止点 `NextWarmAt + (ttl - delay) / 2`（超过 → `"cache lifetime unavailable"`）→ `TokenEstimator.EstimateMessages(transcript)` → `Ai.Utils.CacheWarming.EvaluateCacheWarming` → 映射成 Runtime `CacheWarmingDecision`（`decimal` / `Action` 枚举 / `float`）→ **此刻才调** `ExtensionRegistry.EvaluateCacheWarmingDecision`（四字段事件；异常回退框架决定）→ `Warm` 走 `IModelPort.Stream(GetCacheWarmingRequestOptions(options))`（`MaxTokens=1` / `DisableContinuation=true` / `MaxRetries=0`，不经 `StreamFn`、不触发预热 / 重试），成功写 `UsageEntry{Kind="cache_warm"}`（不发事件）并重排下一次，失败 → `"warm request failed"`；`Stop` 结束预热直到下一次真实请求。
+> - **run 收尾**：`Streaming` 档 → `Stop("agent run settled")`；`Idle` 档 → `Phase = Idle`，若 `nextWarmAt` 超过 `startedAt + 30min` 或已过期 → `"30-minute idle safety limit reached"`。`SetModel` / `NavigateTreeAsync` / 压缩 → `"conversation context changed"`。
+> - **`Status.CacheWarming` 四样**：`State`（`Inactive` / `Scheduled` / `Refreshing`）、`Reason`（12 个字面量：`"cache warming disabled"` / `"waiting for first request"` / `"agent run settled"` / `"conversation context changed"` / `"request cannot be replayed safely"` / `"cache lifetime unavailable"` / `"one-hour safety limit reached"` / `"30-minute idle safety limit reached"` / `"expected savings below threshold"` / `"cache economics unavailable"` / `"stopped by extension"` / `"warm request failed"`）、`NextWarmAtTicks`（Stopwatch 刻度）、`Decision`（7 字段）、`ExtensionOverride`。**预热期间 `Status.Phase` 不变、`IsIdle` 不受影响**（预热不是 run）。
 
 ### A.4e3 虚拟模型：类型与路由
 
@@ -992,6 +1012,8 @@ public sealed record InjectedMessage(
 **为什么扩展必须能调**：`26` §4.2 的 worldstate 全靠它——工具读到状态变化，扩展要把 delta 说给模型听。没有这个入口，“状态观测”这个能力就不存在（只存在于文档里）。
 
 > **P5.7 落点注（2026-12-16）**：`IExtensionHost.InjectMessageAsync` 已落 P5.7，但**只支持普通路径**（`TriggerTurn == false && ExcludeFromContext == false`）：写一条 `custom_message` entry（`CustomType` / `Text` → `Content` / `Display` / `Summarizable`），随后发 `EntryAppended(Kind=CustomMessage)` + `MessageInjected`（payload 的 `TriggerTurn` 恒 `false`）；`Source` 与 `TriggerTurn` / `ExcludeFromContext` 不持久化。两个开关任一为 `true` → `NotSupportedException("P5.8: InjectMessageAsync 的 TriggerTurn / ExcludeFromContext 还未实现")`（fail-closed，不写语义错误的 entry）。**`AgentSession.InjectMessageAsync` 与 `IToolContext.InjectMessageAsync` 仍是 `throw new NotImplementedException("P5.8: …")`**——P5.8 接上同一静态助手 `AppendInjectedMessageAsync` 并补 `TriggerTurn` 开轮 / 流式排队 / `ExcludeFromContext`。R16 劝告走同一个静态助手（`customType = "tool_repeat_advisory"`）。
+>
+> **P5.8 记实（2026-12-16）——P5.7 的 `NotSupportedException` 边界已被取代**：**三个入口同一路径**（`AgentSession.InjectMessageAsync` → `AgentLoop.InjectMessageAsync`；`ToolContext.InjectMessageAsync` → `ToolRegistry.AttachInjector` 指回 loop，未接线 → `InvalidOperationException("注入通道未接线")`；`IExtensionHost.InjectMessageAsync` → 转发 loop）。**落盘**：`CustomMessageEntry{CustomType, Content, Display, Summarizable = ExcludeFromContext ? false : 原值, ExcludeFromContext = ExcludeFromContext ? true : null}`，发 `EntryAppended(Kind=CustomMessage)` + `MessageInjected`（**`TriggerTurn` 从此如实**）；`Source` 不持久化。**时机**：**空闲**（`_gate` 空闲且已 `MarkOpened`、未 closing）立即写，`TriggerTurn=true` 后台起一轮（`InjectedTrigger(msg.CustomType)`，不 await，异常捕获记诊断 / `SetError`）；**忙**（run / 压缩 / 导航 / 注册事务持门）进内存 `_pendingInjected` 队列（保序；`Status.PendingInjectedCount` = 队列长度，`Status.PendingMessageCount` = `Queue.Count + PendingInjectedCount`），**每个持门操作释放门后统一 flush**（`RunCoreAsync` / `CompactAsync` / `NavigateTreeAsync` / `RegisterAsync`），flush 后若 `TriggerTurn=true` 在门外后台起一轮；`ExcludeFromContext=true` 投影会跳过（不破坏 `toolCall` / `toolResult` 相邻）**忙时也立即可写**；装配期（`_opened == false`）立即写 entry、`TriggerTurn` 由 `MarkOpened()` 后门外起；closing → `InvalidOperationException("session is closing")`；`msg is null` → ANE、`ct` 取消 → OCE、disposed → ODE。**`ExcludeFromContext` 投影**：`Projector` 对 `ExcludeFromContext == true` 的 `CustomMessageEntry` 产出 `[]`（不进 `Messages`、不进摘要输入、不影响上下文体积）；`GetHistoryAsync` / `GetRecentEntries` 仍返回它；重开后仍被跳过（旗标在 entry 上）。
 
 ### A.4f 扩展读回自己的状态
 
@@ -1053,6 +1075,11 @@ public interface IAgentSessionAdmin
 > - **`RegisterExtensionAsync(ext, ct)`**：`RegisterAsync` 用 `SemaphoreSlim(1,1)` **串行**（并发两次排队）；等 `AgentLoop` 的 run / 压缩门（`WaitRegistrationLeaseAsync`）：空闲时立即初始化并生效，run / 压缩在飞时**等门**，在 run 内（工具 / 拦截 / 订阅回调里）调 → `InvalidOperationException`（不死等），closing → IOE，`ct` 取消 → OCE；`null` → ANE，disposed → ODE。`InitializeAsync` 抛 → **原样上抛**，已注册项按 undo 逆序**回滚**，失败扩展的 `DisposeAsync` 被调**一次**（异常吞）。成功不发新事件；同实例重复注册不查重。
 > - **`HasExtensionHandlers(kind)`**：`EventDispatcher.HasExtensionSubscriber`——**只认扩展的 `On` 订阅**（`isExtension: true`）；mod 直接 `session.Subscribe(...)` **不算**，6 个拦截 handler 也不算；退订或 5 连败自动退订后变 `false`；disposed → ODE。
 > - **`ReloadAsync(scope, ct)`**：空闲检查（`RequireIdleLease`：忙 → `InvalidOperationException`，**不等待**；closing → IOE）+ 按位执行三档（实际效果见 A.5c）；**不发事件**（D-178）；未知位 → `ArgumentOutOfRangeException`；`scope == 0` → no-op；disposed → ODE。
+>
+> **P5.8 记实（2026-12-16）**：Admin 剩的三个成员在 `AgentSession` 里都是一行转发——
+> - **`ResolveQuarantineAsync(inputId, verdict, note, ct)`**：`disposed` → ODE、`inputId == null` → ANE、`ct` 取消 → OCE、未知 `verdict` → `ArgumentOutOfRangeException`；**要求空闲**（`_gate.Wait(0)` 失败 → `InvalidOperationException("裁决隔离要求会话空闲")`）；当前分支 `tool_quarantine` 中按 `inputId` 找无对应 `tool_result` 的一条，找不到 → `InvalidOperationException("没有该 inputId 的未裁决隔离")`。三裁决：`Applied` → 补 `tool_result`（`IsError=false`，文本 `note` 非空取它，否则 `"已生效（人工裁决）"`）；`NotApplied` → 补 `tool_result`（`IsError=true`，文本 `note` 非空取它，否则 `"未生效（人工裁决，未重放）"`）；`Retry` → 写一条新 `tool_dispatched` → 用 `tool_pending.args` 原文 + **同一个 `inputId` / `toolCallId`** 调 `ITool.ExecuteAsync` → 落 `tool_result`（成功 `IsError=false` + 结果文本；抛 → `IsError=true` + 异常消息；工具缺失 → `IsError=true` `"工具 <name> 不存在，未重放"`）。落盘走 `facts.AppendAsync(..., None)` → 发 `EntryAppended(Kind=Message)`（不补 `MessageEnded` / `ToolStarted` / `ToolEnded`）→ 刷新计数 + `SignalIdle()`。**没有任何自动路径调 `Retry`**（「再写一次」只能由人点）。
+> - **`BuildDiagnosticsAsync(ct)`**：`ct` 取消 → OCE、disposed → ODE、**不要求空闲**（只读快照）。返回 8 字段 `Diagnostics`（`Environment` / `ConfigSummary` / `Crashes` / `ResourceDiagnostics` / `PendingWriteCount` / `UnresolvedQuarantineCount` / `RecentContextSnapshots` / `LogTail`）；两个计数用 `Quarantine.Count(facts)` **现算**（不是读旧 `Status`）；`RecentContextSnapshots` = 最近 5 条（旧→新）；`LogTail` 本期恒空数组（无 trace 管线，归 P6）；`Environment` / `ConfigSummary` 是 `key=value; ...` 一行、脱敏三条（见 `23` 附六）。
+> - **`GetSessionStatsAsync(ct)`**：`ct` 取消 → OCE、disposed → ODE、只读不持门；只算**当前分支**（`facts.Index.Path`）——`UserMessages` / `AssistantMessages` / `ToolCalls`（assistant 里 `ToolCall` 个数）/ `ToolResults` / `TotalMessages = User + Assistant + ToolResults`（system 与 `custom_message` 不计）/ `TokenUsage`（`Total = Input + Output + CacheRead + CacheWrite`）/ `Cost`（assistant usage + `UsageEntry`（如 `cache_warm`）的 `Cost.Total` 累加）/ `LastActiveAt`（分支最大 entry 时间戳 → `DateTimeOffset`；空分支 `null`）。
 
 ### A.5b 两个窄接口：凭据与目录管理
 
@@ -1638,6 +1665,10 @@ public sealed record TokenUsage(int Input, int Output, int CacheRead, int CacheW
 > - **`ContextPreview` 4 字段**（`TODO` #39 关）：`public sealed record ContextPreview(string SystemPrompt, IReadOnlyList<Message> Messages, IReadOnlyList<ToolInfo> Tools, IReadOnlyList<SectionUsage> Sections);`。`SystemPrompt` = 生效的 system 文本（有 compaction 快照取快照、否则现拼四段）；`Messages` = 投影消息**不含 system**（`[SystemMessage(SystemPrompt), ..Messages]` 才是请求 messages，工具声明 `SystemMessage{ToolsAdded}` 除外）；`Tools` = active 工具目录项；`Sections` = 三分类分段（system / tools / messages）。
 > - **`GetContextUsageAsync.Tokens` 与 `Status.ContextTokens` 口径差**：前者是「**现在投影**」的混合估算（最后一次 assistant 实测 usage + 之后每条消息估算，`int?`，空上下文 → null）；后者是「**上一轮实际 usage**」（`TurnEnd` 用 `assistant.Usage` 的 `CalculateContextTokens` 写，压缩 / 导航完成 → null）。两者**可能不一致**：高频的数进 Status，明细按需查 `GetContextUsageAsync`；`Status.ContextWindow` / `ContextPercent` 随模型与响应更新（`SetModel` 重算 Percent）。
 > - **`GetResourceCatalogAsync` 的扫描记实**：按 `IResourceSource.Roots` 逐根扫描（`ResourceScanner` 直接 `System.IO` 读物理目录）；只认 `skills` / `lore` / `personas` 三前缀；`skills` 读 `SKILL.md` frontmatter（pi 格式），`lore` 的 `*.md` 正文进 system 的 `[lore]` 段，`personas` 只登记目录项；`Prompts` / `Commands` / `Extensions` 三栏 P5.6 留空，**P5.7 已由注册表贡献填入**（见 B.6.7）；缓存单一引用，`ReloadAsync(Resources)` 换引用（P5.7 已落）；`Settings` / `Templates` 两档 no-op + 各一条诊断。
+>
+> **P5.8 记实（2026-12-16）——`GetSessionStatsAsync` 的口径（`SessionStatsReader.Read`）**：
+> - **只算当前分支**（`facts.Index.Path`，root → leaf；被放弃的分支不计）。遍历 `MessageEntry`：`UserMessage` → `UserMessages++`；`AssistantMessage` → `AssistantMessages++`、`ToolCalls += Content 里 ToolCall 的个数`、累加其 `Usage` 的 Input / Output / CacheRead / CacheWrite / `Cost.Total`；`ToolResultMessage` → `ToolResults++`。遍历 `UsageEntry`（如 `cache_warm`，**`UsageEntry` 唯一的新写者**）→ 累加四类 token 与 `Cost.Total`。
+> - `TotalMessages = UserMessages + AssistantMessages + ToolResults`（**system / `custom_message` 不计入**：它们是框架 / 注入，不是对话发言）；`TokenUsage.Total = Input + Output + CacheRead + CacheWrite`；`Cost = Σ (decimal)usage.Cost.Total`；`SessionId = facts.SessionId`；`LastActiveAt` = 分支最大 `TimestampUtcTicks`（Unix 毫秒）→ `DateTimeOffset.FromUnixTimeMilliseconds`，空分支 → `null`。只读、不持门（读快照 `Index.Path` 返回的新列表）；`ct` 取消 → OCE、disposed → ODE。
 
 **E 面净结果**：3 → **4**（Status 3 字段 + 3 查询，去重后），无砍；两个"改"一个为性能（每帧重建）、一个为正确性（统计被放弃分支）。
 
@@ -2139,6 +2170,14 @@ public sealed record CrashRecord
 | 崩溃记录与存档的关系（`SessionKey` 变了怎么算） | `20` | 与隔离区、锚点同一个问题 |
 | 重启流程本身（读 checkpoint → 起线程 → 上限） | `23` | 机制在 `14`，落码在 `23` |
 | `ClearCrashesAsync` | `24` | 写操作 |
+
+> **P5.8 记实（2026-12-16）——健康判定与崩溃记录落地**：
+> - **`GetHealthAsync(ct)`**：`ct.ThrowIfCancellationRequested()`；disposed → ODE；读 `Status` + 当前分支未裁决隔离数（`Quarantine.Count(facts)` 现算）+ 会话级 `crashDetectedAtOpen` 标记 + `Stopwatch.GetTimestamp()` → `Supervisor.Evaluate`（纯函数）→ `（Verdict, Issue）` 与最近一次已发布不同才发 `HealthChanged(HealthReport)` 并刷新基线；**初始基线 `(Healthy, None)`**（第一次就是 Healthy 不发事件）。
+> - **判定表（高 → 低优先级，`Supervisor.Evaluate`）**：① `ConsecutiveFailures >= HealthPolicy.MaxConsecutiveFailures` → `Faulted / RepeatedFailure`（Detail `"连续失败 N 次"`）；② `Phase != Idle && LastHeartbeatTicks != 0 && SinceLastHeartbeatMs > HeartbeatTimeout` → `Stuck`（`WaitingMainThread` → `MainThreadBlocked`，否则 `NoHeartbeat`；Detail `"已 Nms 未收到心跳（阈值 Mms，Phase=X）"`）；③ 未裁决隔离 > 0 → `Degraded / UnresolvedQuarantine`（`"N 条隔离未裁决"`）；④ `crashDetectedAtOpen` → `Degraded / CrashDetected`（`"上次运行留下了崩溃记录"`）；⑤ `DroppedEventCount > 0` → `Degraded / EventBacklog`（`"事件队列丢弃 N 条"`）；⑥ 否则 `Healthy / None`（`Detail = null`）。`SinceLastHeartbeatMs`：`LastHeartbeatTicks == 0` → 0；否则 `max(0, (now - last) * 1000 / Stopwatch.Frequency)`。
+> - **`crashDetectedAtOpen` 是会话级标记**：只在工厂 `TakeUnnotifiedAsync` 拿到 `record.SessionKey == 本会话 key` 的记录时置位（并发 `CrashDetected`）、会话期内保持；**不是**「7 天内查库」——别的会话的崩溃不影响本会话（`SessionKey` 不同不置位）。
+> - **心跳泵**：`AgentLoop` 在 `RunCoreAsync` / `CompactAsync` 期间跑泵，间隔 `min(1s, HeartbeatTimeout / 3)`（钳 ≥ 50ms）到点 `State.Beat()`；退避 sleep 每段 ≤ 1s 直接 `Beat()`。
+> - **`GetCrashesAsync(ct)`**：`ct` 取消 → OCE、disposed → ODE；`await crashLog.ReadAsync(ct)`（旧 → 新；缺文件 / 坏 JSON / IO 失败 → 空列表，不抛）。`CrashLog`：`IFileStore` 相对路径 `crashes.json`（host 根，跨会话 / 跨存档共享），JSON 数组 camelCase（`id` / `timestampUtcTicks`（Unix 毫秒）/ `kind`（字符串枚举）/ `message` / `stack` / `sessionKey` / `notified`），最多 **5** 条、丢 > **7 天**；`TakeUnnotifiedAsync` 取最新一条 `!Notified` 且未过期 → 把**所有**未通知记录标 `Notified = true` 写回（写回失败无害）；写失败吞（`RecordAsync` 返 `null`）。写入点：`RunCoreAsync` 捕获到 Core 循环逃逸的异常（**不含模型 `StopReason.Error`**）→ `RecordAsync(CrashKind.UncaughtException, …)`；`FatalError` / `ThreadDeath` 的 API 就绪，写入点归 P5.9 监督者。
+> - **生命周期事件**：`SessionStarted`（工厂末尾、`SessionCreated` 之前：`SessionKey` / `SessionId` / `Origin`（读盘恢复 → `Restored`，否则 `New`；`Rewoken` 本期不产）/ `EntryCount` = 恢复读回的 entry 条数，不含 header 与恢复补写）；`CrashDetected`（`SessionStarted` 后补发一次，二次开同一 host 不再发）；`SessionClosing`（`BeginClosing(reason)` 首次调用发一次，`DisposeAsync` 默认 `ModRequested`，容器路径 `WorldChanged` / `Shutdown` / `ModRequested`，保留首个原因）；`HealthChanged`。
 
 **I 面一句话**：**它不说“agent 现在的样子”，只说“agent 还醒着吗、上一次是怎么倒的”。**
 
