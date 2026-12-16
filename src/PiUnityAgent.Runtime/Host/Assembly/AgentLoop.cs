@@ -667,6 +667,52 @@ internal sealed class AgentLoop : IDisposable
     /// <exception cref="ObjectDisposedException">loop 已 <see cref="Dispose"/>。</exception>
     internal Task AbortBranchSummaryAsync() => (_branch ?? throw new ObjectDisposedException(nameof(AgentLoop))).AbortAsync();
 
+    /// <summary>人工裁决一条未裁决隔离（spec §4.2.4 / <c>23</c> §七；<c>AgentSession.ResolveQuarantineAsync</c> 的转发目标）。</summary>
+    /// <param name="inputId">隔离的 <c>inputId</c>（当前分支上未裁决 <c>tool_quarantine</c> 的那一条）。</param>
+    /// <param name="verdict">裁决：<see cref="QuarantineVerdict.Applied"/> / <see cref="QuarantineVerdict.NotApplied"/> / <see cref="QuarantineVerdict.Retry"/>。</param>
+    /// <param name="note">人工备注（可空；Applied / NotApplied 空则用默认文案）。</param>
+    /// <param name="ct">取消：入口检查一次（<c>Retry</c> 重放时透传）。</param>
+    /// <returns>裁决落盘（及 <c>Retry</c> 重放）完成的 Task。</returns>
+    /// <remarks>
+    /// <para><b>顺序即契约</b>（spec §4.2.4）：disposed → <c>ArgumentNullException</c> → <c>ct</c> → <b>要求空闲</b>（<see cref="_gate"/>.Wait(0) 失败当场抛
+    /// <see cref="InvalidOperationException"/>，不排队）→ 持门调 <see cref="Quarantine.ResolveAsync"/> → 放门 → <see cref="SignalIdle"/>。</para>
+    /// <para><b>持门覆盖整个裁决</b>（同步找隔离 + 异步写盘 / 重放）：写下 <c>tool_result</c> 后计数归 0 不会与并发的 run / 导航交错。
+    /// 放门在 <c>finally</c>：裁决抛错（未知 inputId / 未知 verdict / 写盘失败）也不会漏门。</para>
+    /// <para><b><see cref="SignalIdle"/> 只在裁决成功后调</b>：落盘解除隔离可能让 <c>IsIdle</c> 变 true，要叫醒 <see cref="WaitForIdleAsync"/> 的等者。</para>
+    /// </remarks>
+    /// <exception cref="ObjectDisposedException">loop 已 <see cref="Dispose"/>。</exception>
+    /// <exception cref="ArgumentNullException"><paramref name="inputId"/> 为 <c>null</c>。</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="ct"/> 已取消。</exception>
+    /// <exception cref="InvalidOperationException">会话不空闲（有 run / 压缩 / 导航 / 注册事务在跑）；或没有该 <paramref name="inputId"/> 的未裁决隔离。</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="verdict"/> 不是三个已定义值之一。</exception>
+    internal async Task ResolveQuarantineAsync(string inputId, QuarantineVerdict verdict, string? note, CancellationToken ct)
+    {
+        ThrowIfDisposed();
+        if (inputId is null) throw new ArgumentNullException(nameof(inputId));
+        ct.ThrowIfCancellationRequested();
+
+        // 要求空闲、不排队（spec §4.2.4）：门在 run / 压缩 / 导航 / 注册事务手里 → 当场抛。
+        if (!_gate.Wait(0))
+            throw new InvalidOperationException("裁决隔离要求会话空闲");
+
+        try
+        {
+            // 局部捕获 + 判空：Dispose 会把依赖字段置 null（spec §4.9）。
+            var facts = _facts ?? throw new ObjectDisposedException(nameof(AgentLoop));
+            var dispatcher = _dispatcher ?? throw new ObjectDisposedException(nameof(AgentLoop));
+            var tools = _tools ?? throw new ObjectDisposedException(nameof(AgentLoop));
+
+            await Quarantine.ResolveAsync(facts, dispatcher, State, tools, inputId, verdict, note, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+
+        // 裁决落盘后 UnresolvedQuarantineCount 归 0（IsIdle 可能变 true）：叫醒空闲等待者重查五项。
+        SignalIdle();
+    }
+
     /// <summary>设自动压缩开关：空闲立刻生效（<c>SetEnabledNow</c>），run 在跑则排队（<c>SetEnabledQueued</c>）等下一个边界（spec §4.8 / §7.14）。</summary>
     /// <param name="enabled">开 / 关。</param>
     /// <returns>原样返回 <paramref name="enabled"/>。</returns>
@@ -1754,6 +1800,12 @@ internal sealed class AgentLoop : IDisposable
         ToolResultMessage => MessageRole.ToolResult,
         _ => null,
     };
+
+    /// <summary>已 <see cref="Dispose"/> → <see cref="ObjectDisposedException"/>（控制面入口共用的守卫；P5.8 起）。</summary>
+    private void ThrowIfDisposed()
+    {
+        if (Volatile.Read(ref _disposed) != 0) throw new ObjectDisposedException(nameof(AgentLoop));
+    }
 
     /// <summary>幂等（重复调用不抛）：把依赖字段置 <c>null</c>、置 <c>_disposed</c>，并<b>关闸</b>。</summary>
     /// <remarks>

@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using PiUnityAgent.Ai.Types;
 using PiUnityAgent.Runtime.Contracts;
 using PiUnityAgent.Runtime.Entries;
+using PiUnityAgent.Runtime.Events;
 using PiUnityAgent.Runtime.Types;
 
 namespace PiUnityAgent.Runtime.Host.Assembly;
@@ -14,8 +15,10 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 // 写保护 §B（P5.8，spec §4.2.2–4.2.3 / 23 §四）：三态恢复（RecoverAsync）——装配末扫一次当前分支，
 // 确定没派发的补 journal 后执行、dispatched 无 result 的走 ReconcileAsync 三支（Applied / NotApplied 补 result，
 // Unknown 进隔离），已有未裁决隔离的跳过；数据损坏只记诊断不猜不重放。
+// 写保护 §C（P5.8，spec §4.2.4 / 23 §七）：人工裁决三支（ResolveAsync）——Applied / NotApplied 补 tool_result 解除暂停，
+// Retry 写新 tool_dispatched 后按 tool_pending.args 原文重放；写完只发 EntryAppended(Kind=Message) 并刷新计数。
 // 静态助手，不持有状态；调用方：ToolRegistry（顶层 Accumulative 预写 / 隔离暂停判据）、
-// AgentSessionFactory（打开时恢复）、AgentLoop（离散点刷新 Status 计数）、后续 Task（裁决 / Abort 超时留隔离）。
+// AgentSessionFactory（打开时恢复）、AgentLoop（离散点刷新 Status 计数 / 持门后调 ResolveAsync）、后续 Task（Abort 超时留隔离）。
 //
 // 三条口径不能换：
 //  ① 扫描只看当前分支（facts.Index.Path，root→leaf）——被放弃分支上的 pending / quarantine 不算。
@@ -320,6 +323,121 @@ internal static class Quarantine
 
         RefreshCounts(facts, state);
         return new QuarantineRecoveryResult(executed, reconciled, quarantined);
+    }
+
+    /// <summary><see cref="QuarantineVerdict.Applied"/> 无 note 时的结果文本。</summary>
+    internal const string AppliedVerdictText = "已生效（人工裁决）";
+
+    /// <summary><see cref="QuarantineVerdict.NotApplied"/> 无 note 时的结果文本。</summary>
+    internal const string NotAppliedVerdictText = "未生效（人工裁决，未重放）";
+
+    /// <summary>人工裁决一条未裁决隔离（spec §4.2.4 / <c>23</c> §七）：三支落 <c>tool_result</c>，发 <c>EntryAppended(Kind=Message)</c>，刷新计数。</summary>
+    /// <param name="facts">事实底座（只扫当前分支；写盘一律 <see cref="CancellationToken.None"/>）。</param>
+    /// <param name="events">事件分发器（只发一条 <see cref="AgentSessionEventKind.EntryAppended"/>；不补 <c>MessageEnded</c> / <c>ToolStarted</c> / <c>ToolEnded</c>）。</param>
+    /// <param name="state">会话运行态（结尾 <see cref="RefreshCounts"/>）。</param>
+    /// <param name="tools">工具注册表（<c>Retry</c> 的解析与恢复执行）。</param>
+    /// <param name="inputId">隔离的 <c>inputId</c>（当前分支上未裁决 <c>tool_quarantine</c> 的那一条）。</param>
+    /// <param name="verdict">裁决：<see cref="QuarantineVerdict.Applied"/> / <see cref="QuarantineVerdict.NotApplied"/> / <see cref="QuarantineVerdict.Retry"/>。</param>
+    /// <param name="note">人工备注；<c>null</c> / 空串取默认文案（<c>Retry</c> 不用）。</param>
+    /// <param name="ct">取消：入口检查一次；<c>Retry</c> 执行时透传给工具。</param>
+    /// <returns>落盘完成的 Task。</returns>
+    /// <remarks>
+    /// <para><b>调用方必须已持 <c>AgentLoop._gate</c> 并确认会话空闲</b>（本类不碰 loop；持门与 <c>SignalIdle</c> 归 <see cref="AgentLoop.ResolveQuarantineAsync"/>）。</para>
+    /// <para><b>找隔离</b>：<see cref="Scan"/> 里 <c>HasQuarantine &amp;&amp; !HasResult</c> 且 <c>inputId</c> 匹配的那一条；找不到 → <see cref="InvalidOperationException"/>。
+    /// 判定顺序：先找隔离、再切 <paramref name="verdict"/>（未知枚举值 → <see cref="ArgumentOutOfRangeException"/>，不落任何 entry）。</para>
+    /// <para><b><c>Retry</c> 不自动发生</b>：只有人工调用才走到这一支；工具已删 → 不新增 <c>tool_dispatched</c>，直接落 <c>IsError</c> 的 <c>tool_result</c>「工具 &lt;name&gt; 不存在，未重放」闭环。</para>
+    /// </remarks>
+    /// <exception cref="ArgumentNullException">任一引用参数为 <c>null</c>。</exception>
+    /// <exception cref="OperationCanceledException"><paramref name="ct"/> 已取消。</exception>
+    /// <exception cref="InvalidOperationException">当前分支上没有该 <paramref name="inputId"/> 的未裁决隔离。</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="verdict"/> 不是三个已定义值之一。</exception>
+    internal static async Task ResolveAsync(
+        SessionFacts facts, EventDispatcher events, SessionState state, ToolRegistry tools,
+        string inputId, QuarantineVerdict verdict, string? note, CancellationToken ct)
+    {
+        if (facts is null) throw new ArgumentNullException(nameof(facts));
+        if (events is null) throw new ArgumentNullException(nameof(events));
+        if (state is null) throw new ArgumentNullException(nameof(state));
+        if (tools is null) throw new ArgumentNullException(nameof(tools));
+        if (inputId is null) throw new ArgumentNullException(nameof(inputId));
+
+        ct.ThrowIfCancellationRequested();
+
+        var call = FindUnresolvedQuarantine(facts, inputId)
+            ?? throw new InvalidOperationException("没有该 inputId 的未裁决隔离");
+
+        var toolCallId = FirstNonEmpty(call.ToolCallId, inputId) ?? inputId;
+        var toolName = FirstNonEmpty(call.ToolName, call.PendingToolName) ?? string.Empty;
+
+        SessionEntry entry;
+        switch (verdict)
+        {
+            case QuarantineVerdict.Applied:
+            {
+                var text = string.IsNullOrEmpty(note) ? AppliedVerdictText : note!;
+                entry = await AppendToolResultAsync(facts, toolCallId, toolName, text, false).ConfigureAwait(false);
+                break;
+            }
+
+            case QuarantineVerdict.NotApplied:
+            {
+                var text = string.IsNullOrEmpty(note) ? NotAppliedVerdictText : note!;
+                entry = await AppendToolResultAsync(facts, toolCallId, toolName, text, true).ConfigureAwait(false);
+                break;
+            }
+
+            case QuarantineVerdict.Retry:
+            {
+                // 重放用 tool_pending.args 原文；没有 pending 时退回扫描到的 args（ToolCall / quarantine 里那份）。
+                var args = (call.PendingArgs ?? call.Args)?.DeepClone();
+                var invocation = new ToolInvocation(toolCallId, inputId, toolName, args);
+
+                string text;
+                bool isError;
+                if (!tools.TryResolve(toolName, out _))
+                {
+                    // 工具已删：不重放、不写新的 dispatched，直接落错误结果闭环。
+                    text = "工具 " + toolName + " 不存在，未重放";
+                    isError = true;
+                }
+                else
+                {
+                    await AppendDispatchedAsync(facts, invocation).ConfigureAwait(false);
+                    var result = await tools.ExecuteRecoveredAsync(toolName, invocation, ct).ConfigureAwait(false);
+                    text = ToolAdapter.TextOf(result.Content);
+                    isError = result.IsError;
+                }
+
+                entry = await AppendToolResultAsync(facts, toolCallId, toolName, text, isError).ConfigureAwait(false);
+                break;
+            }
+
+            default:
+                throw new ArgumentOutOfRangeException(nameof(verdict), verdict, "未知的隔离裁决");
+        }
+
+        events.Publish(
+            AgentSessionEventKind.EntryAppended,
+            new EntrySummary
+            {
+                EntryId = entry.Id,
+                Kind = EntryKind.Message,
+                TimestampUtcTicks = entry.TimestampUtcTicks,
+            });
+        RefreshCounts(facts, state);
+    }
+
+    /// <summary>在当前分支上按 <c>inputId</c> 找未裁决（无对应 <c>tool_result</c>）的隔离调用；找不到 → <c>null</c>。</summary>
+    private static PendingCall? FindUnresolvedQuarantine(SessionFacts facts, string inputId)
+    {
+        foreach (var call in Scan(facts))
+        {
+            if (!call.HasQuarantine || call.HasResult) continue;
+            var quarantineInputId = FirstNonEmpty(call.QuarantineInputId, call.ToolCallId);
+            if (string.Equals(quarantineInputId, inputId, StringComparison.Ordinal)) return call;
+        }
+
+        return null;
     }
 
     /// <summary>扫当前分支（root→leaf）：把 assistant 的 <c>ToolCall</c>、<c>tool_result</c> 与三种写保护 custom entry 对上号。</summary>

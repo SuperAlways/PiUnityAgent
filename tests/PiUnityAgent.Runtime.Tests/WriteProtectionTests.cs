@@ -12,6 +12,7 @@ using PiUnityAgent.Runtime.Types;
 
 // 写保护 §A（P5.8 Task 3）：Quarantine 扫描 / 计数 / 预写 + ToolRegistry 顶层 Accumulative 接线。
 // §B（Task 4）：三态恢复（Quarantine.RecoverAsync）+ 恢复执行 / 对账（ToolRegistry）+ 工厂接线。
+// §C（Task 5）：隔离裁决（Quarantine.ResolveAsync 三裁决 + AgentSession.ResolveQuarantineAsync 转发）。
 
 namespace PiUnityAgent.Runtime.Tests;
 
@@ -1119,5 +1120,270 @@ public sealed class WriteProtectionTests
 
         Assert.Single(facts.Diagnostics, d => d.Message == "恢复调用 call-1 失败：IOException");
         Assert.DoesNotContain(facts.Diagnostics, d => d.Message.Contains("测试注入"));   // 诊断不带正文
+    }
+
+    // —— §C：隔离裁决（P5.8 Task 5）——
+
+    private static Task AppendQuarantineEntryAsync(
+        SessionFacts facts, string inputId, string toolCallId, string tool, JsonObject? args,
+        string reason = "恢复时查回执返回 Unknown")
+        => facts.AppendAsync(new CustomEntry
+        {
+            CustomType = "tool_quarantine",
+            Data = new JsonObject
+            {
+                ["inputId"] = inputId,
+                ["toolCallId"] = toolCallId,
+                ["tool"] = tool,
+                ["args"] = args?.DeepClone(),
+                ["reason"] = reason,
+                ["quarantinedAtUtcTicks"] = 1L,
+            },
+        }, CancellationToken.None);
+
+    /// <summary>手装一个带未裁决隔离的 <see cref="AgentSession"/>：分支 = 分支 ToolCall + pending + dispatched + quarantine（无 result）。</summary>
+    private static async Task<(AgentSession Session, SessionFacts Facts, SessionState State, EventDispatcher Events,
+                    ToolRegistry Registry, AgentLoop Loop, FauxModelPort Port)>
+        CreateSessionWithQuarantineAsync(
+            ITool[] tools, string callId = "call-1", string toolName = "give",
+            JsonObject? callArgs = null, JsonObject? pendingArgs = null)
+    {
+        var port = new FauxModelPort();
+        var (registry, facts, state, events) = WriteProtectionFixtures.Create(tools);
+        var context = new ContextAssembler(facts, null);
+        var options = new AgentSessionOptions("k", "sys", tools);
+        var loop = new AgentLoop(facts, context, registry, Array.Empty<IToolGuard>(), options, new TestHost(), events, port, state);
+        var extensions = new ExtensionRegistry(facts, state, context, registry, events, loop);
+        var session = new AgentSession("k", facts, context, registry, loop, extensions, events, options, TestModelRuntime.Create());
+
+        var args = callArgs ?? new JsonObject { ["amount"] = 1 };
+        await AppendAssistantToolCallsAsync(facts, Faux.ToolCall(toolName, args, callId));
+        await AppendPendingEntryAsync(facts, callId, toolName, pendingArgs ?? args);
+        await AppendDispatchedEntryAsync(facts, callId);
+        await AppendQuarantineEntryAsync(facts, callId, callId, toolName, pendingArgs ?? args);
+        Quarantine.RefreshCounts(facts, state);
+        return (session, facts, state, events, registry, loop, port);
+    }
+
+    private static MessageEntry ToolResultEntry(SessionFacts facts, string callId)
+        => facts.Index.Path.OfType<MessageEntry>()
+            .Single(e => e.Message is ToolResultMessage r && string.Equals(r.ToolCallId, callId, StringComparison.Ordinal));
+
+    [Fact]
+    public async Task T14_resolve_applied_appends_result_and_unblocks()
+    {
+        var give = new CountingTool("give", SideEffectKind.Accumulative);
+        var (session, facts, state, events, _, _, _) = await CreateSessionWithQuarantineAsync(new ITool[] { give });
+
+        Assert.Equal(1, state.Status.UnresolvedQuarantineCount);
+        Assert.Equal(1, state.Status.PendingWriteCount);
+        Assert.False(state.Status.IsIdle);
+
+        var received = new List<AgentSessionEvent>();
+        using var subscription = events.Subscribe(received.Add, null);
+
+        await session.ResolveQuarantineAsync("call-1", QuarantineVerdict.Applied, "人工确认", CancellationToken.None);
+        Assert.Equal(1, events.Drain());
+
+        var toolResult = SingleToolResult(facts, "call-1");
+        Assert.Equal("give", toolResult.ToolName);
+        Assert.False(toolResult.IsError);
+        Assert.Equal("人工确认", ToolAdapter.TextOf(toolResult.Content));
+        Assert.Equal(0, give.CallCount);                         // Applied 不重放
+        Assert.Equal(0, state.Status.UnresolvedQuarantineCount);
+        Assert.Equal(0, state.Status.PendingWriteCount);
+        Assert.True(state.Status.IsIdle);
+
+        // 唯一的一条事件：EntryAppended{Kind=Message}，EntryId / 时间戳取自落盘的 tool_result entry。
+        var evt = Assert.Single(received);
+        Assert.Equal(AgentSessionEventKind.EntryAppended, evt.Kind);
+        var payload = Assert.IsType<EntrySummary>(evt.Payload);
+        Assert.Equal(EntryKind.Message, payload.Kind);
+        Assert.Equal(ToolResultEntry(facts, "call-1").Id, payload.EntryId);
+        Assert.Equal(ToolResultEntry(facts, "call-1").TimestampUtcTicks, payload.TimestampUtcTicks);
+
+        // 无 note → 默认文案「已生效（人工裁决）」。
+        var give2 = new CountingTool("give", SideEffectKind.Accumulative);
+        var (session2, facts2, state2, _, _, _, _) = await CreateSessionWithQuarantineAsync(new ITool[] { give2 });
+        await session2.ResolveQuarantineAsync("call-1", QuarantineVerdict.Applied, null, CancellationToken.None);
+        var defaulted = SingleToolResult(facts2, "call-1");
+        Assert.False(defaulted.IsError);
+        Assert.Equal("已生效（人工裁决）", ToolAdapter.TextOf(defaulted.Content));
+        Assert.Equal(0, state2.Status.UnresolvedQuarantineCount);
+        Assert.True(state2.Status.IsIdle);
+    }
+
+    [Fact]
+    public async Task T15_resolve_not_applied_appends_error_result()
+    {
+        var give = new CountingTool("give", SideEffectKind.Accumulative);
+        var (session, facts, state, _, _, _, _) = await CreateSessionWithQuarantineAsync(new ITool[] { give });
+
+        await session.ResolveQuarantineAsync("call-1", QuarantineVerdict.NotApplied, "没生效", CancellationToken.None);
+
+        Assert.Equal(0, give.CallCount);                         // NotApplied 不重放
+        var toolResult = SingleToolResult(facts, "call-1");
+        Assert.Equal("give", toolResult.ToolName);
+        Assert.True(toolResult.IsError);
+        Assert.Equal("没生效", ToolAdapter.TextOf(toolResult.Content));
+        Assert.Equal(0, state.Status.UnresolvedQuarantineCount);
+        Assert.Equal(0, state.Status.PendingWriteCount);
+        Assert.True(state.Status.IsIdle);
+
+        // 无 note → 默认文案「未生效（人工裁决，未重放）」。
+        var give2 = new CountingTool("give", SideEffectKind.Accumulative);
+        var (session2, facts2, state2, _, _, _, _) = await CreateSessionWithQuarantineAsync(new ITool[] { give2 });
+        await session2.ResolveQuarantineAsync("call-1", QuarantineVerdict.NotApplied, null, CancellationToken.None);
+        var defaulted = SingleToolResult(facts2, "call-1");
+        Assert.Equal("give", defaulted.ToolName);
+        Assert.True(defaulted.IsError);
+        Assert.Equal("未生效（人工裁决，未重放）", ToolAdapter.TextOf(defaulted.Content));
+        Assert.Equal(0, state2.Status.UnresolvedQuarantineCount);
+        Assert.True(state2.Status.IsIdle);
+    }
+
+    [Fact]
+    public async Task T16_resolve_retry_replays_with_same_input_id_and_pending_args()
+    {
+        var give = new CountingTool("give", SideEffectKind.Accumulative);
+        var callArgs = new JsonObject { ["amount"] = 1 };
+        var pendingArgs = new JsonObject { ["amount"] = 2, ["target"] = "铁匠" };
+        var (session, facts, state, events, _, _, _) = await CreateSessionWithQuarantineAsync(
+            new ITool[] { give }, callArgs: callArgs, pendingArgs: pendingArgs);
+
+        var received = new List<AgentSessionEvent>();
+        using var subscription = events.Subscribe(received.Add, null);
+
+        await session.ResolveQuarantineAsync("call-1", QuarantineVerdict.Retry, null, CancellationToken.None);
+        Assert.Equal(1, events.Drain());
+
+        // 假工具被调一次：同一个 inputId / toolCallId，args 取 tool_pending.args 原文（不是 ToolCall 的）。
+        Assert.Equal(1, give.CallCount);
+        var invocation = give.Calls[0];
+        Assert.Equal("call-1", invocation.ToolCallId);
+        Assert.Equal("call-1", invocation.InputId);
+        Assert.Equal("give", invocation.Name);
+        Assert.True(JsonNode.DeepEquals(pendingArgs, invocation.Arguments));
+
+        // 分支新增第二条 tool_dispatched（同 toolCallId），结果落在它之后。
+        var path = facts.Index.Path;
+        var dispatchedIndices = Enumerable.Range(0, path.Count)
+            .Where(i => path[i] is CustomEntry c && c.CustomType == "tool_dispatched").ToArray();
+        Assert.Equal(2, dispatchedIndices.Length);
+        foreach (var index in dispatchedIndices)
+        {
+            var data = DataOf((CustomEntry)path[index]);
+            Assert.Equal("call-1", data["toolCallId"]!.GetValue<string>());
+            Assert.Equal("call-1", data["inputId"]!.GetValue<string>());
+        }
+
+        var resultIndex = IndexOfToolResult(path, "call-1");
+        Assert.True(resultIndex > dispatchedIndices[1]);
+        Assert.True(dispatchedIndices[0] < dispatchedIndices[1]);
+
+        var toolResult = SingleToolResult(facts, "call-1");
+        Assert.Equal("give", toolResult.ToolName);
+        Assert.False(toolResult.IsError);
+        Assert.Equal("ok:give", ToolAdapter.TextOf(toolResult.Content));
+        Assert.Equal(0, state.Status.UnresolvedQuarantineCount);
+        Assert.Equal(0, state.Status.PendingWriteCount);
+        Assert.True(state.Status.IsIdle);
+        Assert.Equal(EntryKind.Message, Assert.IsType<EntrySummary>(Assert.Single(received).Payload).Kind);
+
+        // 工具抛 → IsError=true + ex.Message。
+        var boom = new CountingTool("give", SideEffectKind.Accumulative)
+        {
+            OnExecute = (_, _, _) => throw new InvalidOperationException("重放炸了"),
+        };
+        var (session2, facts2, state2, _, _, _, _) = await CreateSessionWithQuarantineAsync(new ITool[] { boom });
+        await session2.ResolveQuarantineAsync("call-1", QuarantineVerdict.Retry, null, CancellationToken.None);
+        Assert.Equal(1, boom.CallCount);
+        var errorResult = SingleToolResult(facts2, "call-1");
+        Assert.True(errorResult.IsError);
+        Assert.Equal("重放炸了", ToolAdapter.TextOf(errorResult.Content));
+        Assert.Equal(0, state2.Status.UnresolvedQuarantineCount);
+        Assert.True(state2.Status.IsIdle);
+
+        // 工具已删 → IsError=true「工具 give 不存在，未重放」（不重放、不新增 dispatched）。
+        var (session3, facts3, state3, _, _, _, _) = await CreateSessionWithQuarantineAsync(Array.Empty<ITool>());
+        await session3.ResolveQuarantineAsync("call-1", QuarantineVerdict.Retry, null, CancellationToken.None);
+        var missingResult = SingleToolResult(facts3, "call-1");
+        Assert.Equal("give", missingResult.ToolName);
+        Assert.True(missingResult.IsError);
+        Assert.Equal("工具 give 不存在，未重放", ToolAdapter.TextOf(missingResult.Content));
+        Assert.Single(JournalEntries(facts3, "tool_dispatched"));   // 只有预置的那一条，未新增
+        Assert.Equal(0, state3.Status.UnresolvedQuarantineCount);
+        Assert.True(state3.Status.IsIdle);
+    }
+
+    [Fact]
+    public async Task T17_resolve_guards()
+    {
+        var give = new CountingTool("give", SideEffectKind.Accumulative);
+        var (session, facts, state, _, _, _, _) = await CreateSessionWithQuarantineAsync(new ITool[] { give });
+
+        // 未知 inputId → InvalidOperationException（且不写任何东西；门在 finally 里已放）。
+        var unknown = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => session.ResolveQuarantineAsync("nope", QuarantineVerdict.Applied, null, CancellationToken.None));
+        Assert.Equal("没有该 inputId 的未裁决隔离", unknown.Message);
+        Assert.Equal(1, state.Status.UnresolvedQuarantineCount);
+        Assert.Equal(-1, IndexOfToolResult(facts.Index.Path, "call-1"));
+
+        // inputId == null → ArgumentNullException。
+        await Assert.ThrowsAsync<ArgumentNullException>(
+            () => session.ResolveQuarantineAsync(null!, QuarantineVerdict.Applied, null, CancellationToken.None));
+
+        // 预取消 ct → OperationCanceledException。
+        using (var cts = new CancellationTokenSource())
+        {
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => session.ResolveQuarantineAsync("call-1", QuarantineVerdict.Applied, null, cts.Token));
+        }
+
+        // 未知 verdict → ArgumentOutOfRangeException（不落 entry）。
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(
+            () => session.ResolveQuarantineAsync("call-1", (QuarantineVerdict)99, null, CancellationToken.None));
+        Assert.Equal(1, state.Status.UnresolvedQuarantineCount);
+        Assert.Equal(-1, IndexOfToolResult(facts.Index.Path, "call-1"));
+
+        // 门没漏：合法裁决仍然成功；已裁决的 inputId 再裁决 → 同一 InvalidOperationException。
+        await session.ResolveQuarantineAsync("call-1", QuarantineVerdict.Applied, null, CancellationToken.None);
+        Assert.Equal(0, state.Status.UnresolvedQuarantineCount);
+        var resolvedAgain = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => session.ResolveQuarantineAsync("call-1", QuarantineVerdict.Applied, null, CancellationToken.None));
+        Assert.Equal("没有该 inputId 的未裁决隔离", resolvedAgain.Message);
+
+        // 忙（run 持门）→ InvalidOperationException("裁决隔离要求会话空闲")。
+        var give2 = new CountingTool("give", SideEffectKind.Accumulative);
+        var (busySession, _, busyState, _, _, _, busyPort) = await CreateSessionWithQuarantineAsync(new ITool[] { give2 });
+        var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        busyPort.Faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Factory(async (_, _, _, _) =>
+            {
+                entered.TrySetResult(true);
+                await release.Task.ConfigureAwait(false);
+                return Faux.AssistantMessage("done");
+            }),
+        });
+
+        var run = busySession.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var busy = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => busySession.ResolveQuarantineAsync("call-1", QuarantineVerdict.Applied, null, CancellationToken.None));
+        Assert.Equal("裁决隔离要求会话空闲", busy.Message);
+        Assert.Equal(1, busyState.Status.UnresolvedQuarantineCount);
+
+        release.TrySetResult(true);
+        var runResult = await run.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(RunStatus.Completed, runResult.Status);
+
+        // disposed → ObjectDisposedException。
+        await session.DisposeAsync();
+        await Assert.ThrowsAsync<ObjectDisposedException>(
+            () => session.ResolveQuarantineAsync("call-1", QuarantineVerdict.Applied, null, CancellationToken.None));
     }
 }
