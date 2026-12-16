@@ -153,6 +153,7 @@ public sealed class SessionStateTests
         Assert.Empty(status.ModelScope);                      // P5.5
         Assert.False(status.AutoCompactionEnabled);           // P5.6
         Assert.False(status.AutoRetryEnabled);                // P5.8
+        Assert.Null(status.CacheWarming);                     // P5.8：null = Off / 未启用
         Assert.Null(status.ContextTokens);                    // P5.6
         Assert.Null(status.ContextPercent);                   // P5.6
         Assert.Empty(status.ActiveToolNames);                 // P5.5

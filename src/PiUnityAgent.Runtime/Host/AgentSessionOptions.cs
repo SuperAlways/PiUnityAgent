@@ -10,7 +10,8 @@ using PiUnityAgent.Runtime.Types;
 namespace PiUnityAgent.Runtime.Host;
 
 // 装配输入：单会话的 options（18 §二 L216-232，3 个位置参数 + 8 个 init 属性 = 11 字段）
-// + 每 mod root 一份的 PiSettings（18 §PiSettings）+ 健康阈值 HealthPolicy（18 / 19 §B.6.10，**TODO #52**）
+// + 每 mod root 一份的 PiSettings（18 §PiSettings；P5.8 起 5 字段，含 RetryPolicy——TODO #53 关）
+// + 健康阈值 HealthPolicy（18 / 19 §B.6.10；P5.8 起 4 字段，"失败上限"与"重启上限"按 TODO #52 裁决拆开）
 // + 会话存储的实现面 ISessionStore（P5.2 定的 6 个成员，spec §4.3）。
 // 默认值口径（spec §4.2 / D-274）：禁 required；非空 string = string.Empty；"没指定"用 null——18 §二 L232：
 // `null` 表达"这个 mod 没有"，空实现表达"有但是空的"；前者能被框架分辨并填默认值，后者不能。
@@ -73,7 +74,7 @@ public sealed record AgentSessionOptions(
         => new(key, string.Empty, Array.Empty<ITool>());
 }
 
-/// <summary>Host 级配置（18 §<c>PiSettings</c>，<b>4 个字段</b>）：每个 mod root 一份。</summary>
+/// <summary>Host 级配置（18 §<c>PiSettings</c>，<b>5 个字段</b>）：每个 mod root 一份。</summary>
 /// <remarks>
 /// <para><b>不是进程级全局</b>：三个 mod 用同一份 PiUnityAgent，各自有各自的 <c>PiSettings</c>（<c>17</c> §二之二 4）。</para>
 /// <para>与 <see cref="AgentSessionOptions"/> 的分工：前者是<b>每 mod root 一份</b>，后者是<b>单会话装配</b>。</para>
@@ -89,30 +90,37 @@ public sealed record PiSettings
     /// <summary>同时运行的 Session 上限（防线程池饥饿；17 L231）。</summary>
     public int MaxConcurrentRuns { get; init; } = 4;
 
-    /// <summary>健康判定阈值（心跳 / 重启 / abort）。</summary>
+    /// <summary>健康判定阈值（心跳 / 失败上限 / 重启 / abort）。</summary>
     public HealthPolicy HealthPolicy { get; init; } = new();
+
+    /// <summary>自动重试策略（<c>23</c> §十：进 <c>PiSettings</c>（per-root）；P5.8 补第 5 个字段，<b>TODO #53 关</b>）。</summary>
+    public RetryPolicy RetryPolicy { get; init; } = new();
 
     /// <summary><b>仅当某 Session 要求专用线程时</b>才生效。</summary>
     public TimeSpan IdleThreadTimeout { get; init; } = TimeSpan.FromMinutes(5);
 }
 
-/// <summary>健康判定的阈值（18 §<c>PiSettings</c> / 19 §B.6.10，<b>3 个字段</b>，<b>TODO #52</b>）。</summary>
+/// <summary>健康判定的阈值（18 §<c>PiSettings</c> / 19 §B.6.10，<b>4 个字段</b>；<b>TODO #52 已裁决</b>）。</summary>
 /// <remarks>
-/// <para><b>为什么是三个而不是 <c>18</c> 表格里的四个</b>：表里"心跳超时 / 失败上限 / 重启上限 / Abort 超时"的"失败上限"与
-/// "重启上限"是同一件事的两种说法（连续失败 → 重启），本层收为 <c>MaxRestarts</c> 一个字段。</para>
-/// <para><b>这条合并没有决策背书，已挂 <c>TODO</c> #52</b>（原注释引 D-268⑦ 是错的——那是 <c>SessionInfoEntry.ParentId</c>）。
-/// 两种可能：① 确实是同一个计数器（<c>14</c> L166「连续崩溃 3 次 → 放弃」只给一个数）；② 是两件事（连续失败 N 次<b>触发</b>一次重启 vs 重启 M 次后<b>放弃</b>）。
-/// <b>P5.8 写健康判定时裁决</b>，不许继续并着。</para>
+/// <para><b>TODO #52 的裁决（P5.8，spec §4.11）</b>：<c>18</c> 表格里的「失败上限」与「重启上限」是两件事，已拆成两个字段——
+/// <see cref="MaxConsecutiveFailures"/> 给 <c>RepeatedFailure</c> 判定用（连续失败 N 次 → <c>Faulted</c>），
+/// <see cref="MaxRestarts"/> 留给 P5.9 的线程重启（连续崩溃 N 次 → 放弃自动重启）。原先把两者并成一个 <c>MaxRestarts</c>
+/// 没有决策背书（<c>14</c> L166「连续崩溃 3 次 → 放弃」只给一个数，但两种读法都成立），不许继续并着。</para>
 /// <para><b>判定必须由框架做</b>（D-100）：「等了 2 秒」在 <c>Idle</c> 与 <c>WaitingMainThread</c> 下含义相反，外部拿
 /// <c>LastHeartbeatTicks</c> 判不出来——所以阈值进 policy、判定结果作为 <c>Verdict</c> 出来。</para>
-/// <para><b>三个默认值是 P5.1 的起步值，不是实测结论</b>：<c>14</c> L257 / <c>19</c> L2114 都写明"取值要实测最长合法步骤"。
-/// <see cref="HeartbeatTimeout"/> 取 30 秒（<c>23</c> L1386 的原话），<see cref="MaxRestarts"/> 取 3（<c>14</c> L166
-/// "连续崩溃 3 次 → 放弃"）；<see cref="AbortTimeout"/> 文档未给取值，暂定 5 秒。</para>
+/// <para><b>四个默认值是 P5.1 的起步值，不是实测结论</b>：<c>14</c> L257 / <c>19</c> L2114 都写明"取值要实测最长合法步骤"。
+/// <see cref="HeartbeatTimeout"/> 取 30 秒（<c>23</c> L1386 的原话），<see cref="MaxRestarts"/> 与
+/// <see cref="MaxConsecutiveFailures"/> 取 3（<c>14</c> L166 "连续崩溃 3 次 → 放弃"）；
+/// <see cref="AbortTimeout"/> 文档未给取值，暂定 5 秒。</para>
 /// </remarks>
 public sealed record HealthPolicy
 {
     /// <summary>多久没心跳判定为卡死（<c>23</c> L1386：30 秒不跳就让监督者重启）。</summary>
     public TimeSpan HeartbeatTimeout { get; init; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>连续失败几次判定为 <c>RepeatedFailure</c>（<b>失败上限 ≠ 重启上限</b>，<b>TODO #52 裁决</b>）。</summary>
+    /// <remarks>与 <see cref="MaxRestarts"/> 是两个计数器：这个喂 <c>Supervisor.Evaluate</c> 的 <c>RepeatedFailure</c>；那个留给 P5.9 线程重启。</remarks>
+    public int MaxConsecutiveFailures { get; init; } = 3;
 
     /// <summary>连续崩溃几次后放弃（不再自动重启，报 <c>Faulted</c>）。</summary>
     public int MaxRestarts { get; init; } = 3;

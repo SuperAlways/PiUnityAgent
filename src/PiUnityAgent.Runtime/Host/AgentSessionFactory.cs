@@ -50,6 +50,9 @@ internal static class AgentSessionFactory
     /// 没注入（<c>null</c>）时工厂自建 <c>new ModelRuntime(host)</c>——P5.5 起装配链上没有"没有模型端口"的状态了，
     /// 但 options 缺 <c>ModelOptions.Default</c> 时 <c>Resolve(null)</c> 仍是 <c>null</c>，<c>RunAsync</c> 仍在 ④ fail-closed（spec §7.5）。
     /// 放在末位且带默认值：只测装配（不跑 run）的既有调用点不必改。</para>
+    /// <para><b><paramref name="settings"/> 可选</b>（P5.8，spec §4.11）：<c>SessionHost</c> 把自己的 <c>PiSettings</c> 原样透传给
+    /// <see cref="AgentLoop"/>（健康阈值 / 重试策略）；<c>null</c> = loop 取 <c>new PiSettings()</c> 的默认——同样放末位带默认值，
+    /// 直接调工厂的既有测试不必改。</para>
     /// </remarks>
     internal static async Task<IAgentSession> BuildAsync(
         string key,
@@ -58,7 +61,8 @@ internal static class AgentSessionFactory
         IPiUnityHost host,
         AssemblyTrace? trace,
         CancellationToken ct,
-        ModelRuntime? models = null)
+        ModelRuntime? models = null,
+        PiSettings? settings = null)
     {
         ct.ThrowIfCancellationRequested();
 
@@ -122,7 +126,7 @@ internal static class AgentSessionFactory
             var runtime = models ?? new ModelRuntime(host);
 
             trace?.Step("loop");
-            var loop = new AgentLoop(facts, context, tools, guards, options, host, events, runtime, state);
+            var loop = new AgentLoop(facts, context, tools, guards, options, host, events, runtime, state, settings);
             created.Add(loop);
 
             // "extensions" —— 18 §二 第 ⑤ 步：扩展注册表 + 目录贡献（P5.7）。

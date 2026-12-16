@@ -39,6 +39,10 @@ public sealed record CustomMessageEntry : SessionEntry
     /// <summary><c>false</c> = 进上下文但不进摘要输入（20 §6.9：它不参与投影，只影响压缩时喂什么）。</summary>
     /// <remarks><b>11 种 entry 里唯一新增的字段</b>（D-139）：pi 没有"状态快照"这个概念。</remarks>
     public bool? Summarizable { get; init; }
+
+    /// <summary><c>true</c> = 投影跳过（只落盘，不进模型上下文）；<c>null</c> / <c>false</c> 正常投影（P5.8，spec §4.11 / 20 §2 / 19 A.4e）。</summary>
+    /// <remarks>与 <see cref="Summarizable"/> 是两个维度：<c>Display</c> 管 UI 画不画、<see cref="Summarizable"/> 管压缩输入、本字段管模型上下文。</remarks>
+    public bool? ExcludeFromContext { get; init; }
 }
 
 /// <summary>第 3 种 · <c>BranchSummary</c>：分支摘要。导航时产出 1 条，带 <c>FromId</c>，让模型知道"你换了分支"（20 §6.4）。</summary>

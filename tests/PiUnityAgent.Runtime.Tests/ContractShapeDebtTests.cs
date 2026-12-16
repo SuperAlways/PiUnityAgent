@@ -28,13 +28,13 @@ public sealed class ContractShapeDebtTests
          .OrderBy(n => n, StringComparer.Ordinal)
          .ToArray();
 
-    // ═══ A · AgentStatus 的 32 个字段（欠账 1，Task 2；P5.3 补第 32 个）═══
+    // ═══ A · AgentStatus 的 33 个字段（欠账 1，Task 2；P5.3 补第 32 个；P5.8 补第 33 个 CacheWarming）═══
 
-    // 只数个数抓不到"改回 bool"或"重命名一个字段"——两者都还是 32。这里逐个钉名字。
+    // 只数个数抓不到"改回 bool"或"重命名一个字段"——两者都还是 33。这里逐个钉名字。
     // 排序用 Ordinal（不随 culture 变），下面这个数组已按 Ordinal 排好。
     private static readonly string[] AgentStatusFields =
     {
-        "ActiveToolNames", "AutoCompactionEnabled", "AutoRetryEnabled", "ConsecutiveFailures",
+        "ActiveToolNames", "AutoCompactionEnabled", "AutoRetryEnabled", "CacheWarming", "ConsecutiveFailures",
         "ContextPercent", "ContextTokens", "ContextWindow", "CurrentTool",
         "DroppedEventCount", "HasPendingCommandOutput", "IsCommandRunning", "IsCompacting", "IsRetrying",
         "LastError", "LastHeartbeatTicks", "LastUsedModel", "ModelName",
@@ -45,7 +45,7 @@ public sealed class ContractShapeDebtTests
     };
 
     [Fact]
-    public void A1_AgentStatus_has_exactly_these_32_field_names()
+    public void A1_AgentStatus_has_exactly_these_33_field_names()
     {
         var actual = typeof(AgentStatus).GetProperties(BindingFlags.Public | BindingFlags.Instance)
             .Where(p => p.SetMethod is not null)
@@ -55,10 +55,10 @@ public sealed class ContractShapeDebtTests
         Assert.Equal(AgentStatusFields, actual);
     }
 
-    // 32 个字段的**类型**逐个钉住：A1 管名字，这里管类型。原版只钉了 9 个"高风险"字段，
+    // 33 个字段的**类型**逐个钉住：A1 管名字，这里管类型。原版只钉了 9 个"高风险"字段，
     // review 实测 ConsecutiveFailures int→long 全绿——逐条写，失败信息直接点名是哪个字段。
     [Fact]
-    public void A2_AgentStatus_has_exactly_these_32_field_types()
+    public void A2_AgentStatus_has_exactly_these_33_field_types()
     {
         static Type T(string name) => typeof(AgentStatus).GetProperty(name)!.PropertyType;
 
@@ -81,6 +81,7 @@ public sealed class ContractShapeDebtTests
         Assert.Equal(typeof(string), T("LastUsedModel"));
         Assert.Equal(typeof(bool), T("AutoCompactionEnabled"));
         Assert.Equal(typeof(bool), T("AutoRetryEnabled"));
+        Assert.Equal(typeof(CacheWarmingStatus), T("CacheWarming"));   // 可空性归 A4
         Assert.Equal(typeof(int?), T("ContextTokens"));           // null = 未知
         Assert.Equal(typeof(int), T("ContextWindow"));
         Assert.Equal(typeof(int?), T("ContextPercent"));
@@ -105,6 +106,13 @@ public sealed class ContractShapeDebtTests
             Assert.Equal(NullabilityState.Nullable,
                 new NullabilityInfoContext().Create(typeof(AgentStatus).GetProperty(name)!).ReadState);
     }
+
+    // A2 的 PropertyType 对 CacheWarmingStatus 与 CacheWarmingStatus? 是同一个类型——可空性要读 nullability 元数据。
+    // null = Off / 未启用（19 §四 / 23 §6.2.5 / D-156），P5.8 第 33 个存值。
+    [Fact]
+    public void A4_AgentStatus_CacheWarming_is_nullable()
+        => Assert.Equal(NullabilityState.Nullable,
+            new NullabilityInfoContext().Create(typeof(AgentStatus).GetProperty("CacheWarming")!).ReadState);
 
     // ═══ B · entry 的默认值语义（欠账 2，Task 3）═══
 
@@ -164,9 +172,9 @@ public sealed class ContractShapeDebtTests
     // ═══ D · 空 record 与"不该存在的类型"（欠账 4，Task 5）═══
 
     // TODO #39 到期：P5.6 拍板 ContextPreview 四字段（spec §4.5）——逐个钉名字与类型，不放宽成"至少"。
-    // TODO #36 仍挂账：Diagnostics 继续冻结"没有字段"；顺手补一个字段在 review 里无法溜过去。
+    // TODO #36 到期：P5.8 拍板 Diagnostics 八字段（spec §4.9.1 / §4.11）——同样逐个钉名字与类型。
     [Fact]
-    public void D1_ContextPreview_has_exactly_four_fields_and_Diagnostics_stays_empty()
+    public void D1_ContextPreview_has_exactly_four_fields_and_Diagnostics_has_exactly_eight_fields()
     {
         Assert.Equal(new[] { "Messages", "Sections", "SystemPrompt", "Tools" },
             typeof(ContextPreview).GetProperties(BindingFlags.Public | BindingFlags.Instance)
@@ -175,7 +183,23 @@ public sealed class ContractShapeDebtTests
         Assert.Equal(typeof(IReadOnlyList<Message>), typeof(ContextPreview).GetProperty("Messages")!.PropertyType);
         Assert.Equal(typeof(IReadOnlyList<ToolInfo>), typeof(ContextPreview).GetProperty("Tools")!.PropertyType);
         Assert.Equal(typeof(IReadOnlyList<SectionUsage>), typeof(ContextPreview).GetProperty("Sections")!.PropertyType);
-        Assert.Empty(typeof(Diagnostics).GetProperties(BindingFlags.Public | BindingFlags.Instance));
+
+        Assert.Equal(
+            new[]
+            {
+                "ConfigSummary", "Crashes", "Environment", "LogTail", "PendingWriteCount",
+                "RecentContextSnapshots", "ResourceDiagnostics", "UnresolvedQuarantineCount",
+            },
+            typeof(Diagnostics).GetProperties(BindingFlags.Public | BindingFlags.Instance)
+                .Select(p => p.Name).OrderBy(n => n, StringComparer.Ordinal).ToArray());
+        Assert.Equal(typeof(string), typeof(Diagnostics).GetProperty("Environment")!.PropertyType);
+        Assert.Equal(typeof(string), typeof(Diagnostics).GetProperty("ConfigSummary")!.PropertyType);
+        Assert.Equal(typeof(IReadOnlyList<CrashRecord>), typeof(Diagnostics).GetProperty("Crashes")!.PropertyType);
+        Assert.Equal(typeof(IReadOnlyList<ResourceDiagnostic>), typeof(Diagnostics).GetProperty("ResourceDiagnostics")!.PropertyType);
+        Assert.Equal(typeof(int), typeof(Diagnostics).GetProperty("PendingWriteCount")!.PropertyType);
+        Assert.Equal(typeof(int), typeof(Diagnostics).GetProperty("UnresolvedQuarantineCount")!.PropertyType);
+        Assert.Equal(typeof(IReadOnlyList<ModelContextSnapshot>), typeof(Diagnostics).GetProperty("RecentContextSnapshots")!.PropertyType);
+        Assert.Equal(typeof(IReadOnlyList<string>), typeof(Diagnostics).GetProperty("LogTail")!.PropertyType);
     }
 
     // 24-b §4.4 的 7 字段（不是 24 §8.3.3 早期稿的 4 字段）：三个可空（ContextWindow / MaxOutputTokens / ThinkingLevels）+ 三个非空 string + Route。
@@ -189,14 +213,23 @@ public sealed class ContractShapeDebtTests
     public void D3_ResourceBlob_does_not_exist()
         => Assert.Null(typeof(ResourceCatalog).Assembly.GetType("PiUnityAgent.Runtime.Types.ResourceBlob"));
 
-    // HealthPolicy 三个字段（"失败上限"与"重启上限"是同一件事，收为 MaxRestarts）。
-    // 出处是 TODO #52，不是 D-268⑦——18 L331 列四个阈值、代码只有三个，这条合并待 P5.8 裁决。
+    // P5.8（spec §4.11）拍板：PiSettings 5 字段（加 RetryPolicy，TODO #53 关）、HealthPolicy 4 字段
+    // （"失败上限"MaxConsecutiveFailures 与"重启上限"MaxRestarts 是两件事，TODO #52 裁决）。
     [Fact]
-    public void D4_PiSettings_has_4_HealthPolicy_has_3_and_WorldId_is_not_on_them()
+    public void D4_PiSettings_has_5_HealthPolicy_has_4_and_WorldId_is_not_on_them()
     {
-        Assert.Equal(4, typeof(PiSettings).GetProperties(BindingFlags.Public | BindingFlags.Instance).Length);
-        Assert.Equal(3, typeof(HealthPolicy).GetProperties(BindingFlags.Public | BindingFlags.Instance).Length);
+        Assert.Equal(5, typeof(PiSettings).GetProperties(BindingFlags.Public | BindingFlags.Instance).Length);
+        Assert.Equal(4, typeof(HealthPolicy).GetProperties(BindingFlags.Public | BindingFlags.Instance).Length);
         Assert.Null(typeof(PiSettings).GetProperty("WorldId"));   // D-265：WorldId 是存档级，在 ISessionHost 上
+    }
+
+    // P5.8 新加字段的默认值也是契约（spec §4.11）：失败上限 3；PiSettings 自带一份默认 RetryPolicy。
+    [Fact]
+    public void D4b_new_p5_8_defaults_are_pinned()
+    {
+        Assert.Equal(3, new HealthPolicy().MaxConsecutiveFailures);
+        Assert.NotNull(new PiSettings().RetryPolicy);
+        Assert.Equal(3, new PiSettings().HealthPolicy.MaxConsecutiveFailures);
     }
 
     // D5 到期（D-279）：ISessionStore 的成员由 P5.2 首次定义（spec §4.3 / TODO #16）——原来这条钉的是"零成员"，
@@ -207,6 +240,19 @@ public sealed class ContractShapeDebtTests
         => Assert.Equal(
             new[] { "AppendAsync", "DeleteAsync", "Exists", "FlushAsync", "Location", "ReadAllAsync" },
             DeclaredMemberNames(typeof(ISessionStore)));
+
+    // ═══ G · P5.8 形状新增 ═══
+
+    // CustomMessageEntry 5 → 6 字段（spec §4.11）：新字段是 bool?（true = 投影跳过），原 5 个字段一个不许丢或改名。
+    [Fact]
+    public void G1_CustomMessageEntry_has_ExcludeFromContext_and_keeps_five_fields()
+    {
+        var names = typeof(CustomMessageEntry).GetProperties(BindingFlags.Public | BindingFlags.Instance)
+            .Where(p => p.Name is not "Id" and not "ParentId" and not "TimestampUtcTicks")
+            .Select(p => p.Name).OrderBy(n => n, StringComparer.Ordinal).ToArray();
+        Assert.Equal(new[] { "Content", "CustomType", "Details", "Display", "ExcludeFromContext", "Summarizable" }, names);
+        Assert.Equal(typeof(bool?), typeof(CustomMessageEntry).GetProperty("ExcludeFromContext")!.PropertyType);
+    }
 
     // ═══ E · 签名而不是数量（欠账 5/6/7，Task 6/7/8）═══
 

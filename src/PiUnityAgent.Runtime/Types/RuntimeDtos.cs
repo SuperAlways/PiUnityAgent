@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text.Json.Nodes;
 using PiUnityAgent.Ai.Types;
 using PiUnityAgent.Runtime.Entries;
@@ -61,12 +62,12 @@ public sealed record PendingMessage(
 /// <c>24-b</c> §4.3 列了它、<c>19</c> A.4d 给了完整定义、<c>23</c> L1368 说它要进 <c>PiSettings</c>，
 /// 而 <c>39</c> 曾误记"`Ai` 的 <c>Retry.cs</c> 直接用"（那份形状是 `Enabled` / `MaxRetries` /
 /// `BaseDelayMs` / `MaxAgentDelayMs`，**不是同一个东西**）。补上之后 <see cref="RetryableError"/> 才有消费者。</para>
-/// <para><b>本层还没有字段引用它</b>：`PiSettings` 目前是 4 字段（<c>18</c>），要不要加第 5 个
-/// <c>RetryPolicy RetryPolicy</c> 是 <b>P5.1 装配</b>的决定（<c>23</c> L1368 说"进 `PiSettings`（per-root）"），
-/// 已挂 <c>TODO</c> #53。**形状先冻结，接线后置**——这正是 ③ 代该做的事。</para>
-/// <para><b><see cref="RetryOn"/> 的默认值每个实例各得一份，但仍是可变的</b>（照抄 <c>19</c> A.4d）：
-/// 它是实例属性初始化器，不是静态共享；风险在于 <c>HashSet</c> 只是被 <c>IReadOnlyCollection</c> 包着，调用方仍可能强转回 <c>HashSet</c> 去改自己这一份。
-/// 四类错误的默认集是"语义默认"，改它等于改契约；实现期（P5.8）要按 <c>ToImmutable</c> 的思路复制一份再交出去。</para>
+/// <para><b>P5.8 起由 <see cref="PiSettings.RetryPolicy"/> 引用</b>（<c>23</c> L1368「进 <c>PiSettings</c>（per-root）」；
+/// <c>TODO</c> #53 关，spec §4.11）：<c>PiSettings</c> 从 4 字段变 5 字段，经
+/// <c>SessionHost → AgentSessionFactory.BuildAsync → AgentLoop</c> 的内部通道下传。</para>
+/// <para><b><see cref="RetryOn"/> 在 init 时防御性复制</b>（P5.8，spec §4.11 / T63）：收进新 <c>HashSet</c> 再转数组交出，
+/// 源集合事后被改、或调用方把结果强转回 <c>HashSet</c> 都影响不到本实例；<c>null</c> → 空集（§7.2-23：保守，谁都不重试）。
+/// 四类错误的默认集是"语义默认"，改它等于改契约。</para>
 /// </remarks>
 public sealed record RetryPolicy
 {
@@ -86,12 +87,23 @@ public sealed record RetryPolicy
     public int MaxDelayMs { get; init; } = 30_000;
 
     /// <summary>只有这四类可重试（<c>19</c> A.4d）；401/403/400/404 不在枚举里，重试只会烧钱。</summary>
-    public IReadOnlyCollection<RetryableError> RetryOn { get; init; }
-        = new HashSet<RetryableError>
-        {
-            RetryableError.RateLimit, RetryableError.ServerError,
-            RetryableError.Timeout, RetryableError.NetworkError,
-        };
+    /// <remarks>init 时复制进新集合再转数组交出（防外部改源集合 / 强转 <c>HashSet</c>）；<c>null</c> → 空集。</remarks>
+    public IReadOnlyCollection<RetryableError> RetryOn
+    {
+        get => _retryOn;
+        init => _retryOn = value is null
+            ? Array.Empty<RetryableError>()
+            : new HashSet<RetryableError>(value).ToArray();
+    }
+
+    private RetryableError[] _retryOn = DefaultRetryOn().ToArray();
+
+    /// <summary>四类可重试错误的语义默认集（每次调用给一份新的 <c>HashSet</c>，构造时再定型为数组）。</summary>
+    private static HashSet<RetryableError> DefaultRetryOn() => new HashSet<RetryableError>
+    {
+        RetryableError.RateLimit, RetryableError.ServerError,
+        RetryableError.Timeout, RetryableError.NetworkError,
+    };
 }
 
 /// <summary><c>InjectMessageAsync</c> 的入参（19 A.4e）。</summary>

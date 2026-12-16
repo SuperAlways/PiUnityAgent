@@ -58,9 +58,11 @@ internal sealed class AgentLoop : IDisposable
     /// 没有这把门时，旧快照会在另一次刷新之后写回，<c>PendingMessageCount</c> 停在错的值。</remarks>
     private readonly object _queueStateGate = new object();
 
-    /// <summary>本阶段唯一能拿到的健康阈值（spec §7.6：<c>AgentSessionOptions</c> 里没有 <c>PiSettings</c>，读不到 mod 配的那份）。</summary>
-    /// <remarks>不可变 record，字段只有默认值——每次 <c>new</c> 一份与共享一份等价，共享省掉重复分配。</remarks>
-    private static readonly HealthPolicy DefaultPolicy = new HealthPolicy();
+    /// <summary>健康判定阈值（P5.8 起由 <see cref="PiSettings.HealthPolicy"/> 下传；不传时取 <c>new PiSettings()</c> 的默认）。</summary>
+    private readonly HealthPolicy _healthPolicy;
+
+    /// <summary>重试策略（P5.8 起由 <see cref="PiSettings.RetryPolicy"/> 下传；不传时取 <c>new PiSettings()</c> 的默认）。</summary>
+    private readonly RetryPolicy _retryPolicy;
 
     private SessionFacts? _facts;
     private ContextAssembler? _context;
@@ -114,6 +116,8 @@ internal sealed class AgentLoop : IDisposable
     /// <see cref="Host.AgentSession"/> 拿的是<b>同一个实例</b>。</param>
     /// <param name="models">模型端口；<c>null</c> = 没有（P5.4 的生产路径，<c>RunAsync</c> 会抛）。</param>
     /// <param name="state">会话运行态；装配链在 <c>session</c> 步造好，与 <see cref="ToolRegistry"/> 共用同一份（P5.5 起）。</param>
+    /// <param name="settings">Host 级配置（<see cref="PiSettings"/>，P5.8 起从 <c>SessionHost → AgentSessionFactory → 本 ctor</c> 下传）；
+    /// <c>null</c> = 取 <c>new PiSettings()</c> 的默认 <c>HealthPolicy</c> / <c>RetryPolicy</c>——既有直接构造的测试不必改。</param>
     /// <remarks>
     /// <para><b>参数从 <c>ModelOptions?</c> 换成整份 <see cref="AgentSessionOptions"/></b>（spec §7.12）：本段要的不止模型，
     /// 还有 <c>SystemPrompt</c> 与 <c>ThinkingLevel</c>——再开两个参数只会让装配链多两处"传什么"。</para>
@@ -131,10 +135,17 @@ internal sealed class AgentLoop : IDisposable
         IPiUnityHost host,
         EventDispatcher events,
         IModelPort? models,
-        SessionState state)
+        SessionState state,
+        PiSettings? settings = null)
     {
         if (options is null) throw new ArgumentNullException(nameof(options));
         if (state is null) throw new ArgumentNullException(nameof(state));
+
+        // P5.8 配置通道：SessionHost 的 PiSettings 经工厂的可选参数落到这里；没传（直接构造 loop 的单测）
+        // 取 new PiSettings() 的两项默认——与 PiSettings 的默认值只有一个真相。
+        var effectiveSettings = settings ?? new PiSettings();
+        _healthPolicy = effectiveSettings.HealthPolicy;
+        _retryPolicy = effectiveSettings.RetryPolicy;
 
         _facts = facts;
         _context = context;
@@ -169,6 +180,12 @@ internal sealed class AgentLoop : IDisposable
         // R16 重复调用守卫（36 §3.3）：诊断回调指回 facts；每个 run 起点在 RunCoreAsync 里 Reset（不动策略）。
         _repeat = new RepeatGuard(facts is null ? null : new Action<string>(facts.ReportDiagnostic));
     }
+
+    /// <summary>健康判定阈值（P5.8 配置通道的出口；<see cref="PiSettings.HealthPolicy"/> 的快照）。</summary>
+    internal HealthPolicy HealthPolicy => _healthPolicy;
+
+    /// <summary>重试策略（P5.8 配置通道的出口；<see cref="PiSettings.RetryPolicy"/> 的快照）。</summary>
+    internal RetryPolicy RetryPolicy => _retryPolicy;
 
     /// <summary>本会话的运行态：<c>Messages</c> / <c>Status</c> / <c>Partial</c>（spec §4.4）。</summary>
     /// <remarks><b>写者只有本类</b>（在 <see cref="_gate"/> 之内）：<c>AgentSession</c> 只转发读面。</remarks>
@@ -1524,8 +1541,8 @@ internal sealed class AgentLoop : IDisposable
         }
 
         // ③ 等一次收口：run 完成或 AbortTimeout 先到，不无限等；超时也继续往下（§4.7 ③）。
-        //    AbortTimeout 只能取默认值（§7.6：AgentSessionOptions 里没有 PiSettings，读不到 mod 配的那份）。
-        var timeout = DefaultPolicy.AbortTimeout;
+        //    AbortTimeout 取 PiSettings.HealthPolicy（P5.8 起由 SessionHost 下传；未传时是该类型的默认 5 秒）。
+        var timeout = _healthPolicy.AbortTimeout;
         using (var delayCts = new CancellationTokenSource())
         {
             var delay = Task.Delay(timeout, delayCts.Token);
@@ -1593,7 +1610,7 @@ internal sealed class AgentLoop : IDisposable
         await AbortAsync(AbortReason.SessionClosing).ConfigureAwait(false);
 
         // ②′ 等门排空：带超时（② 超时了 run 还活着、门还在它手里，这里无超时就是死锁）。
-        var acquired = await _gate.WaitAsync(DefaultPolicy.AbortTimeout).ConfigureAwait(false);
+        var acquired = await _gate.WaitAsync(_healthPolicy.AbortTimeout).ConfigureAwait(false);
         if (acquired) _gate.Release();
     }
 

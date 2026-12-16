@@ -83,13 +83,22 @@ public sealed record ContextPreview(
     IReadOnlyList<ToolInfo> Tools,
     IReadOnlyList<SectionUsage> Sections);
 
-/// <summary>本地排障报告。字段待 <c>TODO</c> #36（36 §4.5 只给了约束，不是字段）。</summary>
+/// <summary>本地排障报告（8 字段，P5.8 定形，<c>TODO</c> #36 关；spec §4.9.1 / §4.11）。</summary>
 /// <remarks>
-/// <para><b>有意为空 record（spec §3.5）</b>：36 §4.5 给的是"最多 5 条、只含哈希 + 计数 + 模型名、不含原文"的
-/// <b>约束</b>，不是字段清单。</para>
-/// <para>签名成立，形状留待 <c>TODO</c> #36。</para>
+/// <para><b>只含哈希 / 计数 / 模型名，不含原文与凭据</b>（36 §4.5）：字段顺序即位置参数顺序（spec §4.9.1）——
+/// <c>Environment</c> / <c>ConfigSummary</c> / <c>Crashes</c> / <c>ResourceDiagnostics</c> /
+/// <c>PendingWriteCount</c> / <c>UnresolvedQuarantineCount</c> / <c>RecentContextSnapshots</c> / <c>LogTail</c>。</para>
+/// <para>拼装与脱敏归 <c>DiagnosticsBuilder</c>（P5.8）；<see cref="LogTail"/> 本期恒空数组（无 trace 管线）。</para>
 /// </remarks>
-public sealed record Diagnostics;
+public sealed record Diagnostics(
+    string Environment,
+    string ConfigSummary,
+    IReadOnlyList<CrashRecord> Crashes,
+    IReadOnlyList<ResourceDiagnostic> ResourceDiagnostics,
+    int PendingWriteCount,
+    int UnresolvedQuarantineCount,
+    IReadOnlyList<ModelContextSnapshot> RecentContextSnapshots,
+    IReadOnlyList<string> LogTail);
 
 /// <summary>一条崩溃记录（19 B.6.10）：进程重启后内存全丢，只有盘上留得下。</summary>
 public sealed record CrashRecord

@@ -38,8 +38,8 @@ public sealed class SessionHost : ISessionHost
 {
     private readonly IPiUnityHost _host;
 
-    // 本阶段不用它（健康阈值 / 冷存 / 并发上限都还没接线），但它是构造输入、每 mod root 一份，
-    // 现在收下并留住引用；真正读它的字段（AbortTimeout / MaxConcurrentRuns / ColdAfter / IdleThreadTimeout，18 §PiSettings）归后续阶段。
+    // 每 mod root 一份的 Host 级配置（18 §PiSettings）。P5.8 起经 GetOrCreateSessionAsync → AgentSessionFactory.BuildAsync
+    // → AgentLoop 下传（HealthPolicy / RetryPolicy 已在 loop 上生效）；MaxConcurrentRuns / ColdAfter / IdleThreadTimeout 仍归后续阶段。
     private readonly PiSettings _settings;
 
     // 生产路径为 null（零开销）：关闭五步的 ①②③ 只往这里记名字，没有别的观测口（spec §4.1）。
@@ -181,7 +181,7 @@ public sealed class SessionHost : ISessionHost
             var entry = _live.GetOrAdd(
                 key,
                 k => new Lazy<Task<IAgentSession>>(
-                    () => AgentSessionFactory.BuildAsync(k, opts, _worldId, _host, _trace, ct, _models),
+                    () => AgentSessionFactory.BuildAsync(k, opts, _worldId, _host, _trace, ct, _models, _settings),
                     LazyThreadSafetyMode.ExecutionAndPublication));
 
             try

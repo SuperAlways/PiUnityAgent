@@ -15,7 +15,7 @@ public sealed record QueuePolicy(
     QueueMode FollowUp = QueueMode.OneAtATime);
 
 /// <summary>
-/// 会话状态的只读快照：32 个存值 + 3 个派生（24-b §3.4，D-236 / D-267① / D-285；冻结形状）。
+/// 会话状态的只读快照：33 个存值 + 3 个派生（24-b §3.4，D-236 / D-267① / D-285；P5.8 补第 33 个 CacheWarming；冻结形状）。
 /// </summary>
 /// <remarks>
 /// <para>三条规则（19 §四）：不可变（<c>record</c> + <c>init</c>）、不含对象引用、不含 Unity 类型。</para>
@@ -95,6 +95,8 @@ public sealed record AgentStatus
     public int DroppedEventCount { get; init; }
     /// <summary>非空 = 正在退避，UI 算倒计时。</summary>
     public long? NextRetryAtTicks { get; init; }
+    /// <summary>缓存预热状态；<c>null</c> = Off / 未启用（P5.8 第 33 个存值；19 §四 / 23 §6.2.5 / D-156）。</summary>
+    public CacheWarmingStatus? CacheWarming { get; init; }
 
     // —— 四个计数（派生谓词的输入，也是 UI 直接要的数字）——
     /// <summary>待消费消息总数：steer + followUp + 等待注入。</summary>
