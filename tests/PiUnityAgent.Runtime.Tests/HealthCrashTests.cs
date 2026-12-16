@@ -543,6 +543,86 @@ public sealed class HealthCrashTests
     }
 
     // ═══════════════════════════════════════════════════════════════════
+    // T55b：恢复补写在 SessionStarted 之前且 EntryCount 不含补写（T13 的工厂级时序）
+    // ═══════════════════════════════════════════════════════════════════
+
+    [Fact]
+    public async Task T55b_recovery_precedes_session_started_and_entry_count_excludes_recovered_entries()
+    {
+        var files = new MemoryFileStore();
+        var store = new JsonlSessionStore(files, "World_w1/sessions/k.jsonl");
+
+        // 预写一份「上次在工具收口前崩了」的会话：header + assistant(toolCall) + tool_pending + tool_dispatched，无 tool_result。
+        var args = new JsonObject { ["amount"] = 5 };
+        var seed = SessionFacts.Create(store, "w1", Key, files);
+        await seed.AppendAsync(new MessageEntry
+        {
+            Message = Faux.AssistantMessage(new ContentBlock[] { Faux.ToolCall("give", args, "call-1") }, StopReason.ToolUse),
+        }, CancellationToken.None);
+        await seed.AppendAsync(new CustomEntry
+        {
+            CustomType = "tool_pending",
+            Data = new JsonObject
+            {
+                ["toolCallId"] = "call-1",
+                ["inputId"] = "call-1",
+                ["tool"] = "give",
+                ["args"] = args.DeepClone(),
+            },
+        }, CancellationToken.None);
+        await seed.AppendAsync(new CustomEntry
+        {
+            CustomType = "tool_dispatched",
+            Data = new JsonObject { ["toolCallId"] = "call-1", ["inputId"] = "call-1" },
+        }, CancellationToken.None);
+        seed.Dispose();
+
+        var expectedEntryCount = (await store.ReadAllAsync(CancellationToken.None)).OfType<SessionEntry>().Count();
+        Assert.Equal(3, expectedEntryCount);
+
+        // 对账返回 NotApplied → 打开时恢复补写一条 tool_result（恢复期不发事件）。
+        var give = new ReconcileTool("give")
+        {
+            OnReconcile = (_, _, _) => new ValueTask<ToolReconcile>(new ToolReconcile(ReconcileVerdict.NotApplied, null)),
+        };
+        var faux = new FauxProvider();
+        var host = new TestHost(files);
+        await using var sessionHost = new SessionHost(host, new PiSettings(), "w1", null, TestModelRuntime.ForFaux(faux, host));
+        var options = Options() with { Tools = new ITool[] { give } };
+        var session = (AgentSession)await sessionHost.GetOrCreateSessionAsync(Key, options, CancellationToken.None);
+        try
+        {
+            // 打开期的事件已入队：订阅后 Drain 全量（kinds=null）——只有 SessionStarted，
+            // 没有恢复补写引起的 MessageEnded / EntryAppended（恢复期不发事件）。
+            var seen = new List<AgentSessionEvent>();
+            using var sub = session.Subscribe(seen.Add, kinds: null);
+            while (session.Dispatcher.Drain(64) > 0) { }
+
+            var only = Assert.Single(seen);
+            Assert.Equal(AgentSessionEventKind.SessionStarted, only.Kind);
+            var started = Assert.IsType<SessionStartedPayload>(only.Payload);
+            Assert.Equal(Key, started.SessionKey);
+            Assert.Equal(SessionOrigin.Restored, started.Origin);
+            Assert.Equal(expectedEntryCount, started.EntryCount);
+            Assert.DoesNotContain(seen, e => e.Kind == AgentSessionEventKind.MessageEnded
+                || e.Kind == AgentSessionEventKind.EntryAppended);
+
+            // 恢复补写的 tool_result 已在分支上；分支总数严格大于 EntryCount（补写不计入 EntryCount）。
+            var branch = session.Facts.Index.Path;
+            Assert.Equal(expectedEntryCount + 1, branch.Count);
+            Assert.True(branch.Count > started.EntryCount);
+            var toolResult = Assert.Single(branch.OfType<MessageEntry>().Select(e => e.Message).OfType<ToolResultMessage>());
+            Assert.Equal("call-1", toolResult.ToolCallId);
+            Assert.Equal("give", toolResult.ToolName);
+            Assert.True(toolResult.IsError);
+        }
+        finally
+        {
+            await DisposeAsync(session);
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════
     // T62：PiSettings（HealthPolicy / RetryPolicy）经 SessionHost 下发
     // ═══════════════════════════════════════════════════════════════════
 
