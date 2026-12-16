@@ -47,6 +47,9 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 /// <para><b>写保护恢复（P5.8 §B）</b>：<see cref="TryResolve"/> 按名查全注册表；<see cref="ExecuteRecoveredAsync"/> /
 /// <see cref="ReconcileRecoveredAsync"/> + <see cref="CreateRecoveredContext"/> 供 <see cref="Quarantine.RecoverAsync"/> 用——
 /// 一次性 <see cref="NestedCallRecorder"/>、不预写、不发事件；缺工具 / 抛异常都归一成结果（不抛）。</para>
+/// <para><b>域 B 主线程编组（P5.9 §4.4）</b>：<see cref="IMainThreadTool"/> 的 <c>ExecuteAsync</c> / <c>ReconcileAsync</c> 经
+/// 构造注入的 <see cref="IMainThread"/> 与 <see cref="DispatchAsync{T}"/> 编组（顶层运行期跨线程等待时 Phase 成对翻
+/// <c>WaitingMainThread</c> → <c>ToolRunning</c>）；写保护预写仍在 loop 线程、派发之前。</para>
 /// </remarks>
 internal sealed class ToolRegistry : IDisposable
 {
@@ -61,6 +64,9 @@ internal sealed class ToolRegistry : IDisposable
     private IToolGuard[] _guards;
 
     private readonly string _sessionKey;
+
+    /// <summary>主线程编组通道（P5.9 域 B）：<c>null</c> = 不编组（直接执行）。</summary>
+    private readonly IMainThread? _mainThread;
 
     /// <summary>保护 <see cref="_entries"/> / <see cref="_adapters"/> / <see cref="_allAgentTools"/> /
     /// <see cref="_active"/> / <see cref="_activeAgentTools"/> / <see cref="_guards"/> 的换引用与
@@ -110,11 +116,12 @@ internal sealed class ToolRegistry : IDisposable
     /// <param name="events">事件分发器（工具事件 <c>ToolStarted</c> / <c>ToolEnded</c> 的落点）。</param>
     /// <param name="guards">写保护链（注册顺序 = 调用顺序）。</param>
     /// <param name="sessionKey">业务键（<c>ToolContext.SessionKey</c>）。</param>
+    /// <param name="mainThread">主线程编组通道（P5.9 域 B，可选）：<c>null</c> = 不编组（直接执行）；工厂传 <c>host.MainThread</c>。</param>
     /// <exception cref="ArgumentNullException">任一列表、<paramref name="facts"/>、<paramref name="state"/>、<paramref name="events"/> 或 <paramref name="sessionKey"/> 为 <c>null</c>。</exception>
     /// <exception cref="ArgumentException">列表里含 <c>null</c> 元素（早失败；null 工具没有可调用的成员）。</exception>
     internal ToolRegistry(IReadOnlyList<ITool> builtin, IReadOnlyList<ITool> user,
         SessionFacts facts, SessionState state, EventDispatcher events,
-        IReadOnlyList<IToolGuard> guards, string sessionKey)
+        IReadOnlyList<IToolGuard> guards, string sessionKey, IMainThread? mainThread = null)
     {
         if (builtin is null) throw new ArgumentNullException(nameof(builtin));
         if (user is null) throw new ArgumentNullException(nameof(user));
@@ -129,6 +136,7 @@ internal sealed class ToolRegistry : IDisposable
         _events = events;
         _guards = guards.ToArray();
         _sessionKey = sessionKey;
+        _mainThread = mainThread;
 
         // 同一张表按顺序吃两个列表：同名查回原槽位换成后一条（保持注册序），新名字追加。
         var merged = new List<Entry>(builtin.Count + user.Count);
@@ -220,7 +228,8 @@ internal sealed class ToolRegistry : IDisposable
 
         try
         {
-            return await tool.ExecuteAsync(invocation, CreateRecoveredContext(invocation), ct).ConfigureAwait(false);
+            return await DispatchAsync(
+                tool, () => tool.ExecuteAsync(invocation, CreateRecoveredContext(invocation), ct), ct).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -233,12 +242,14 @@ internal sealed class ToolRegistry : IDisposable
     /// <param name="invocation">这次调用。</param>
     /// <param name="ct">取消（恢复路径传 <see cref="CancellationToken.None"/>）。</param>
     /// <returns>对账结论；工具缺失 → <c>new ToolReconcile(Unknown, null)</c>。</returns>
-    internal ValueTask<ToolReconcile> ReconcileRecoveredAsync(string toolName, ToolInvocation invocation, CancellationToken ct)
+    /// <remarks>域 B（<see cref="IMainThreadTool"/>）经 <see cref="DispatchAsync{T}"/> 编组到主线程；返回值仍是 <see cref="ValueTask{TResult}"/>。</remarks>
+    internal async ValueTask<ToolReconcile> ReconcileRecoveredAsync(string toolName, ToolInvocation invocation, CancellationToken ct)
     {
         if (!TryResolve(toolName, out var tool))
-            return new ValueTask<ToolReconcile>(new ToolReconcile(ReconcileVerdict.Unknown, null));
+            return new ToolReconcile(ReconcileVerdict.Unknown, null);
 
-        return tool.ReconcileAsync(invocation, CreateRecoveredContext(invocation), ct);
+        return await DispatchAsync(
+            tool, () => tool.ReconcileAsync(invocation, CreateRecoveredContext(invocation), ct).AsTask(), ct).ConfigureAwait(false);
     }
 
     /// <summary>这个工具是不是累加型副作用（<see cref="SideEffectKind.Accumulative"/>）：扫<b>全注册表</b>，不只看 active。</summary>
@@ -487,7 +498,8 @@ internal sealed class ToolRegistry : IDisposable
     /// <remarks>
     /// <para><b>11 个字段一个不少</b>：<see cref="ITool"/> 上没有的 <c>Label</c> / <c>SourceName</c> /
     /// <c>RunsOnMainThread</c> / <c>PromptSnippet</c> / <c>PromptGuidelines</c> 在这里定格
-    /// （<c>Label = Name</c>、<c>SourceName = entry.SourceName</c>、<c>RunsOnMainThread = false</c>、两个提示位 <c>null</c>）；
+    /// （<c>Label = Name</c>、<c>SourceName = entry.SourceName</c>、<c>RunsOnMainThread = tool is IMainThreadTool</c>（P5.9 域 B 如实）、
+    /// 两个提示位 <c>null</c>）；
     /// <c>SourceName</c> 取注册项的来源名（构造期 builtin / user 为 <c>null</c>，动态注册的扩展工具为扩展名）；
     /// <c>ParameterSchema</c> 直接给 <see cref="ITool.Parameters"/>（同一引用，schema 不复制）。</para>
     /// <para><b>已销毁 / 已取消都抛</b>：先 <c>ct.ThrowIfCancellationRequested()</c> 再 <c>ThrowIfDisposed()</c>
@@ -519,7 +531,7 @@ internal sealed class ToolRegistry : IDisposable
                 ParameterSchema: tool.Parameters,
                 Source: entry.Source,
                 SourceName: entry.SourceName,
-                RunsOnMainThread: false,
+                RunsOnMainThread: tool is IMainThreadTool,
                 ExecutionMode: tool.ExecutionMode,
                 IsActive: activeNames.Contains(tool.Name),
                 PromptSnippet: null,
@@ -853,6 +865,9 @@ internal sealed class ToolRegistry : IDisposable
     /// <c>IsError</c> 的结果，不写 pending、不调工具），再依次写 <c>tool_pending</c> → <c>tool_dispatched</c>，两条都落盘后
     /// 才调 <see cref="ITool.ExecuteAsync"/>。预写抛异常照常上抛，由 <see cref="ToolAdapter"/> 的 catch 归一成
     /// <c>tool_execution_failed</c>（工具不执行）。嵌套 / 程序化调用由 <c>_suppressJournal</c> 抑制，不走预写。</para>
+    /// <para><b>域 B 主线程编组（P5.9，spec §4.4）</b>：预写仍在 loop 线程、派发之前；只有真正调
+    /// <see cref="ITool.ExecuteAsync"/> 的那一步经 <see cref="DispatchAsync{T}"/> 走 <c>IMainThread</c>
+    /// （<c>_inFlightWrite</c> 在整个等待期间保持）。</para>
     /// </remarks>
     private async Task<AgentToolResult> ExecuteFromCoreAsync(ITool tool, ToolInvocation invocation, CancellationToken ct)
     {
@@ -861,7 +876,7 @@ internal sealed class ToolRegistry : IDisposable
         {
             // 嵌套子工具：ExecuteNestedAsync 已把局部递归器设进 AsyncLocal → 直接用它建上下文。
             var nestedCtx = new ToolContext(_facts, _state, _sessionKey, invocation, inherited, this);
-            return await tool.ExecuteAsync(invocation, nestedCtx, ct).ConfigureAwait(false);
+            return await DispatchAsync(tool, () => tool.ExecuteAsync(invocation, nestedCtx, ct), ct).ConfigureAwait(false);
         }
 
         // 顶层调用：复用 Guard 那一步登记的递归器（没有才新建并登记进暂存表）；调用期间设进 AsyncLocal，
@@ -890,7 +905,7 @@ internal sealed class ToolRegistry : IDisposable
 
             try
             {
-                return await tool.ExecuteAsync(invocation, ctx, ct).ConfigureAwait(false);
+                return await DispatchAsync(tool, () => tool.ExecuteAsync(invocation, ctx, ct), ct).ConfigureAwait(false);
             }
             finally
             {
@@ -903,6 +918,43 @@ internal sealed class ToolRegistry : IDisposable
         finally
         {
             _currentNested.Value = null;
+        }
+    }
+
+    /// <summary>域 B 编组（P5.9 spec §4.4 / §7.2-9）：<see cref="IMainThreadTool"/> 且注入的 <see cref="IMainThread"/> 不在当前线程时，
+    /// 把 <paramref name="action"/> 编组过去；顶层运行期真正跨线程等待时把 Phase 翻成 <see cref="AgentPhase.WaitingMainThread"/>，
+    /// <c>finally</c> 还原 <see cref="AgentPhase.ToolRunning"/>。</summary>
+    /// <remarks>
+    /// <para><b>不编组的三种情况</b>：不是 <see cref="IMainThreadTool"/>（普通工具）；<c>_mainThread == null</c>（直接构造注册表 / 老单测）；
+    /// <c>_mainThread.IsMainThread</c>（已在主线程，省掉一次编组）。三者都直接 <c>await action()</c>。</para>
+    /// <para><b>只有顶层运行期翻 Phase</b>：<c>_suppressJournal</c> 为 <c>true</c>（<c>RunToolAsync</c> / 嵌套）或当前 Phase 不是
+    /// <see cref="AgentPhase.ToolRunning"/>（程序化调用的 <c>Idle</c>）时不翻——不发明 <c>WaitingMainThread</c>。
+    /// 翻的话成对：进入等待前 <c>ToolRunning → WaitingMainThread</c>，<c>finally</c>（含异常 / 取消）还原 <c>WaitingMainThread → ToolRunning</c>。</para>
+    /// <para><b>异常 / 取消</b>：<c>IMainThread.InvokeAsync</c> 的 fault / canceled 原样向上——由 <see cref="ToolAdapter"/> 的 catch
+    /// 归一为 <c>tool_execution_failed</c>，或由 <see cref="ExecuteRecoveredAsync"/> 的 catch 归一为 <c>IsError</c> 文本；
+    /// <c>ct</c> 原样透传给 <c>InvokeAsync</c>。</para>
+    /// </remarks>
+    private async Task<T> DispatchAsync<T>(ITool tool, Func<Task<T>> action, CancellationToken ct)
+    {
+        if (tool is not IMainThreadTool || _mainThread is null)
+            return await action().ConfigureAwait(false);
+        if (_mainThread.IsMainThread)
+            return await action().ConfigureAwait(false);
+
+        var wasWaiting = false;
+        if (!_suppressJournal.Value && _state.Status.Phase == AgentPhase.ToolRunning)
+        {
+            wasWaiting = true;
+            _state.SetPhase(AgentPhase.WaitingMainThread);
+        }
+
+        try
+        {
+            return await _mainThread.InvokeAsync(action, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (wasWaiting) _state.SetPhase(AgentPhase.ToolRunning);
         }
     }
 

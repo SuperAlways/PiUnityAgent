@@ -130,7 +130,8 @@ internal static class AgentSessionFactory
             // 所以在这里先算；"guards" 的 trace 仍记在它自己的位置上（名字与顺序不变）。
             trace?.Step("tools");
             var guards = options.Guards ?? Array.Empty<IToolGuard>();
-            var tools = new ToolRegistry(Array.Empty<ITool>(), options.Tools, facts, state, events, guards, key);
+            // 域 B 主线程编组（P5.9 spec §4.4）：宿主的主线程通道传进注册表；工厂路径恒传（生产里 IMainThread 恒非 null）。
+            var tools = new ToolRegistry(Array.Empty<ITool>(), options.Tools, facts, state, events, guards, key, host.MainThread);
             created.Add(tools);
 
             // "guards" —— 18 §二 第 ④' 步：必须在 tools 之后、loop 之前（它挂在工具执行点上）。
