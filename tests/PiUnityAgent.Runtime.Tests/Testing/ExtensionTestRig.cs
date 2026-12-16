@@ -88,6 +88,7 @@ internal sealed class ExtensionTestRig : IDisposable
             new TestHost(), Events, port, State);
         Registry = new ExtensionRegistry(Facts, State, Context, Tools, Events, Loop, Runtime);
         Context.AttachExtensionCatalog(Registry.BuildCatalogContribution);
+        Loop.AttachExtensions(Registry);
     }
 
     /// <summary>同步注册（测试便利；生产走 <see cref="AgentLoop"/> 门）。</summary>

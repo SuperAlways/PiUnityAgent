@@ -75,6 +75,7 @@ internal sealed class AgentLoop : IDisposable
     private ToolResultGate? _resultGate;
     private Compactor? _compactor;
     private BranchSummarizer? _branch;
+    private ExtensionRegistry? _extensions;
     private RepeatGuard? _repeat;
     private volatile bool _closing;
 
@@ -399,6 +400,29 @@ internal sealed class AgentLoop : IDisposable
     /// <exception cref="ObjectDisposedException">loop 已 <see cref="Dispose"/>。</exception>
     internal Task AbortCompactionAsync() => Compactor.AbortAsync();
 
+    /// <summary>装配扩展注册表（P5.7）：本方法是<b>唯一</b>一处把 <c>OnBeforeCompact</c> 接到 <see cref="Compactor"/> 上的地方。</summary>
+    /// <param name="registry">扩展注册表（<c>ExtensionRegistry.RunBeforeCompactAsync</c> 作为压缩前的裁决链）。</param>
+    /// <remarks>
+    /// <para><b>为何只在这里接</b>（<c>18</c> §拦截点表）：压缩编排在 <see cref="Compactor"/>，扩展链在
+    /// <see cref="ExtensionRegistry"/>；两边各自知道自己的细节，只有装配点知道"谁挂谁"。多接一处就会出现
+    /// 两条链或后挂的悄悄盖掉前一个。</para>
+    /// <para><b>veto 语义</b>：链返回 <c>Allow = false</c> 时只否决这一次压缩（不换算法、不改进压缩态）；
+    /// 全放行或没有扩展 → <c>null</c>，照常压缩。导航前链不挂在这里，由 <see cref="NavigateTreeAsync"/> 在
+    /// 可选摘要之前直接问 <see cref="ExtensionRegistry.RunBeforeNavigateAsync"/>。</para>
+    /// <para><b>线程</b>：装配期调用（工厂第 ⑧ 步 / 测试夹具）；接上之后 <c>_extensions</c> 由
+    /// <see cref="NavigateTreeAsync"/> 在持门时捕获局部引用。已 <see cref="Dispose"/> 的 loop 拒绝接线。</para>
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="registry"/> 为 <c>null</c>。</exception>
+    /// <exception cref="ObjectDisposedException">loop 已 <see cref="Dispose"/>。</exception>
+    internal void AttachExtensions(ExtensionRegistry registry)
+    {
+        if (registry is null) throw new ArgumentNullException(nameof(registry));
+        if (Volatile.Read(ref _disposed) != 0) throw new ObjectDisposedException(nameof(AgentLoop));
+
+        _extensions = registry;
+        Compactor.SetBeforeCompactHook(registry.RunBeforeCompactAsync);
+    }
+
     /// <summary>会话树导航：挪 leaf、可选写分支摘要 / 漂移说明 / label，并重投影（spec §4.10 / §7.11；<c>AgentSession.NavigateTreeAsync</c> 的转发目标）。</summary>
     /// <param name="targetId">目标 entry id（必须在索引里）。</param>
     /// <param name="opts">导航选项：是否为被放弃分支写摘要、额外要求、新分支标签。</param>
@@ -412,10 +436,13 @@ internal sealed class AgentLoop : IDisposable
     /// 不改 leaf、不写 entry、不发 <c>Navigated</c>（<see cref="AbortBranchSummaryAsync"/> 的取消也走这一支）。</para>
     /// <para><b>落点一律显式父</b>（<see cref="SessionFacts.AppendWithParentAsync"/>）：先 <c>SetLeaf(targetId)</c>，
     /// 其后每条追加挂在调用方指定的父上并推进 leaf（label 追加在摘要 / 漂移说明之后）。</para>
+    /// <para><b><c>OnBeforeNavigate</c> 在 ④ 之后、⑤ 之前问</b>（P5.7）：未接扩展 → 不问；<c>Allow = false</c> → 当场抛
+    /// <see cref="InvalidOperationException"/>（消息「导航被扩展拒绝」+ 非空理由），leaf / entry / 事件 / 摘要一律未动。
+    /// 放行且 <c>DriftNote</c> 非空 → ⑥ 用它替换默认漂移文案（<c>writes == 0</c> 也按已注入处理）。</para>
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="targetId"/> 或 <paramref name="opts"/> 为 <c>null</c>。</exception>
     /// <exception cref="OperationCanceledException"><paramref name="ct"/> 已取消。</exception>
-    /// <exception cref="InvalidOperationException">在 run 内调用，或当前有 run 在运行。</exception>
+    /// <exception cref="InvalidOperationException">在 run 内调用，或当前有 run 在运行；或导航被扩展拒绝（<c>OnBeforeNavigate</c>）。</exception>
     /// <exception cref="ArgumentException"><paramref name="targetId"/> 不在索引里。</exception>
     internal async Task NavigateTreeAsync(string targetId, NavigateOptions opts, CancellationToken ct)
     {
@@ -441,6 +468,7 @@ internal sealed class AgentLoop : IDisposable
             var models = _models;
             var modelController = _model!;
             var branch = _branch!;
+            var extensionRegistry = _extensions;
             var dispatcher = _dispatcher!;
 
             var target = facts.Index.Get(targetId)
@@ -450,6 +478,27 @@ internal sealed class AgentLoop : IDisposable
             var oldLeafId = facts.Index.LeafId;
             var common = facts.Index.FindCommonAncestor(oldLeafId, targetId);
             var abandoned = BranchSummarizer.Collect(facts, oldLeafId, common);
+
+            // ④′ 导航前链（OnBeforeNavigate）：在可选摘要之前问扩展——veto 当场抛 InvalidOperationException，
+            //     不改 leaf、不写 entry、不发事件（摘要没发生，模型调用计数不动）；放行时非空 DriftNote 留到 ⑥ 覆盖默认文案。
+            var navigateProposal = new NavigateProposal
+            {
+                FromLeafId = oldLeafId ?? string.Empty,
+                TargetId = targetId,
+                DiscardedCount = abandoned.Count,
+                WillSummarize = opts.Summarize && abandoned.Count > 0,
+                Label = opts.Label,
+            };
+            var navigateDecision = extensionRegistry is null
+                ? null
+                : await extensionRegistry.RunBeforeNavigateAsync(navigateProposal, ct).ConfigureAwait(false);
+            if (navigateDecision is { Allow: false })
+            {
+                var vetoReason = string.IsNullOrEmpty(navigateDecision.DriftNote)
+                    ? "导航被扩展拒绝"
+                    : "导航被扩展拒绝：" + navigateDecision.DriftNote;
+                throw new InvalidOperationException(vetoReason);
+            }
 
             // ⑤ 可选分支摘要：失败 / 取消 → null → 不改 leaf、不写 entry、不发 Navigated
             BranchSummaryOutput? output = null;
@@ -472,6 +521,12 @@ internal sealed class AgentLoop : IDisposable
             var writes = BranchSummarizer.CountDriftWrites(abandoned, tools);
             var injected = writes > 0;
             var driftNote = BranchSummarizer.DriftNote(writes);
+            // 扩展给了非空 DriftNote → 替换默认文案（哪怕 writes > 0），且 writes == 0 也视为注入。
+            if (navigateDecision is { DriftNote: { } extNote } && !string.IsNullOrEmpty(extNote))
+            {
+                driftNote = extNote;
+                injected = true;
+            }
 
             // ⑦ 落点（顺序固定）：先挪 leaf；全走显式父 + CancellationToken.None（与 §7.10 同口径）
             facts.Index.SetLeaf(targetId);
@@ -1609,6 +1664,7 @@ internal sealed class AgentLoop : IDisposable
         _resultGate = null;
         _compactor = null;
         _branch = null;
+        _extensions = null;
         _repeat = null;
     }
 

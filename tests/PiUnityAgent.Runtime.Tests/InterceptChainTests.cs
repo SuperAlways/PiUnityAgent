@@ -103,3 +103,204 @@ public sealed class ToolResultInvalidTests
         Assert.Equal("tool_result_invalid", Assert.IsType<JsonObject>(huge.Details)["code"]!.GetValue<string>());
     }
 }
+
+file sealed class AccumTool : ITool
+{
+    internal AccumTool(string name) => Name = name;
+    internal int Executions { get; private set; }
+    public string Name { get; }
+    public string Description => string.Empty;
+    public JsonObject Parameters { get; } = new JsonObject();
+    public SideEffectKind SideEffect => SideEffectKind.Accumulative;
+    public ToolExecutionMode ExecutionMode => ToolExecutionMode.Sequential;
+    public JsonNode? PrepareArguments(JsonObject raw) => null;
+    public Task<AgentToolResult> ExecuteAsync(ToolInvocation invocation, IToolContext ctx, CancellationToken ct)
+    {
+        Executions++;
+        return Task.FromResult(new AgentToolResult { Content = new ContentBlock[] { new TextContent { Text = "hit" } } });
+    }
+}
+
+public sealed class CompactNavigateHookTests
+{
+    private static async Task SeedAsync(ExtensionTestRig rig)
+    {
+        await rig.Facts.AppendAsync(new MessageEntry { Message = new UserMessage { Content = MessageContent.From(new string('a', 40)), Timestamp = 1 } }, CancellationToken.None);
+        await rig.Facts.AppendAsync(new MessageEntry { Message = Faux.AssistantMessage(new string('b', 40)) }, CancellationToken.None);
+        await rig.Facts.AppendAsync(new MessageEntry { Message = new UserMessage { Content = MessageContent.From(new string('c', 40)), Timestamp = 3 } }, CancellationToken.None);
+        await rig.Facts.AppendAsync(new MessageEntry { Message = Faux.AssistantMessage(new string('d', 40)) }, CancellationToken.None);
+    }
+
+    [Fact]
+    public async Task OnBeforeCompact_veto_returns_Cancelled_without_events_and_is_asked_again_next_time()
+    {
+        using var rig = new ExtensionTestRig();
+        await SeedAsync(rig);
+        rig.State.SetModel("faux-1", "faux", 128_000);
+        rig.Faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("摘要")) });
+        var asked = 0;
+        rig.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnBeforeCompact((proposal, _) =>
+            {
+                asked++;
+                return new ValueTask<CompactDecision>(asked == 1 ? CompactDecision.Veto("别压") : CompactDecision.Approve());
+            });
+            return Task.CompletedTask;
+        }));
+        var seen = new List<AgentSessionEvent>();
+        using var sub = rig.Events.Subscribe(seen.Add, null);
+
+        var vetoed = await rig.Loop.CompactAsync(CompactionMode.AfterRun, new CompactionParameters(TargetRatio: 0.0001f), CancellationToken.None);
+        while (rig.Events.Drain(64) > 0) { }
+
+        Assert.Equal(CompactionStatus.Cancelled, vetoed.Status);
+        Assert.Equal("别压", vetoed.ErrorMessage);
+        Assert.Null(vetoed.SummaryEntryId);
+        Assert.Equal(1, asked);
+        Assert.False(rig.State.Status.IsCompacting);
+        Assert.IsNotType<CompactionEntry>(rig.Facts.Index.Path[^1]);
+        Assert.DoesNotContain(seen, e => e.Kind == AgentSessionEventKind.CompactionStarted);
+        Assert.DoesNotContain(seen, e => e.Kind == AgentSessionEventKind.CompactionEnded);
+
+        var approved = await rig.Loop.CompactAsync(CompactionMode.AfterRun, new CompactionParameters(TargetRatio: 0.0001f), CancellationToken.None);
+        Assert.Equal(CompactionStatus.Completed, approved.Status);
+        Assert.Equal(2, asked);     // 只否决这一次：第二次照常问、放行
+    }
+
+    [Fact]
+    public async Task OnBeforeCompact_throwing_handler_is_skipped_and_compaction_proceeds()
+    {
+        using var rig = new ExtensionTestRig();
+        await SeedAsync(rig);
+        rig.State.SetModel("faux-1", "faux", 128_000);
+        rig.Faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("摘要")) });
+        rig.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnBeforeCompact((_, _) => throw new InvalidOperationException("boom"));
+            return Task.CompletedTask;
+        }));
+
+        var result = await rig.Loop.CompactAsync(CompactionMode.AfterRun, new CompactionParameters(TargetRatio: 0.0001f), CancellationToken.None);
+        Assert.Equal(CompactionStatus.Completed, result.Status);
+        Assert.Contains(rig.Facts.Diagnostics, d => d.Message == "扩展 OnBeforeCompact 抛出异常已忽略：InvalidOperationException");
+    }
+
+    [Fact]
+    public async Task OnBeforeNavigate_veto_throws_before_summary_and_touches_nothing()
+    {
+        using var rig = new ExtensionTestRig();
+        var u1 = await rig.Facts.AppendAsync(new MessageEntry { Message = new UserMessage { Content = MessageContent.From("喂"), Timestamp = 1 } }, CancellationToken.None);
+        await rig.Facts.AppendAsync(new MessageEntry { Message = Faux.AssistantMessage("嗯") }, CancellationToken.None);
+        var leafBefore = rig.Facts.Index.LeafId;
+        var countBefore = rig.Facts.Tail(50, null).Count;
+        rig.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnBeforeNavigate((_, _) => new ValueTask<NavigateDecision>(NavigateDecision.Veto("不许去")));
+            return Task.CompletedTask;
+        }));
+        var seen = new List<AgentSessionEvent>();
+        using var sub = rig.Events.Subscribe(seen.Add, null);
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            rig.Loop.NavigateTreeAsync(u1.Id, new NavigateOptions(Summarize: true), CancellationToken.None));
+        while (rig.Events.Drain(64) > 0) { }
+
+        Assert.Equal("导航被扩展拒绝：不许去", ex.Message);
+        Assert.Equal(leafBefore, rig.Facts.Index.LeafId);
+        Assert.Equal(countBefore, rig.Facts.Tail(50, null).Count);
+        Assert.Equal(0, rig.Faux.State.CallCount);           // 摘要在 veto 之后，没发生
+        Assert.DoesNotContain(seen, e => e.Kind == AgentSessionEventKind.Navigated);
+        Assert.DoesNotContain(seen, e => e.Kind == AgentSessionEventKind.CompactionStarted);
+
+        // 空理由 → 固定消息
+        using var rig2 = new ExtensionTestRig();
+        var v1 = await rig2.Facts.AppendAsync(new MessageEntry { Message = new UserMessage { Content = MessageContent.From("喂"), Timestamp = 1 } }, CancellationToken.None);
+        rig2.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnBeforeNavigate((_, _) => new ValueTask<NavigateDecision>(NavigateDecision.Veto("")));
+            return Task.CompletedTask;
+        }));
+        var ex2 = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            rig2.Loop.NavigateTreeAsync(v1.Id, new NavigateOptions(Summarize: false), CancellationToken.None));
+        Assert.Equal("导航被扩展拒绝", ex2.Message);
+    }
+
+    [Fact]
+    public async Task OnBeforeNavigate_DriftNote_replaces_default_and_injects_even_without_writes()
+    {
+        // Summarize:false → 单插 SystemMessage 的 MessageEntry
+        using var rig = new ExtensionTestRig();
+        var u1 = await rig.Facts.AppendAsync(new MessageEntry { Message = new UserMessage { Content = MessageContent.From("喂"), Timestamp = 1 } }, CancellationToken.None);
+        await rig.Facts.AppendAsync(new MessageEntry { Message = Faux.AssistantMessage("嗯") }, CancellationToken.None);
+        rig.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnBeforeNavigate((_, _) => new ValueTask<NavigateDecision>(NavigateDecision.Approve("世界变了，重新观察")));
+            return Task.CompletedTask;
+        }));
+        var seen = new List<AgentSessionEvent>();
+        using var sub = rig.Events.Subscribe(seen.Add, null);
+
+        await rig.Loop.NavigateTreeAsync(u1.Id, new NavigateOptions(Summarize: false), CancellationToken.None);
+        while (rig.Events.Drain(64) > 0) { }
+        var systemEntry = Assert.IsType<MessageEntry>(rig.Facts.Index.Path[^1]);
+        Assert.Equal("世界变了，重新观察", EntrySerializer.ExtractText(Assert.IsType<SystemMessage>(systemEntry.Message).Content));
+        var nav = Assert.IsType<NavigatedPayload>(seen.Single(e => e.Kind == AgentSessionEventKind.Navigated).Payload);
+        Assert.True(nav.InjectedDriftNote);
+
+        // Summarize:true + writes==0 → 并进 BranchSummaryEntry.Summary，无额外 system entry
+        using var rig2 = new ExtensionTestRig();
+        var v1 = await rig2.Facts.AppendAsync(new MessageEntry { Message = new UserMessage { Content = MessageContent.From("喂"), Timestamp = 1 } }, CancellationToken.None);
+        await rig2.Facts.AppendAsync(new MessageEntry { Message = Faux.AssistantMessage("嗯") }, CancellationToken.None);
+        rig2.Faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("分支摘要")) });
+        rig2.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnBeforeNavigate((_, _) => new ValueTask<NavigateDecision>(NavigateDecision.Approve("世界变了，重新观察")));
+            return Task.CompletedTask;
+        }));
+        await rig2.Loop.NavigateTreeAsync(v1.Id, new NavigateOptions(Summarize: true), CancellationToken.None);
+        var summaryEntry = Assert.IsType<BranchSummaryEntry>(rig2.Facts.Index.Path[^1]);
+        Assert.Equal("分支摘要\n\n世界变了，重新观察", summaryEntry.Summary);
+        Assert.DoesNotContain(rig2.Facts.Index.Path.Skip(1), e => e is MessageEntry { Message: SystemMessage });
+
+        // writes > 0 且扩展给 note → 只有扩展文案（不含默认句）
+        var accum = new AccumTool("hit");
+        using var rig3 = new ExtensionTestRig(tools: new ITool[] { accum });
+        var w1 = await rig3.Facts.AppendAsync(new MessageEntry { Message = new UserMessage { Content = MessageContent.From("问"), Timestamp = 1 } }, CancellationToken.None);
+        rig3.Faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage(Faux.ToolCall("hit", new JsonObject(), "c1"), StopReason.ToolUse)),
+            new FauxResponseStep.Response(Faux.AssistantMessage("答案")),
+        });
+        await rig3.Loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        rig3.Faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("分支摘要")) });
+        rig3.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnBeforeNavigate((_, _) => new ValueTask<NavigateDecision>(NavigateDecision.Approve("自定义漂移")));
+            return Task.CompletedTask;
+        }));
+        await rig3.Loop.NavigateTreeAsync(w1.Id, new NavigateOptions(Summarize: true), CancellationToken.None);
+        var merged = Assert.IsType<BranchSummaryEntry>(rig3.Facts.Index.Path[^1]);
+        Assert.Equal("分支摘要\n\n自定义漂移", merged.Summary);
+        Assert.DoesNotContain("世界已发生变化", merged.Summary);
+
+        // Review Focus #5：note 为空串 / null → P5.6 默认路径（writes==0 不注入）
+        using var rig4 = new ExtensionTestRig();
+        var x1 = await rig4.Facts.AppendAsync(new MessageEntry { Message = new UserMessage { Content = MessageContent.From("喂"), Timestamp = 1 } }, CancellationToken.None);
+        await rig4.Facts.AppendAsync(new MessageEntry { Message = Faux.AssistantMessage("嗯") }, CancellationToken.None);
+        rig4.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnBeforeNavigate((_, _) => new ValueTask<NavigateDecision>(NavigateDecision.Approve(string.Empty)));
+            return Task.CompletedTask;
+        }));
+        var seen4 = new List<AgentSessionEvent>();
+        using var sub4 = rig4.Events.Subscribe(seen4.Add, null);
+        // brief 原文此处取 Index.Path.Count：导航到祖先 x1 会把 path 裁成 [x1]（2 → 1），不是"无新 entry"的判据；
+        // 与 NavigationTests 同口径改取 Tail 总数（落盘条目数不增）。
+        var countBefore4 = rig4.Facts.Tail(50, null).Count;
+        await rig4.Loop.NavigateTreeAsync(x1.Id, new NavigateOptions(Summarize: false), CancellationToken.None);
+        while (rig4.Events.Drain(64) > 0) { }
+        Assert.Equal(countBefore4, rig4.Facts.Tail(50, null).Count);     // 无新 entry
+        Assert.False(Assert.IsType<NavigatedPayload>(seen4.Single(e => e.Kind == AgentSessionEventKind.Navigated).Payload).InjectedDriftNote);
+    }
+}

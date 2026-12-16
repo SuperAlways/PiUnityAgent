@@ -132,6 +132,7 @@ internal static class AgentSessionFactory
             var extensions = new ExtensionRegistry(facts, state, context, tools, events, loop, runtime);
             created.Add(extensions);
             context.AttachExtensionCatalog(extensions.BuildCatalogContribution);
+            loop.AttachExtensions(extensions);
 
             // 第 ⑧ 步：依序注册 options.Extensions（P5.7）。RegisterAsync 自己持注册门与循环的注册租约；
             // 任一扩展初始化失败原样上抛，finally 按 created 倒序释放（registry 最先拆，已含 IExtension.DisposeAsync）。
