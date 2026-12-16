@@ -1024,9 +1024,8 @@ internal sealed class AgentLoop : IDisposable
                 foreach (var kind in projection.SkippedKinds)
                 {
                     // 不带正文（23 附六 的脱敏口径）：诊断包是给作者看的，而 entry 正文可能是玩家对话。
-                    facts.ReportDiagnostic(kind == EntryKind.ContextEdit
-                        ? "投影跳过 ContextEdit：P5.8 才实现（spec §4.7）"
-                        : "投影跳过 " + kind + "：本阶段没有该 kind 的正文");
+                    // P5.8 起 context_edit 已参与投影、不再进 SkippedKinds，这里只剩理论上未知 kind 的兜底。
+                    facts.ReportDiagnostic("投影跳过 " + kind + "：本阶段没有该 kind 的正文");
                 }
 
                 // Status 的模型三件套 + 档位（§4.4 #12 / #13 / #21 / #14）。档位取控制器的有效值（§4.8-2：与分支同步，

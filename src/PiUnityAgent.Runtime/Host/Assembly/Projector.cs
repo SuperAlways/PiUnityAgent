@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using PiUnityAgent.Ai.Types;
 using PiUnityAgent.Runtime.Entries;
+using PiUnityAgent.Runtime.Facts;
 using PiUnityAgent.Runtime.Types;
 
 namespace PiUnityAgent.Runtime.Host.Assembly;
@@ -13,20 +16,21 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 //
 // 六条不能改错的规则：
 //  ① 产出照 20 §6.4 的十一种表：compaction 只在裁切后索引 0 出消息（SystemMessage 快照 + 包裹摘要），
-//     branch_summary 出 1 条包裹摘要；context_edit 仍返回 [] 并进 SkippedKinds（P5.8 才实现）；
+//     branch_summary 出 1 条包裹摘要；context_edit 参与编辑表（§6.5）——自己返回 [] 且不再进 SkippedKinds；
 //     另六种（thinking_level_change / model_change / usage / label / session_info / custom）静默返回 []。
-//     跳过的要交给调用方记一条诊断，不能在这里静默吞掉（23 附六：诊断给作者看）。
+//     SkippedKinds 只剩理论上的未知 kind；跳过的要交给调用方记一条诊断，不能在这里静默吞掉（23 附六：诊断给作者看）。
 //  ② 状态旁路必须扫**完整 path**（20 §6.6 / §6.8 第 3 条）：压缩会吃掉早期的 model_change，而"现在用什么模型"
 //     要回溯到压缩之前。ScanState 的形参刻意叫 path——传进去的必须是完整 path，而不是裁过的 contextEntries。
 //     **这是本节最容易写错的一处。**
 //  ③ 纯函数：不读 IO、不碰 SessionFacts、不写诊断、不抛（除 path 为 null）。同一个 path 恒等的结果，
 //     所以它可以被每次 run 前重算，也可以在测试里直接调。
 //  ④ SkippedKinds 按"一种 kind 一条"去重（首次出现顺序）：诊断是给作者看的，一次跳过记一条就够，
-//     逐条记会把诊断刷屏。
+//     逐条记会把诊断刷屏。P5.8 起十一种 entry 都有产出规则，它正常恒为空（只剩理论上的未知 kind）。
 //  ⑤ content 为 null（手改文件）时补空、message 为 null 时不出消息、FirstKeptEntryId 找不到时保留区间为空且不抛：
 //     投影是每次 run 的必经之路，一条坏数据不该炸掉整次 run（20 §6.4 的"防手改文件"）。
 //  ⑥ Display / Details / Summarizable 不进消息（20 §6.7 / §6.9）：它们留在 entry 上给 UI 投影读；
-//     Summarizable = false 只影响压缩喂什么，不影响它进上下文。
+//     Summarizable = false 只影响压缩喂什么，不影响它进上下文；ExcludeFromContext = true 的 custom_message
+//     整个不进上下文（§4.6：只落盘、不进模型上下文）；null / false 正常投影。
 
 /// <summary>投影器：把当前分支翻成"模型看得到的消息 + 状态旁路"（<c>20</c> §6.3 / §6.4 / §6.6）。</summary>
 /// <remarks>
@@ -67,7 +71,12 @@ internal static class Projector
     /// <para><b>产出</b>：裁切后索引 0 的 compaction 出 <see cref="CompactionEntry.SystemMessage"/>（非 null 时原样）
     /// + 1 条包裹摘要的 <see cref="UserMessage"/>；保留区里的其它 compaction 出 <c>[]</c> 且不进
     /// <see cref="ProjectionResult.SkippedKinds"/>；<c>branch_summary</c> 出 1 条包裹摘要的 <see cref="UserMessage"/>；
-    /// <c>context_edit</c> 仍只进 <see cref="ProjectionResult.SkippedKinds"/>（P5.8 才实现）。</para>
+    /// <c>context_edit</c> 自己出 <c>[]</c> 且不再进 <see cref="ProjectionResult.SkippedKinds"/>。</para>
+    /// <para><b>编辑表（<c>20</c> §6.5 / spec §4.3）</b>：在<b>裁切后的</b> <c>contextEntries</c> 上先扫一遍
+    /// <c>context_edit</c>，<c>TargetId</c> → 最新一条（后者覆盖前者）；逐条投影时先照常产出该 entry 的消息（0/1/2 条），
+    /// 再套替换：<c>Replacement == null</c> → 整条省略（原 entry 仍在文件里）；<c>Replacement.Content</c> 非 null →
+    /// 每条产出只换 content（role / 其余字段不动）。指向被裁掉 / 不存在 id 的编辑无效果、不抛；
+    /// 替换体坏形状（非字符串 / 数组）视为空内容、不抛。</para>
     /// <para><b>顺序即语义</b>：消息按裁切后的顺序产出；thinking / model 是"最后一条生效"——assistant 记的物理模型
     /// 也会参与赋值，所以后面一条 <c>model_change</c> 能覆盖它（<c>23</c> 附一之四的折叠规则）。</para>
     /// </remarks>
@@ -79,12 +88,16 @@ internal static class Projector
         var lastCompactionIndex = FindLastCompactionIndex(path);
         var contextEntries = CropContextEntries(path, lastCompactionIndex, out var headCompaction);
 
+        // 编辑表先扫（§4.3 / 20 §6.5）：只扫裁切后的 contextEntries——指向被裁掉 entry 的编辑自然无效果。
+        var edits = BuildEdits(contextEntries);
+
         var messages = new List<Message>(contextEntries.Count);
-        var skipped = new List<EntryKind>(0);
 
         for (var i = 0; i < contextEntries.Count; i++)
         {
             var entry = contextEntries[i];
+            var start = messages.Count;
+
             switch (entry)
             {
                 case MessageEntry message:
@@ -94,6 +107,8 @@ internal static class Projector
                     break;
 
                 case CustomMessageEntry custom:
+                    // ExcludeFromContext = true：只落盘、不进模型上下文（§4.6）；null / false 照常投影。
+                    if (custom.ExcludeFromContext == true) break;
                     messages.Add(ProjectCustomMessage(custom));
                     break;
 
@@ -112,14 +127,30 @@ internal static class Projector
                     break;
 
                 case ContextEditEntry _:
-                    // P5.8 才实现：仍进 SkippedKinds，由调用方记诊断。
-                    AddSkipped(skipped, EntryKind.ContextEdit);
+                    // 编辑表已在上面扫过；自己出 []，**不进 SkippedKinds**（§4.3 / 20 §6.5）。
                     break;
 
                 default:
                     // thinking_level_change / model_change / usage / label / session_info / custom → []
                     // 前两种的状态在 ScanState 里取；后四种本阶段没有任何消费方。
                     break;
+            }
+
+            // 套编辑（§4.3）：该 entry 照常产出的消息（0/1/2 条）在 [start, messages.Count) 里。
+            //  null → 整条省略；有值 → 每条只换 content（role / 其余字段不动）。
+            //  Id 为 null（手改文件）不查表——Dictionary 不收 null 键，投影不抛（规则 ③）。
+            var entryId = entry.Id;
+            if (entryId is null || !edits.TryGetValue(entryId, out var edit)) continue;
+
+            if (edit.Replacement is null)
+            {
+                messages.RemoveRange(start, messages.Count - start);
+            }
+            else
+            {
+                var replacement = ReplacementContent(edit.Replacement.Content);
+                for (var j = start; j < messages.Count; j++)
+                    messages[j] = WithContent(messages[j], replacement);
             }
         }
 
@@ -131,9 +162,74 @@ internal static class Projector
             messages.ToArray(),
             thinkingLevel,
             model,
-            skipped.ToArray(),
+            Array.Empty<EntryKind>(),
             headCompaction is not null && headCompaction.SystemMessage is not null);
     }
+
+    /// <summary>在裁切后的 <c>contextEntries</c> 上先扫一遍建编辑表（§4.3 / <c>20</c> §6.5）：<c>edits[TargetId] = ContextEditEntry</c>，后者覆盖前者。</summary>
+    /// <param name="contextEntries">裁切后的上下文条目（不是完整 path）。</param>
+    /// <remarks>
+    /// <para><b>只在裁切后的条目上扫</b>：<c>TargetId</c> 指向被压缩裁掉的 entry 时无效果、不报错（它已不在上下文里）。</para>
+    /// <para><b>指向不存在 id 的编辑无害</b>：表里有、循环里没有 entry 会查它，自然无效果。</para>
+    /// <para><b>TargetId 为 null（手改文件）跳过</b>：<see cref="Dictionary{TKey, TValue}"/> 不收 null 键，投影不抛（规则 ③）。</para>
+    /// </remarks>
+    private static Dictionary<string, ContextEditEntry> BuildEdits(IReadOnlyList<SessionEntry> contextEntries)
+    {
+        var edits = new Dictionary<string, ContextEditEntry>(StringComparer.Ordinal);
+        for (var i = 0; i < contextEntries.Count; i++)
+        {
+            if (contextEntries[i] is not ContextEditEntry edit) continue;
+            if (edit.TargetId is null) continue;
+
+            edits[edit.TargetId] = edit;
+        }
+
+        return edits;
+    }
+
+    /// <summary>把 <see cref="ContextEditReplacement.Content"/> 解析成 <see cref="MessageContent"/>（§4.3 / <c>20</c> §6.5）。</summary>
+    /// <param name="node">替换体的 <c>content</c>：JSON 字符串（→ 单文本块）或 <see cref="ContentBlock"/> 数组。</param>
+    /// <returns>解析出的内容；<c>null</c> / 坏形状 / 反序列化失败 → 空 blocks（与"content 为 null 补空"同口径，不抛）。</returns>
+    /// <remarks>
+    /// <para><b>复用 <see cref="MessageContentJsonConverter"/> 那一套线格式</b>：不写第二套解析规则。</para>
+    /// <para><b>坏形状不抛</b>：数字 / 对象等既不是字符串也不是数组的节点由转换器抛 <see cref="JsonException"/>；
+    /// 投影是每次 run 的必经之路，一条手改坏数据不该炸掉整次 run（规则 ③ / ⑤）。</para>
+    /// </remarks>
+    private static MessageContent ReplacementContent(JsonNode? node)
+    {
+        if (node is null) return EmptyContent;
+
+        try
+        {
+            return node.Deserialize<MessageContent>(EntrySerializer.Json) ?? EmptyContent;
+        }
+        catch (JsonException)
+        {
+            return EmptyContent;
+        }
+        catch (NotSupportedException)
+        {
+            return EmptyContent;
+        }
+    }
+
+    /// <summary>只换消息的 content（§4.3 / <c>20</c> §6.5）：role 与其余字段（Timestamp / Usage / StopReason……）原样保留。</summary>
+    /// <param name="message">该 entry 正常产出的消息。</param>
+    /// <param name="content">替换后的内容。</param>
+    /// <remarks>
+    /// <para><b><see cref="AssistantMessage"/> / <see cref="ToolResultMessage"/> 的 <c>Content</c> 是
+    /// <see cref="IReadOnlyList{T}"/>（<see cref="ContentBlock"/>）</b>，不是 <see cref="MessageContent"/>：
+    /// 用 <see cref="MessageContent.ToBlocks"/> 转；<see cref="UserMessage"/> / <see cref="SystemMessage"/> 直接换上。</para>
+    /// <para><b>用 <c>with</c> 而不是重建</b>：与 <see cref="ProjectMessage"/> 同一个理由——其余字段一个都不该动。</para>
+    /// </remarks>
+    private static Message WithContent(Message message, MessageContent content) => message switch
+    {
+        UserMessage user => user with { Content = content },
+        SystemMessage system => system with { Content = content },
+        AssistantMessage assistant => assistant with { Content = content.ToBlocks() },
+        ToolResultMessage tool => tool with { Content = content.ToBlocks() },
+        _ => message,
+    };
 
     /// <summary>找 <paramref name="path"/> 里最后一条 <see cref="CompactionEntry"/> 的索引；没有 → -1。</summary>
     private static int FindLastCompactionIndex(IReadOnlyList<SessionEntry> path)
@@ -294,14 +390,6 @@ internal static class Projector
             Timestamp = entry.TimestampUtcTicks,
         };
 
-    /// <summary>记一条"本阶段不产出"的 kind（一种只记一条，见规则 ④）。</summary>
-    private static void AddSkipped(List<EntryKind> skipped, EntryKind kind)
-    {
-        if (skipped.Contains(kind)) return;
-
-        skipped.Add(kind);
-    }
-
     /// <summary>档位解析：线上是字符串，大小写都能认（<c>xhigh</c> / <c>XHigh</c>）。</summary>
     /// <remarks><c>Enum.TryParse</c> 也接受数字串（<c>"3"</c> → <c>High</c>），而数字串只可能来自手改文件；
     /// 这种输入本来就无意义，接受它比在这里另写一套白名单便宜。</remarks>
@@ -313,15 +401,15 @@ internal static class Projector
 /// <param name="Messages">要发出去的整份消息（新数组，COW 快照，不是活列表）。</param>
 /// <param name="ThinkingLevel">这次 run 该用的思考档位。</param>
 /// <param name="Model">这次 run 该用的模型；<c>null</c> = 分支上没有模型线索（用 settings 的默认）。</param>
-/// <param name="SkippedKinds">仍不产出消息的 kind（已去重、首次出现顺序），由调用方记诊断。</param>
+/// <param name="SkippedKinds">仍刻意不产出消息的 kind（已去重、首次出现顺序），由调用方记诊断；P5.8 起正常路径下恒为空（只剩理论上的未知 kind）。</param>
 /// <param name="HasCompactionSystemSnapshot">裁切后索引 0 的 compaction 带非 null <see cref="CompactionEntry.SystemMessage"/> → <c>true</c>：
 /// <see cref="Messages"/> 里已有那份快照，调用方据此决定不再 prepend 新 system。</param>
 /// <remarks>
 /// <para><b>为什么 <see cref="Model"/> 可空</b>：新建会话、或分支上还没有 assistant / <c>model_change</c> 时，
 /// "该用哪个模型"不是投影能回答的——那是 settings 的事（<c>19</c> A.4b）。给一个假默认会掩盖"用错了默认模型"。</para>
-/// <para><b><see cref="SkippedKinds"/> 现在只剩 <c>ContextEdit</c></b>：P5.6 已实现 compaction / branch_summary 的产出，
-/// 重试归 P5.8。它判的是 kind 本身，不是"首条消息是不是 <see cref="SystemMessage"/>"——Core 的工具声明
-/// <c>SystemMessage</c> 也在投影里且可能是首条。</para>
+/// <para><b><see cref="SkippedKinds"/> 只剩理论上的未知 kind</b>：P5.6 已实现 compaction / branch_summary 的产出，
+/// P5.8 起 <c>context_edit</c> 参与编辑表（§6.5），正常路径下恒为空。它判的是 kind 本身，不是"首条消息是不是
+/// <see cref="SystemMessage"/>"——Core 的工具声明 <c>SystemMessage</c> 也在投影里且可能是首条。</para>
 /// </remarks>
 internal sealed record ProjectionResult(
     IReadOnlyList<Message> Messages,

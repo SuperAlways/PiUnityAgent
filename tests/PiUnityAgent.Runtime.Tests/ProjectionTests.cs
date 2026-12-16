@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json.Nodes;
 using PiUnityAgent.Ai.Types;
 using PiUnityAgent.Runtime.Entries;
 using PiUnityAgent.Runtime.Host.Assembly;
@@ -47,6 +48,19 @@ public class ProjectionTests
             },
         };
 
+    /// <summary>带正文的 assistant（P5.8 的 <c>context_edit</c> 测试用）：provider / model 固定，其余字段取最小合法值。</summary>
+    private static MessageEntry Assistant(string id, string text, long timestamp)
+    {
+        var entry = Assistant(id, "anthropic", "claude-x", timestamp);
+        return entry with
+        {
+            Message = ((AssistantMessage)entry.Message) with
+            {
+                Content = new ContentBlock[] { new TextContent { Text = text } },
+            },
+        };
+    }
+
     /// <summary>把一条投影消息的文本拼出来给断言用（<see cref="UserMessage"/> 的 Text / Blocks，<see cref="AssistantMessage"/> 的文本块）。</summary>
     private static class ProjectorTestText
     {
@@ -69,6 +83,9 @@ public class ProjectionTests
         private static string BlocksText(IReadOnlyList<ContentBlock> blocks)
             => string.Concat(blocks.OfType<TextContent>().Select(t => t.Text));
     }
+
+    /// <summary>短别名：把一条投影消息的文本拼出来（断言里少写一点）。</summary>
+    private static string Text(Message message) => ProjectorTestText.Of(message);
 
     /// <summary>§6.4 的第一行：<c>message</c> 产出 1 条，<b>原样</b>（role 保留）；连时间都不重新盖。</summary>
     [Fact]
@@ -132,9 +149,9 @@ public class ProjectionTests
         Assert.Empty(result.SkippedKinds);   // 空产出 ≠ 跳过：这六种本阶段本来就没有 API 能造，不算"克制没做"
     }
 
-    /// <summary>P5.6 / spec §4.7：<c>compaction</c> 与 <c>branch_summary</c> 各自产出消息；只剩 <c>context_edit</c> 还进 <c>SkippedKinds</c>（P5.8）。</summary>
+    /// <summary>P5.6 / P5.8 spec §4.3：<c>compaction</c> 与 <c>branch_summary</c> 各自产出消息；<c>context_edit</c> 已参与投影、不再进 <c>SkippedKinds</c>。</summary>
     [Fact]
-    public void Only_ContextEdit_is_skipped_and_compaction_produces_messages()
+    public void ContextEdit_is_not_skipped_and_compaction_produces_messages()
     {
         var path = new SessionEntry[]
         {
@@ -145,8 +162,7 @@ public class ProjectionTests
 
         var result = Projector.Project(path, Fallback);
 
-        Assert.DoesNotContain(result.SkippedKinds, k => k != EntryKind.ContextEdit);
-        Assert.Equal(new[] { EntryKind.ContextEdit }, result.SkippedKinds);
+        Assert.Empty(result.SkippedKinds);
         Assert.True(result.HasCompactionSystemSnapshot == false);   // SystemMessage 为 null
         Assert.Collection(result.Messages,
             m => Assert.Equal(Projector.CompactionSummaryPrefix + "前情提要" + Projector.CompactionSummarySuffix, Assert.IsType<MessageContent.Text>(Assert.IsType<UserMessage>(m).Content).Value),
@@ -210,28 +226,35 @@ public class ProjectionTests
         Assert.Empty(Assert.IsType<MessageContent.Blocks>(message.Content).Value);
     }
 
-    /// <summary><c>ReportDiagnostic</c>：一条 <see cref="DiagnosticSeverity.Warning"/>、<c>SourcePath</c> 空串、且<b>不带正文</b>。</summary>
-    /// <remarks>诊断包是给作者看的，行内容可能是玩家对话（<c>23</c> 附六）：调用方只拼"哪个 kind / 几条",
-    /// 这里断言它照原样落进诊断、且真的没有把正文带进去。</remarks>
+    /// <summary>P5.8：<c>context_edit</c> 不再进 <c>SkippedKinds</c>（loop 不再为它落诊断）；<c>ReportDiagnostic</c> 仍只落一条不带正文的 Warning。</summary>
+    /// <remarks>诊断包是给作者看的，行内容可能是玩家对话（<c>23</c> 附六）：调用方只拼"哪个 kind / 几条"，
+    /// 这里断言它照原样落进诊断、且真的没有把正文带进去。提示语用通用 kind、不再拼 ContextEdit。</remarks>
     [Fact]
     public void ReportDiagnostic_adds_one_warning_without_the_body()
     {
         using var facts = SessionFacts.Create(null, "w1", "yaolao/chat", null);
         const string body = "玩家说了这句不该进诊断的话";
 
-        // 调用方（P5.x 的 loop）会照 SkippedKinds 拼一句"只有类型、没有正文"的话。
         var path = new SessionEntry[]
         {
             User("a1", body, 1),
             new ContextEditEntry { Id = "e1", TargetId = "a1", Replacement = null },
         };
-        foreach (var kind in Projector.Project(path, Fallback).SkippedKinds)
-            facts.ReportDiagnostic("投影跳过 " + kind + "（本阶段不产出消息）");
+        var projection = Projector.Project(path, Fallback);
 
+        // 调用方（loop）照 SkippedKinds 拼一句"只有类型、没有正文"的话；P5.8 起投影不再跳过任何 kind。
+        foreach (var kind in projection.SkippedKinds)
+            facts.ReportDiagnostic("投影跳过 " + kind + "：本阶段没有该 kind 的正文");
+
+        Assert.Empty(projection.SkippedKinds);
+        Assert.Empty(facts.Diagnostics);
+
+        // ReportDiagnostic 本身的形状测试保留（不拼 ContextEdit）。
+        facts.ReportDiagnostic("投影跳过 " + EntryKind.Label + "：本阶段没有该 kind 的正文");
         var diagnostic = Assert.Single(facts.Diagnostics);
         Assert.Equal(DiagnosticSeverity.Warning, diagnostic.Severity);
         Assert.Equal(string.Empty, diagnostic.SourcePath);   // 不是文件问题，没有路径可贴
-        Assert.Equal("投影跳过 ContextEdit（本阶段不产出消息）", diagnostic.Message);
+        Assert.Equal("投影跳过 Label：本阶段没有该 kind 的正文", diagnostic.Message);
         Assert.DoesNotContain(body, diagnostic.Message, StringComparison.Ordinal);
     }
 
@@ -309,9 +332,9 @@ public class ProjectionTests
         Assert.False(result.HasCompactionSystemSnapshot);
     }
 
-    /// <summary>T15：<c>branch_summary</c> 产出一条包裹后的 <see cref="UserMessage"/>；<c>context_edit</c> 仍跳过。</summary>
+    /// <summary>T15：<c>branch_summary</c> 产出一条包裹后的 <see cref="UserMessage"/>；<c>context_edit</c> 不再进 <c>SkippedKinds</c>。</summary>
     [Fact]
-    public void BranchSummary_projects_one_wrapped_UserMessage_and_ContextEdit_still_skips()
+    public void BranchSummary_projects_one_wrapped_UserMessage_and_ContextEdit_is_not_skipped()
     {
         var path = new SessionEntry[]
         {
@@ -322,7 +345,99 @@ public class ProjectionTests
         var msg = Assert.IsType<UserMessage>(Assert.Single(result.Messages));
         Assert.Equal(Projector.BranchSummaryPrefix + "另一条支线" + Projector.BranchSummarySuffix, Assert.IsType<MessageContent.Text>(msg.Content).Value);
         Assert.Equal(7, msg.Timestamp);
-        Assert.Equal(new[] { EntryKind.ContextEdit }, result.SkippedKinds);
+        Assert.Empty(result.SkippedKinds);
+    }
+
+    /// <summary>T19：<c>context_edit{Replacement=null}</c> 把目标 entry 整个从投影里省略（原 entry 仍在 path 里）。</summary>
+    [Fact]
+    public void ContextEdit_with_null_replacement_omits_the_target_entry()
+    {
+        var path = new SessionEntry[]
+        {
+            User("u1", "你好", 1),
+            Assistant("a1", "失败的尝试", 2),
+            new ContextEditEntry { Id = "e1", TargetId = "a1", Replacement = null },
+            User("u2", "再来", 3),
+        };
+        var result = Projector.Project(path, Fallback);
+        Assert.Empty(result.SkippedKinds);
+        Assert.Collection(result.Messages,
+            m => Assert.Equal("你好", Text(m)),
+            m => Assert.Equal("再来", Text(m)));
+    }
+
+    /// <summary>T20：后出现的 <c>context_edit</c> 覆盖先出现的；替换只换 content，role / Timestamp / 其余字段都不动。</summary>
+    [Fact]
+    public void Later_ContextEdit_wins_and_replacement_changes_only_content()
+    {
+        // a1 assistant 被 e1 换成 "改写版"，再被 e2 换成 "最终版"；role 仍是 assistant、Timestamp 不变
+        var original = Assistant("a1", "原版", 2);
+        var replacement = new ContextEditReplacement { Content = JsonValue.Create("最终版") };
+        var path = new SessionEntry[]
+        {
+            original,
+            new ContextEditEntry { Id = "e1", TargetId = "a1", Replacement = new ContextEditReplacement { Content = JsonValue.Create("改写版") } },
+            new ContextEditEntry { Id = "e2", TargetId = "a1", Replacement = replacement },
+        };
+        var msg = Assert.IsType<AssistantMessage>(Assert.Single(Projector.Project(path, Fallback).Messages));
+        // AssistantMessage.Content 是 IReadOnlyList<ContentBlock>：文本以单个 TextContent 块落地。
+        Assert.Equal("最终版", Assert.IsType<TextContent>(Assert.Single(msg.Content)).Text);
+        Assert.Equal(2, msg.Timestamp);
+        Assert.Equal(((AssistantMessage)original.Message) with { Content = msg.Content }, msg);   // 除 content 外逐字段不变
+    }
+
+    /// <summary>§4.3：编辑表只作用于裁切后仍在上下文里的 entry；指向被裁掉 / 不存在的 id 无效果、不抛。</summary>
+    [Fact]
+    public void ContextEdit_for_a_cropped_out_or_unknown_target_is_ignored()
+    {
+        // compaction 裁掉 u1；target 指向 u1 → 无效果、不抛；target 指到不存在的 id → 无效果
+        var path = new SessionEntry[]
+        {
+            User("u1", "被裁掉", 1),
+            new CompactionEntry { Id = "p1", Summary = "摘要", FirstKeptEntryId = "u2", TimestampUtcTicks = 2 },
+            User("u2", "保留", 3),
+            new ContextEditEntry { Id = "e1", TargetId = "u1", Replacement = null },
+            new ContextEditEntry { Id = "e2", TargetId = "nope", Replacement = null },
+        };
+        var result = Projector.Project(path, Fallback);
+        Assert.DoesNotContain(result.Messages, m => m is UserMessage u && Text(u) == "被裁掉");
+        Assert.Contains(result.Messages, m => m is UserMessage u && Text(u) == "保留");
+    }
+
+    /// <summary>§4.3：<c>Replacement.Content</c> 复用 <see cref="MessageContent"/> 线格式（块数组）；坏形状（数字）视为空内容、不抛。</summary>
+    [Fact]
+    public void ContextEdit_replacement_accepts_block_array_and_bad_shape_does_not_throw()
+    {
+        // Content 为 [{ "type": "text", "text": "块文本" }]（MessageContent 线格式）→ 换 content
+        // Content 为数字（坏形状）→ 视为空内容、不抛
+        var good = JsonNode.Parse("[{\"type\":\"text\",\"text\":\"块文本\"}]")!;
+        var path = new SessionEntry[]
+        {
+            User("u1", "原", 1),
+            new ContextEditEntry { Id = "e1", TargetId = "u1", Replacement = new ContextEditReplacement { Content = good } },
+        };
+        Assert.Equal("块文本", Text(Assert.Single(Projector.Project(path, Fallback).Messages)));
+
+        var bad = new SessionEntry[]
+        {
+            User("u1", "原", 1),
+            new ContextEditEntry { Id = "e1", TargetId = "u1", Replacement = new ContextEditReplacement { Content = JsonValue.Create(42) } },
+        };
+        var msg = Assert.Single(Projector.Project(bad, Fallback).Messages);
+        Assert.Empty(Assert.IsType<MessageContent.Blocks>(Assert.IsType<UserMessage>(msg).Content).Value);
+    }
+
+    /// <summary>§4.3 / §4.6：<c>CustomMessageEntry{ExcludeFromContext=true}</c> 投影跳过；<c>null</c> / <c>false</c> 正常投影。</summary>
+    [Fact]
+    public void CustomMessageEntry_with_ExcludeFromContext_is_not_projected()
+    {
+        var path = new SessionEntry[]
+        {
+            new CustomMessageEntry { Id = "c1", CustomType = "m.a", Content = MessageContent.From("只落盘"), ExcludeFromContext = true },
+            new CustomMessageEntry { Id = "c2", CustomType = "m.b", Content = MessageContent.From("进上下文") },
+        };
+        var msg = Assert.IsType<UserMessage>(Assert.Single(Projector.Project(path, Fallback).Messages));
+        Assert.Equal("进上下文", Text(msg));
     }
 
     /// <summary>T16：状态旁路仍扫<b>完整 path</b>（裁掉的前缀里的 model_change / thinking_level_change 照样生效）。</summary>

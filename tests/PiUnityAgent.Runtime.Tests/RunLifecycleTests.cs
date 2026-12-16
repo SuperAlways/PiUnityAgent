@@ -208,9 +208,9 @@ public sealed class RunLifecycleTests
         Assert.Equal(1, loop.State.Status.TurnIndex);   // 清零后第一轮 TurnStart +1（§4.4 #4 / T6）
     }
 
-    /// <summary>投影刻意跳过的 kind 要落一条诊断（<c>Projector</c> 是纯函数，落账归 loop，spec §4.5）。</summary>
+    /// <summary>P5.8：<c>context_edit</c> 已参与投影（编辑表），不再进 <c>SkippedKinds</c>，loop 也不再为它落一条"投影跳过"诊断（spec §4.3）。</summary>
     [Fact]
-    public async Task Skipped_kinds_from_the_projection_become_diagnostics()
+    public async Task ContextEdit_projection_no_longer_reports_a_skip_diagnostic()
     {
         var (loop, port, _, facts) = TestLoop.Create();
         port.Faux.SetResponses(Reply("ok"));
@@ -223,11 +223,7 @@ public sealed class RunLifecycleTests
 
         await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
 
-        var diagnostic = Assert.Single(facts.Diagnostics, d => d.Message.Contains(nameof(EntryKind.ContextEdit)));
-
-        Assert.Contains(nameof(EntryKind.ContextEdit), diagnostic.Message);
-        Assert.Contains("P5.8", diagnostic.Message);
-        Assert.Equal(DiagnosticSeverity.Warning, diagnostic.Severity);
+        Assert.DoesNotContain(facts.Diagnostics, d => d.Message.Contains("ContextEdit"));
     }
 
     // —— Task 6：事件与状态接线（spec §4.6）——
