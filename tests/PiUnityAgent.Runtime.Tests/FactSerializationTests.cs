@@ -659,6 +659,124 @@ public class FactSerializationTests
         Assert.Equal(1, tracking.MaxConcurrency);                    // 同一时刻只有一个 store.AppendAsync 在跑
     }
 
+    /// <summary>并发回归（P5.8 终审 Finding 1）：两个并发 <see cref="SessionFacts.AppendAsync"/> 必须整段串行化——
+    /// 各自 Stamp 取父 + 落盘 + Append 推进 leaf 不能交错，否则先完成的那条会掉出当前分支（永久丢消息）。</summary>
+    [Fact]
+    public async Task Concurrent_AppendAsync_calls_are_serialized_and_both_messages_stay_on_the_branch()
+    {
+        var store = new BlockingFirstMessageStore();
+        var facts = SessionFacts.Create(store, "w1", "k", null);
+
+        var firstTask = facts.AppendAsync(new MessageEntry
+        {
+            Message = new UserMessage { Content = MessageContent.From("first"), Timestamp = 1 },
+        }, CancellationToken.None);
+
+        // 第一条已 Stamp 并卡在 store.AppendAsync（尚未 Append 进索引）：此刻第二个写者进来。
+        await store.Entered.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var secondTask = Task.Run(() => facts.AppendAsync(new MessageEntry
+        {
+            Message = new UserMessage { Content = MessageContent.From("second"), Timestamp = 2 },
+        }, CancellationToken.None));
+
+        // 修复后第二个写者在追加门上排队；修复前它会用同一个（空）leaf 盖章并立刻完成落盘。
+        await Task.Delay(100);
+        Assert.False(secondTask.IsCompleted);
+
+        store.Release();
+        var first = await firstTask.WaitAsync(TimeSpan.FromSeconds(5));
+        var second = await secondTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // 父链完整：second.ParentId == first.Id；两条都在当前分支（没有一条被挤出）。
+        Assert.Equal(first.Id, second.ParentId);
+        var path = facts.Index.Path;
+        Assert.Equal(new[] { first.Id, second.Id }, path.Select(e => e.Id).ToArray());
+        Assert.Equal(2, path.OfType<MessageEntry>().Count());
+
+        // 落盘顺序与父链一致（父先写、子后写）。
+        var persistedMessages = store.Entries.OfType<MessageEntry>().Select(e => e.Id).ToArray();
+        Assert.Equal(new[] { first.Id, second.Id }, persistedMessages);
+    }
+
+    /// <summary>并发回归（Finding 1 同步旁路）：同步追加（<see cref="SessionFacts.AppendSync"/>）不能在飞追加的
+    /// Stamp 与 Append 之间插进去——否则同步条目被后完成的异步追加挤出父链（或反之）。</summary>
+    [Fact]
+    public async Task AppendSync_waits_for_in_flight_AppendAsync_and_the_chain_stays_intact()
+    {
+        var store = new BlockingFirstMessageStore();
+        var facts = SessionFacts.Create(store, "w1", "k", null);
+
+        var firstTask = facts.AppendAsync(new MessageEntry
+        {
+            Message = new UserMessage { Content = MessageContent.From("first"), Timestamp = 1 },
+        }, CancellationToken.None);
+        await store.Entered.WaitAsync(TimeSpan.FromSeconds(5));
+
+        var syncTask = Task.Run(() => facts.AppendSync(new ThinkingLevelChangeEntry { ThinkingLevel = "high" }));
+        await Task.Delay(100);
+        Assert.False(syncTask.IsCompleted);   // 等追加门，不抢跑
+
+        store.Release();
+        var first = await firstTask.WaitAsync(TimeSpan.FromSeconds(5));
+        var sync = await syncTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(first.Id, sync.ParentId);
+
+        var third = await facts.AppendAsync(new MessageEntry
+        {
+            Message = new UserMessage { Content = MessageContent.From("third"), Timestamp = 3 },
+        }, CancellationToken.None);
+        Assert.Equal(sync.Id, third.ParentId);
+
+        var path = facts.Index.Path;
+        Assert.Equal(new[] { first.Id, sync.Id, third.Id }, path.Select(e => e.Id).ToArray());
+        await facts.FlushAsync(CancellationToken.None);
+    }
+
+    /// <summary>阻塞型 store：第一条 <c>UserMessage("first")</c> 的 <see cref="ISessionStore.AppendAsync"/> 卡在闸门上，
+    /// 其余写直接完成；记录所有落盘的 entry。</summary>
+    private sealed class BlockingFirstMessageStore : ISessionStore
+    {
+        private readonly object _gate = new object();
+        private readonly List<FileEntry> _entries = new List<FileEntry>();
+        private readonly TaskCompletionSource<bool> _entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<bool> _release = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal Task Entered => _entered.Task;
+
+        internal IReadOnlyList<FileEntry> Entries
+        {
+            get { lock (_gate) return _entries.ToArray(); }
+        }
+
+        internal void Release() => _release.TrySetResult(true);
+
+        public string? Location => "blocking-first.jsonl";
+
+        public bool Exists => true;
+
+        public async Task AppendAsync(FileEntry entry, CancellationToken ct)
+        {
+            if (entry is MessageEntry m && m.Message is UserMessage u
+                && EntrySerializer.ExtractText(u.Content) == "first")
+            {
+                _entered.TrySetResult(true);
+                await _release.Task.ConfigureAwait(false);
+            }
+
+            lock (_gate) _entries.Add(entry);
+        }
+
+        public Task<IReadOnlyList<FileEntry>> ReadAllAsync(CancellationToken ct)
+        {
+            lock (_gate) return Task.FromResult<IReadOnlyList<FileEntry>>(_entries.ToArray());
+        }
+
+        public Task FlushAsync(CancellationToken ct) => Task.CompletedTask;
+
+        public Task DeleteAsync(CancellationToken ct) => Task.CompletedTask;
+    }
+
     /// <summary>并发探针：包一层真实 store，记录同一时刻有几个 <see cref="ISessionStore.AppendAsync"/> 在飞。</summary>
     /// <remarks>本文件的私有嵌套类。先记并发、再故意让出 1ms（放慢写以放大交错窗口），最后转发给内层。</remarks>
     private sealed class ConcurrencyTrackingStore : ISessionStore

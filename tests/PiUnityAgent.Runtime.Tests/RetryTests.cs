@@ -58,6 +58,18 @@ public sealed class PiSettingsChannelTests
             Assert.Equal(30, loop.HealthPolicy.HeartbeatTimeout.TotalSeconds);
             Assert.Equal(3, loop.RetryPolicy.MaxAttempts);
         }
+
+        // Finding 9：init 属性被赋 null 时各项回落默认实例（不 NRE、不抛）。
+        var nullSettings = new PiSettings { HealthPolicy = null!, RetryPolicy = null! };
+        using (var loop = NewLoop(nullSettings))
+        {
+            Assert.NotNull(loop.HealthPolicy);
+            Assert.NotNull(loop.RetryPolicy);
+            Assert.Equal(new HealthPolicy().MaxConsecutiveFailures, loop.HealthPolicy.MaxConsecutiveFailures);
+            Assert.Equal(new HealthPolicy().HeartbeatTimeout, loop.HealthPolicy.HeartbeatTimeout);
+            Assert.Equal(new RetryPolicy().MaxAttempts, loop.RetryPolicy.MaxAttempts);
+            Assert.Equal(new RetryPolicy().BaseDelayMs, loop.RetryPolicy.BaseDelayMs);
+        }
     }
 
     private static AgentLoop NewLoop(PiSettings? settings = null)
@@ -123,6 +135,11 @@ public sealed class RetryControllerTests
         Assert.False(all.TryDecide(Faux.AssistantMessage("", StopReason.Error, "401 unauthorized"), 0, out _));
         Assert.False(all.TryDecide(Faux.AssistantMessage("ok"), 0, out _));
         Assert.False(new RetryController(new RetryPolicy { MaxAttempts = 0 }, true).TryDecide(rateLimited, 0, out _));
+
+        // Finding 8（spec §4.4.2 #6）：closing 时明确不排新重试。
+        var closingController = new RetryController(new RetryPolicy(), true);
+        Assert.False(closingController.TryDecide(rateLimited, 0, out _, closing: true));
+        Assert.True(closingController.TryDecide(rateLimited, 0, out _, closing: false));
     }
 
     [Fact]
@@ -715,12 +732,24 @@ public sealed class RetryLoopTests
         var seen = new List<AgentSessionEvent>();
         using var sub = events.Subscribe(seen.Add, kinds: null);
 
-        await Assert.ThrowsAsync<IOException>(() => loop.RunAsync(new UserTrigger("hi"), CancellationToken.None));
+        // Finding 3：flush 的 IOException 不再逃出 RunAsync——记成本次 run 的失败（RunResult.Failed、RunEnded{Failed}、Phase→Idle）。
+        var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
         events.Drain();
 
+        Assert.Equal(RunStatus.Failed, result.Status);
         Assert.Equal(2, faux.State.CallCount);
         Assert.True(store.Threw);
         Assert.Single(facts.Index.Path.OfType<ContextEditEntry>());   // 重试本体已走完（摘除已落盘）
+        Assert.Equal(AgentPhase.Idle, loop.State.Status.Phase);
+
+        // RunEnded 恰一次，携带 Failed。
+        var runEnded = Assert.Single(seen, e => e.Kind == AgentSessionEventKind.RunEnded);
+        Assert.Equal(RunStatus.Failed, Assert.IsType<RunResult>(runEnded.Payload).Status);
+
+        // 未写出的注入消息留在队列里并如实计数（不丢）。
+        Assert.Equal(1, loop.State.Status.PendingInjectedCount);
+        Assert.Equal(1, loop.State.Status.PendingMessageCount);
+        Assert.False(loop.State.Status.IsIdle);
 
         // flush 抛异常也不能把重试状态留在终态之后：IsRetrying / RetryAttempt / NextRetryAtTicks 已清
         Assert.False(loop.State.Status.IsRetrying);
@@ -732,6 +761,151 @@ public sealed class RetryLoopTests
         Assert.Equal(RetryKind.ModelRequest, ended.Kind);
         Assert.True(ended.Success);
         Assert.Null(ended.FinalError);
+    }
+
+    /// <summary>Finding 3 回归：run 收尾 flush 抛 IOException 时——无异常逃出 RunAsync、RunResult.Failed、Phase=Idle、
+    /// RunEnded 恰一次为 Failed、批中未写出的注入消息仍在 pending（计数如实）。</summary>
+    [Fact]
+    public async Task FlushPendingInjected_failure_marks_run_failed_phase_idle_and_preserves_pending_injection()
+    {
+        var store = new FailsOnCustomMessageStore();
+        var faux = new FauxProvider();
+        var recording = new RecordingModelPort(new FauxModelPort(faux));
+        AgentLoop? loopRef = null;
+        var tool = new InjectingTool("inject", async (_, _, _) =>
+        {
+            await loopRef!.InjectMessageAsync(new InjectedMessage("运行中注入", "yaolao.flush-fail"), CancellationToken.None)
+                .ConfigureAwait(false);
+            return new AgentToolResult { Content = new ContentBlock[] { new TextContent { Text = "tool-done" } } };
+        });
+        var (loop, _, events, facts) = TestLoop.Create(
+            store: store, models: recording, tools: new ITool[] { tool });
+        loopRef = loop;
+        faux.SetResponses(new[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage(
+                new ContentBlock[] { Faux.ToolCall("inject", new System.Text.Json.Nodes.JsonObject(), "c1") }, StopReason.ToolUse)),
+            Ok("done"),
+        });
+        var seen = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(seen.Add, kinds: null);
+
+        var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);   // 不抛
+        events.Drain();
+
+        Assert.Equal(RunStatus.Failed, result.Status);
+        Assert.True(store.Threw);
+        Assert.Equal(AgentPhase.Idle, loop.State.Status.Phase);
+        Assert.Equal(RunStatus.Failed, Assert.IsType<RunResult>(
+            Assert.Single(seen, e => e.Kind == AgentSessionEventKind.RunEnded).Payload).Status);
+
+        // 剩余消息没有被丢掉：仍在 _pendingInjected 里、计数如实、IsIdle 为假（等下一次边界 flush）。
+        Assert.Equal(1, loop.State.Status.PendingInjectedCount);
+        Assert.Equal(1, loop.State.Status.PendingMessageCount);
+        Assert.False(loop.State.Status.IsIdle);
+        Assert.DoesNotContain(facts.Index.Path.OfType<CustomMessageEntry>(), e => e.CustomType == "yaolao.flush-fail");
+        Assert.Contains(facts.Diagnostics, d => d.Message == "注入队列落盘失败：IOException");
+    }
+
+    /// <summary>Finding 3 回归：批中失败（第一条写成功、第二条抛）——成功的留下、未写的剩余放回队头且计数不变；
+    /// store 恢复后再 flush 能按原顺序补写，不丢消息。</summary>
+    [Fact]
+    public async Task FlushPendingInjected_mid_batch_failure_requeues_the_remaining_messages_in_order()
+    {
+        var store = new SelectiveCustomMessageStore("fail-msg");
+        var faux = new FauxProvider();
+        var recording = new RecordingModelPort(new FauxModelPort(faux));
+        AgentLoop? loopRef = null;
+        var tool = new InjectingTool("inject-two", async (_, _, _) =>
+        {
+            await loopRef!.InjectMessageAsync(new InjectedMessage("ok-msg", "yaolao.ok"), CancellationToken.None).ConfigureAwait(false);
+            await loopRef.InjectMessageAsync(new InjectedMessage("fail-msg", "yaolao.fail"), CancellationToken.None).ConfigureAwait(false);
+            return new AgentToolResult { Content = new ContentBlock[] { new TextContent { Text = "tool-done" } } };
+        });
+        var (loop, _, events, facts) = TestLoop.Create(
+            store: store, models: recording, tools: new ITool[] { tool });
+        loopRef = loop;
+        faux.SetResponses(new[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage(
+                new ContentBlock[] { Faux.ToolCall("inject-two", new System.Text.Json.Nodes.JsonObject(), "c1") }, StopReason.ToolUse)),
+            Ok("done"),
+        });
+
+        var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        Assert.Equal(RunStatus.Failed, result.Status);
+        Assert.Equal(AgentPhase.Idle, loop.State.Status.Phase);
+        Assert.Equal(1, loop.State.Status.PendingInjectedCount);   // 只剩没写出的第二条
+        Assert.Equal(1, loop.State.Status.PendingMessageCount);
+
+        // 第一条已落盘（不是整批丢），第二条不在分支上、也没被丢弃。
+        Assert.Contains(facts.Index.Path.OfType<CustomMessageEntry>(), e => e.CustomType == "yaolao.ok");
+        Assert.DoesNotContain(facts.Index.Path.OfType<CustomMessageEntry>(), e => e.CustomType == "yaolao.fail");
+
+        // store 恢复后再 flush：第二条按原顺序补写成功，计数归 0。
+        store.FailText = null;
+        await loop.FlushPendingInjectedAsync();
+        Assert.Equal(0, loop.State.Status.PendingInjectedCount);
+        Assert.Equal(0, loop.State.Status.PendingMessageCount);
+        var custom = facts.Index.Path.OfType<CustomMessageEntry>()
+            .Where(e => e.CustomType.StartsWith("yaolao.", StringComparison.Ordinal)).ToArray();
+        Assert.Equal(new[] { "yaolao.ok", "yaolao.fail" }, custom.Select(e => e.CustomType).ToArray());
+    }
+
+    /// <summary>Finding 5 回归（spec §4.4.2 #7）：摘除失败 assistant 后最后一条不是 User/ToolResult 时，
+    /// 在发 RetryScheduled / RetryStarted / 写 context_edit 之前就放弃重试，按 Failed 收尾（无孤立事件）。</summary>
+    [Fact]
+    public async Task Retry_precondition_is_checked_before_scheduling_events_or_writing_context_edit()
+    {
+        var (loop, faux, events, facts, _) = NewLoop(retryDelay: NoDelay);
+        faux.SetResponses(new[] { Error(RateLimited), Ok("never") });
+        var seen = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(seen.Add, kinds: null);
+
+        // InjectedTrigger 产 0 条消息：context 只剩 system + 失败 assistant；摘除后最后一条是 SystemMessage。
+        var result = await loop.RunAsync(new InjectedTrigger("empty"), CancellationToken.None);
+        events.Drain();
+
+        Assert.Equal(RunStatus.Failed, result.Status);
+        Assert.Equal(1, faux.State.CallCount);
+        Assert.DoesNotContain(seen, e => e.Kind == AgentSessionEventKind.RetryScheduled
+            || e.Kind == AgentSessionEventKind.RetryStarted
+            || e.Kind == AgentSessionEventKind.RetryEnded);
+        Assert.Empty(facts.Index.Path.OfType<ContextEditEntry>());
+        Assert.False(loop.State.Status.IsRetrying);
+        Assert.Equal(0, loop.State.Status.RetryAttempt);
+        Assert.Null(loop.State.Status.NextRetryAtTicks);
+    }
+
+    /// <summary>Finding 8 回归（spec §4.4.2 #6）：请求返回可重试错误时若会话已开始关闭（<c>_closing</c>），不排新重试。</summary>
+    [Fact]
+    public async Task Retry_is_not_scheduled_when_the_session_is_closing()
+    {
+        AgentLoop? loopRef = null;
+        var (loop, faux, events, facts, _) = NewLoop(retryDelay: NoDelay);
+        loopRef = loop;
+        faux.SetResponses(new[]
+        {
+            new FauxResponseStep.Factory((_, _, _, _) =>
+            {
+                loopRef!.BeginClosing();   // 请求返回前开始关闭：判定点必须看到 _closing
+                return Task.FromResult(Faux.AssistantMessage("", StopReason.Error, RateLimited));
+            }),
+            Ok("never"),
+        });
+        var seen = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(seen.Add, kinds: null);
+
+        var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        events.Drain();
+
+        Assert.Equal(RunStatus.Failed, result.Status);
+        Assert.Equal(1, faux.State.CallCount);
+        Assert.DoesNotContain(seen, e => e.Kind == AgentSessionEventKind.RetryScheduled
+            || e.Kind == AgentSessionEventKind.RetryStarted);
+        Assert.Empty(facts.Index.Path.OfType<ContextEditEntry>());
+        Assert.False(loop.State.Status.IsRetrying);
+        Assert.Equal(0, loop.State.Status.RetryAttempt);
     }
 
     private static async Task<AgentSession> NewSessionAsync(FauxProvider faux, PiSettings? settings)
@@ -772,6 +946,61 @@ file sealed class FailsOnCustomMessageStore : ISessionStore
     public Task FlushAsync(CancellationToken ct) => Task.CompletedTask;
 
     public Task DeleteAsync(CancellationToken ct) => Task.CompletedTask;
+}
+
+/// <summary>只对指定正文的 <see cref="CustomMessageEntry"/> 抛 <see cref="IOException"/> 的 store（批中失败回归用；可置 <see cref="FailText"/> 恢复）。</summary>
+file sealed class SelectiveCustomMessageStore : ISessionStore
+{
+    internal SelectiveCustomMessageStore(string failText) => FailText = failText;
+
+    /// <summary>要抛异常的正文；<c>null</c> = 恢复正常。</summary>
+    internal string? FailText { get; set; }
+
+    public string? Location => "selective-custom-message.jsonl";
+
+    public bool Exists => false;
+
+    public Task AppendAsync(FileEntry entry, CancellationToken ct)
+    {
+        if (entry is CustomMessageEntry custom
+            && FailText is not null
+            && EntrySerializer.ExtractText(custom.Content) == FailText)
+        {
+            throw new IOException("批中落盘失败（测试注入）");
+        }
+
+        return Task.CompletedTask;
+    }
+
+    public Task<IReadOnlyList<FileEntry>> ReadAllAsync(CancellationToken ct)
+        => Task.FromResult<IReadOnlyList<FileEntry>>(Array.Empty<FileEntry>());
+
+    public Task FlushAsync(CancellationToken ct) => Task.CompletedTask;
+
+    public Task DeleteAsync(CancellationToken ct) => Task.CompletedTask;
+}
+
+/// <summary>最小注入夹具工具：在工具执行期（run 持门）调用回调里的注入。</summary>
+file sealed class InjectingTool : ITool
+{
+    private readonly Func<ToolInvocation, IToolContext, CancellationToken, Task<AgentToolResult>> _execute;
+
+    internal InjectingTool(string name, Func<ToolInvocation, IToolContext, CancellationToken, Task<AgentToolResult>> execute)
+    {
+        Name = name;
+        _execute = execute;
+    }
+
+    public string Name { get; }
+    public string Description => string.Empty;
+    public System.Text.Json.Nodes.JsonObject Parameters { get; } = new System.Text.Json.Nodes.JsonObject { ["type"] = "object" };
+    public SideEffectKind SideEffect => SideEffectKind.Idempotent;
+    public PiUnityAgent.Core.Tools.ToolExecutionMode ExecutionMode => PiUnityAgent.Core.Tools.ToolExecutionMode.Sequential;
+
+    public System.Text.Json.Nodes.JsonNode? PrepareArguments(System.Text.Json.Nodes.JsonObject raw) => raw;
+
+    public Task<AgentToolResult> ExecuteAsync(ToolInvocation invocation, IToolContext ctx, CancellationToken ct)
+        => _execute(invocation, ctx, ct);
 }
 
 /// <summary>最小工具：记录被调了几次（重试发生在 tool_result 之后的场景用）。</summary>

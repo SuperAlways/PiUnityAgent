@@ -154,7 +154,8 @@ internal sealed class AgentLoop : IDisposable
     /// <param name="models">模型端口；<c>null</c> = 没有（P5.4 的生产路径，<c>RunAsync</c> 会抛）。</param>
     /// <param name="state">会话运行态；装配链在 <c>session</c> 步造好，与 <see cref="ToolRegistry"/> 共用同一份（P5.5 起）。</param>
     /// <param name="settings">Host 级配置（<see cref="PiSettings"/>，P5.8 起从 <c>SessionHost → AgentSessionFactory → 本 ctor</c> 下传）；
-    /// <c>null</c> = 取 <c>new PiSettings()</c> 的默认 <c>HealthPolicy</c> / <c>RetryPolicy</c>——既有直接构造的测试不必改。</param>
+    /// <c>null</c> = 取 <c>new PiSettings()</c> 的默认 <c>HealthPolicy</c> / <c>RetryPolicy</c>——既有直接构造的测试不必改。
+    /// <see cref="PiSettings.HealthPolicy"/> / <see cref="PiSettings.RetryPolicy"/> 为 <c>null</c> 时各自回落默认实例（不抛）。</param>
     /// <param name="retryDelay">退避延迟接缝（spec §4.4.4）：<c>null</c> → <see cref="Task.Delay(TimeSpan, CancellationToken)"/>；
     /// 测试注入立即完成或可阻塞的假实现（不传即默认，生产路径不经这里）。</param>
     /// <param name="cacheWarmDelay">预热定时器延迟接缝（spec §4.5）：<c>null</c> → <see cref="Task.Delay(TimeSpan, CancellationToken)"/>。</param>
@@ -190,9 +191,10 @@ internal sealed class AgentLoop : IDisposable
 
         // P5.8 配置通道：SessionHost 的 PiSettings 经工厂的可选参数落到这里；没传（直接构造 loop 的单测）
         // 取 new PiSettings() 的两项默认——与 PiSettings 的默认值只有一个真相。
+        // Finding 9：init 属性可被赋 null——两项各自回落默认实例（比构造当场炸更友好，也与「不传 = 默认」同口径）。
         var effectiveSettings = settings ?? new PiSettings();
-        _healthPolicy = effectiveSettings.HealthPolicy;
-        _retryPolicy = effectiveSettings.RetryPolicy;
+        _healthPolicy = effectiveSettings.HealthPolicy ?? new HealthPolicy();
+        _retryPolicy = effectiveSettings.RetryPolicy ?? new RetryPolicy();
 
         _facts = facts;
         _context = context;
@@ -331,6 +333,7 @@ internal sealed class AgentLoop : IDisposable
             finally
             {
                 _gate.Release();
+                SchedulePostGateDrain();   // 持门窗口里排队的注入 / 待起一轮不能滞留（Finding 2）
             }
         }
         else
@@ -362,6 +365,7 @@ internal sealed class AgentLoop : IDisposable
             finally
             {
                 _gate.Release();
+                SchedulePostGateDrain();
             }
         }
 
@@ -385,6 +389,7 @@ internal sealed class AgentLoop : IDisposable
             finally
             {
                 _gate.Release();
+                SchedulePostGateDrain();
             }
         }
 
@@ -541,16 +546,9 @@ internal sealed class AgentLoop : IDisposable
 
             if (held)
             {
-                // 注入排队（P5.8 spec §4.6 / §7.2-24）：门已释放 → 把压缩期间排队的注入按序落盘，再起待起一轮。
-                try
-                {
-                    await FlushPendingInjectedAsync().ConfigureAwait(false);
-                    PumpInjectedTurns();
-                }
-                finally
-                {
-                    SignalIdle();
-                }
+                // 注入排队（P5.8 spec §4.6 / §7.2-24 + Finding 2/3）：门已释放 → 把压缩期间排队的注入按序落盘，
+                // 再起待起一轮。flush 异常吞掉记诊断（不盖过压缩的原始异常、也不跳过 Pump），SignalIdle 必达。
+                await FinishGateReleaseAsync().ConfigureAwait(false);
             }
         }
 
@@ -799,16 +797,9 @@ internal sealed class AgentLoop : IDisposable
             _runDepth.Value = _runDepth.Value - 1;
             _gate.Release();
 
-            // 注入排队（P5.8 spec §4.6 / §7.2-24）：门已释放 → 把导航期间排队的注入按序落盘，再起待起一轮。
-            try
-            {
-                await FlushPendingInjectedAsync().ConfigureAwait(false);
-                PumpInjectedTurns();
-            }
-            finally
-            {
-                SignalIdle();
-            }
+            // 注入排队（P5.8 spec §4.6 / §7.2-24 + Finding 2/3）：门已释放 → 把导航期间排队的注入按序落盘，
+            // 再起待起一轮。flush 异常吞掉记诊断（不盖过导航的原始异常、也不跳过 Pump），SignalIdle 必达。
+            await FinishGateReleaseAsync().ConfigureAwait(false);
         }
     }
 
@@ -857,10 +848,12 @@ internal sealed class AgentLoop : IDisposable
         finally
         {
             _gate.Release();
-        }
 
-        // 裁决落盘后 UnresolvedQuarantineCount 归 0（IsIdle 可能变 true）：叫醒空闲等待者重查五项。
-        SignalIdle();
+            // Finding 2：裁决（Retry 重放可能很久）期间排队的注入必须在放门后落盘并起待起一轮，
+            // 否则 PendingInjectedCount 滞留 → IsIdle 恒 false / WaitForIdleAsync 挂起；
+            // FinishGateReleaseAsync 同时负责 SignalIdle（UnresolvedQuarantineCount 归 0 后叫醒等待者）。
+            await FinishGateReleaseAsync().ConfigureAwait(false);
+        }
     }
 
     // ═══════════════════════════════════════════════════════════════════
@@ -927,14 +920,18 @@ internal sealed class AgentLoop : IDisposable
         }
 
         // 忙时普通消息（含 TriggerTurn）：进内存队列（保序），flush 时按序落盘并收集 TriggerTurn 标记。
-        int pendingCount;
+        // Finding 2b：队列与 State.PendingInjectedCount 在同一把 _injectedGate 里一起改（锁序 _injectedGate → SessionState._gate）——
+        // 在锁外写计数会被并发的 flush 写 0 覆盖后又写回 1（队列已空、计数非 0 → IsIdle 永假）。
         lock (_injectedGate)
         {
             _pendingInjected.Add(msg);
-            pendingCount = _pendingInjected.Count;
+            State.SetPendingInjectedCount(_pendingInjected.Count);
         }
 
-        State.SetPendingInjectedCount(pendingCount);
+        // Finding 2 边界竞态：判定 busy 时门还被占着，但入队前门已经放了 —— 此刻没人会替我们做边界 flush。
+        // 自己抢一次空闲门把队列落盘并起待起一轮（抢不到说明别的操作正持门，它会走自己的边界收尾）。
+        if (_gate.CurrentCount > 0)
+            await DrainPendingInjectedIfGateFreeAsync().ConfigureAwait(false);
     }
 
     /// <summary>装配完成（工厂构造 <c>AgentSession</c> 之后的最后一句）：此后空闲 <c>TriggerTurn</c> 立即后台起一轮，并放行装配期攒下的标记。</summary>
@@ -956,20 +953,28 @@ internal sealed class AgentLoop : IDisposable
         List<InjectedMessage> batch;
         lock (_injectedGate)
         {
-            if (_pendingInjected.Count == 0) return;
+            if (_pendingInjected.Count == 0)
+            {
+                // Finding 2b：空队列也把计数写回 0（与队列同锁），不留陈旧计数。
+                State.SetPendingInjectedCount(0);
+                return;
+            }
+
             batch = new List<InjectedMessage>(_pendingInjected);
             _pendingInjected.Clear();
         }
 
         var facts = _facts;
         var dispatcher = _dispatcher;
+        var written = 0;
 
         try
         {
             if (facts is not null && dispatcher is not null)
             {
-                foreach (var msg in batch)
+                for (; written < batch.Count; written++)
                 {
+                    var msg = batch[written];
                     await ExtensionRegistry.AppendInjectedMessageAsync(facts, dispatcher, msg).ConfigureAwait(false);
                     if (msg.TriggerTurn)
                     {
@@ -977,14 +982,113 @@ internal sealed class AgentLoop : IDisposable
                     }
                 }
             }
+            else
+            {
+                // Dispose 之后没有落盘对象：与拆件丢弃口径一致，不重排回队列。
+                written = batch.Count;
+            }
+        }
+        catch
+        {
+            // Finding 3：批中失败不能丢未写的剩余消息——按原顺序放回队头（排在并发新入队的消息之前），计数如实。
+            var remaining = batch.Count - written;
+            if (remaining > 0)
+            {
+                lock (_injectedGate)
+                {
+                    _pendingInjected.InsertRange(0, batch.GetRange(written, remaining));
+                }
+            }
+
+            throw;
         }
         finally
         {
-            int remaining;
-            lock (_injectedGate) remaining = _pendingInjected.Count;
-            State.SetPendingInjectedCount(remaining);
+            lock (_injectedGate)
+            {
+                State.SetPendingInjectedCount(_pendingInjected.Count);
+            }
             SignalIdle();
         }
+    }
+
+    /// <summary>落盘排队注入但吞异常记诊断（不进 <c>RunResult</c> 的收尾路径用）：<c>true</c> = 本次 flush 未抛。</summary>
+    internal async Task<bool> FlushPendingInjectedQuietAsync()
+    {
+        try
+        {
+            await FlushPendingInjectedAsync().ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            // 诊断不带正文（23 附六）：只留异常类型。失败时未写出的消息已由 Flush 放回队头。
+            _facts?.ReportDiagnostic("注入队列落盘失败：" + ex.GetType().Name);
+            return false;
+        }
+    }
+
+    /// <summary>放门之后的统一收尾（Finding 2/3）：落盘排队注入（吞异常记诊断）→ 起待起一轮 → 叫醒空闲等待者。<b>不抛</b>。</summary>
+    private async Task FinishGateReleaseAsync()
+    {
+        try
+        {
+            await FlushPendingInjectedQuietAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _facts?.ReportDiagnostic("注入队列收尾失败：" + ex.GetType().Name);
+        }
+        finally
+        {
+            PumpInjectedTurns();
+            SignalIdle();
+        }
+    }
+
+    /// <summary>若会话门此刻空闲，抓门把排队注入落盘并起待起一轮（Finding 2 的竞态兜底）；门被占则交给持门操作的边界收尾。</summary>
+    private async Task DrainPendingInjectedIfGateFreeAsync()
+    {
+        if (!_gate.Wait(0)) return;
+
+        try
+        {
+            while (true)
+            {
+                bool any;
+                lock (_injectedGate) any = _pendingInjected.Count > 0;
+                if (!any) break;
+                if (!await FlushPendingInjectedQuietAsync().ConfigureAwait(false)) break;
+            }
+        }
+        finally
+        {
+            _gate.Release();
+            PumpInjectedTurns();
+            SignalIdle();
+        }
+    }
+
+    /// <summary>同步持门操作（<c>SetModel</c> / <c>SetThinkingLevel</c> / <c>SetGenerationParams</c> / <c>SetAutoCompactionEnabled</c>）放门后的异步收尾调度。</summary>
+    /// <remarks>这些方法没有 await 可用：若持门窗口里恰好有注入入队 / 待起一轮标记，放门后丢一个后台 drain——
+    /// 门已被下一个操作占走时它 <c>Wait(0)</c> 失败直接返回，由那个操作自己的边界收尾（不会在 run 中途 flush）。</remarks>
+    private void SchedulePostGateDrain()
+    {
+        bool needed;
+        lock (_injectedGate) needed = _pendingInjected.Count > 0 || _pendingTriggerTurns.Count > 0;
+        if (!needed) return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await DrainPendingInjectedIfGateFreeAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _facts?.ReportDiagnostic("注入队列收尾失败：" + ex.GetType().Name);
+            }
+        });
     }
 
     /// <summary>放门之后的统一时机：取走「待起一轮」标记，每个 customType 后台起一轮（spec §4.6 / §7.2-24）。</summary>
@@ -1060,6 +1164,7 @@ internal sealed class AgentLoop : IDisposable
             finally
             {
                 _gate.Release();
+                SchedulePostGateDrain();
             }
         }
 
@@ -1962,7 +2067,14 @@ internal sealed class AgentLoop : IDisposable
                         break;
                     }
 
-                    if (!_retry.TryDecide(lastAssistant, retryCount, out _)) break;
+                    // Finding 8（spec §4.4.2 #6）：正在关闭 / 本次 run 已被 AbortAsync 取消 → 不排新重试。
+                    if (_closing || runToken.IsCancellationRequested) break;
+                    if (!_retry.TryDecide(lastAssistant, retryCount, out _, closing: _closing)) break;
+
+                    // Finding 5（spec §4.4.2 #7）：硬前提——摘除失败 assistant 后最后一条必须是 UserMessage 或
+                    // ToolResultMessage（Core.AgentLoop.Continue 的校验）。在发 RetryScheduled / RetryStarted /
+                    // context_edit 之前查：不满足就按 Failed 收尾，不留孤立事件或多余 context_edit。
+                    if (!CanContinueWithoutLastAssistant(context.Messages, lastAssistant)) break;
 
                     retryCount++;   // 语义：本次要排定的第几次重试（进入判定前 = 已完成的重试次数）
                     var delayMs = _retry.DelayMs(retryCount);
@@ -2059,8 +2171,8 @@ internal sealed class AgentLoop : IDisposable
                         messages.RemoveAt(messages.Count - 1);
 
                     // Continue 的硬前提（Core.AgentLoop.ValidateContinueContext）：最后一条须是 user / toolResult。
-                    if (messages.Count == 0
-                        || !(messages[messages.Count - 1] is UserMessage || messages[messages.Count - 1] is ToolResultMessage))
+                    // 判定点已前置检查过（Finding 5）；这里保留防御性复核，真不满足也不静默继续。
+                    if (!IsUserOrToolResult(messages.Count > 0 ? messages[messages.Count - 1] : null))
                     {
                         EndRetry(false, lastAssistant.ErrorMessage);
                         break;
@@ -2112,7 +2224,17 @@ internal sealed class AgentLoop : IDisposable
                 // 注入排队落盘（P5.8 spec §4.6 / §7.2-24）：Core 循环返回（本轮所有 tool_result 都已落盘）之后、
                 // ⑧ 收尾 / RunEnded 之前，把忙时排队的 custom_message 按入队顺序写出——保序：绝不会出现
                 // assistant(toolCalls) → custom_message → tool_result 的非法序列。
-                await FlushPendingInjectedAsync().ConfigureAwait(false);
+                // Finding 3：flush 抛异常不能逃出 RunAsync（否则 Phase 卡在非 Idle、不发 RunEnded）：
+                // 记成本次 run 的失败原因 → ⑧ 照常发 RunEnded{Failed} 并回 Idle；未写出的注入已由 Flush 放回队头。
+                try
+                {
+                    await FlushPendingInjectedAsync().ConfigureAwait(false);
+                }
+                catch (Exception flushError)
+                {
+                    failure ??= flushError;
+                    status = RunStatus.Failed;
+                }
 
                 // ⑧ 收尾：清队列（23 附四：run 结束必须清空——要么消费、要么报告）→ 算 RunResult（§4.6.1 的三档）
                 //    → 发 RunEnded → Phase→Idle → 同步丢弃计数。
@@ -2159,8 +2281,7 @@ internal sealed class AgentLoop : IDisposable
                         _warmer?.Invalidate("conversation context changed");
                 }
 
-                // 缓存预热收尾（P5.8 spec §4.5）：run 真正落定（⑧ 收尾、自动压缩之后）按当前档位决定停或转 idle。
-                _warmer?.OnAgentSettled();
+                // 缓存预热收尾（P5.8 spec §4.5）移至下方 finally：即使 ⑧ 中途抛 / TryAutoCompactAsync 抛也必达（Finding 7，幂等）。
 
                 // ⑨ 返回（PendingAtEnd 已在 ⑧ 从 Clear 的返回值算出）。
                 return result;
@@ -2169,6 +2290,16 @@ internal sealed class AgentLoop : IDisposable
             {
                 // 收尾兜底刷新写保护计数（幂等）：即使 ④–⑧ 中途抛，计数也不停在旧值（在 SignalIdle 之前，等者醒来看到新值）。
                 RefreshWriteCounts();
+
+                // Finding 7：预热收尾必须在 finally——⑧ 中途 / 自动压缩抛异常时也要按档位 settle（幂等：run 为 null 即 no-op）。
+                try
+                {
+                    _warmer?.OnAgentSettled();
+                }
+                catch (Exception ex)
+                {
+                    _facts?.ReportDiagnostic("预热收尾失败：" + ex.GetType().Name);
+                }
 
                 // ③ 的收尾：摘 _activeRun → Dispose CTS → 完成收口信号 → 叫醒空闲等待者。
                 // 放在放门之前：AbortAsync 的"等一次收口"等到这里为止，此时 run 的状态与事件都已收完。
@@ -2179,6 +2310,10 @@ internal sealed class AgentLoop : IDisposable
         {
             // 停心跳泵（spec §4.8.1）：放门之前取消并等它收尾——不留下未观察的后台任务，也不让放门后的静默期被旧泵写心跳。
             await StopHeartbeatAsync(heartbeatCts, heartbeatTask).ConfigureAwait(false);
+
+            // Finding 2/3：放门之前再兜一次注入队列（自动压缩 / 心跳停泵 / 异常路径期间排队的注入都在这里落盘；
+            // 落盘失败吞掉记诊断，未写出的消息已放回队头，不逃出 RunCoreAsync）。
+            await FlushPendingInjectedQuietAsync().ConfigureAwait(false);
 
             // 嵌套深度出栈（spec §4.13）：与入口的 +1 配对，放在放门之前/之后都不影响（AsyncLocal 只沿本执行流）。
             _runDepth.Value = _runDepth.Value - 1;
@@ -2468,7 +2603,13 @@ internal sealed class AgentLoop : IDisposable
 
         // ②′ 等门排空：带超时（② 超时了 run 还活着、门还在它手里，这里无超时就是死锁）。
         var acquired = await _gate.WaitAsync(_healthPolicy.AbortTimeout).ConfigureAwait(false);
-        if (acquired) _gate.Release();
+        if (acquired)
+        {
+            _gate.Release();
+
+            // Finding 2/3：关闭前把仍在排队的注入落盘（吞异常记诊断；closing 下 Pump 不再起新 run）。
+            await FinishGateReleaseAsync().ConfigureAwait(false);
+        }
     }
 
     /// <summary>当前异步流是否持有会话门（<c>_runDepth &gt; 0</c>）：run / 压缩 / 导航 / 注册事务内为 true（D-353）。</summary>
@@ -2524,6 +2665,30 @@ internal sealed class AgentLoop : IDisposable
         return new GateLease(_gate);
     }
 
+    /// <summary>占空闲租约跑一段异步操作，放门之后统一 flush 待落盘注入 + 起待起一轮 + 叫醒等待者（Finding 2）。</summary>
+    /// <param name="action">持门期间要跑的事（<c>ReloadAsync</c> 等）。</param>
+    /// <remarks>
+    /// <para><see cref="RequireIdleLease"/> 的调用方必须走这里（或自己保证放门后的收尾），否则操作期间排队的注入
+    /// 永远滞留在 <c>_pendingInjected</c>：<c>PendingInjectedCount</c> 非 0 → <c>IsIdle</c> 恒 false / <c>WaitForIdleAsync</c> 挂起。</para>
+    /// <para>收尾在 <c>finally</c>：<paramref name="action"/> 抛异常也照常放门、flush（吞异常记诊断）并 Pump；原异常原样上抛。</para>
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">会话正在关闭；或当前不空闲（来自 <see cref="RequireIdleLease"/>）。</exception>
+    internal async Task RunWithIdleLeaseAsync(Func<Task> action)
+    {
+        if (action is null) throw new ArgumentNullException(nameof(action));
+
+        var lease = RequireIdleLease();
+        try
+        {
+            await action().ConfigureAwait(false);
+        }
+        finally
+        {
+            lease.Dispose();
+            await FinishGateReleaseAsync().ConfigureAwait(false);
+        }
+    }
+
     /// <summary>取当前未完成的空闲信号；已是完成态（上一轮 idle 发过的）就换一颗新的。</summary>
     /// <remarks>多个等待者并发时 CAS 只换一次——输家重读，大家拿到同一颗未完成的信号。
     /// 只在 <see cref="_idle"/> 上做 CAS/Volatile：写者是 loop 线程与等待者，读侧任意线程。</remarks>
@@ -2575,6 +2740,17 @@ internal sealed class AgentLoop : IDisposable
             return await task.ConfigureAwait(false);
         }
     }
+
+    /// <summary>摘除末尾失败 assistant 之后，最后一条是否仍是 <see cref="UserMessage"/> 或 <see cref="ToolResultMessage"/>（spec §4.4.2 #7 / Finding 5）。</summary>
+    private static bool CanContinueWithoutLastAssistant(IReadOnlyList<Message> messages, AssistantMessage? lastAssistant)
+    {
+        var count = messages.Count;
+        if (count > 0 && ReferenceEquals(messages[count - 1], lastAssistant)) count--;
+        return IsUserOrToolResult(count > 0 ? messages[count - 1] : null);
+    }
+
+    private static bool IsUserOrToolResult(Message? message)
+        => message is UserMessage || message is ToolResultMessage;
 
     /// <summary>最后一条 assistant 的正文（<c>TextContent</c> 拼接）；没有 assistant → <c>null</c>（§4.6.1）。</summary>
     /// <remarks>内容为空块时返回空串而不是 <c>null</c>：那是"模型回了但没说话"，与"没有回答"是两种局面。</remarks>
@@ -2644,12 +2820,13 @@ internal sealed class AgentLoop : IDisposable
         var retryAbort = Interlocked.Exchange(ref _retryAbort, null);
         retryAbort?.Dispose();
 
-        // 注入（P5.8 spec §4.6）：关闸后不再起步；排队中的注入随拆件一起丢弃（已无落盘对象）。
+        // 注入（P5.8 spec §4.6）：关闸后不再起步；排队中的注入随拆件一起丢弃（已无落盘对象），计数归 0。
         _opened = false;
         lock (_injectedGate)
         {
             _pendingInjected.Clear();
             _pendingTriggerTurns.Clear();
+            State.SetPendingInjectedCount(0);
         }
     }
 

@@ -577,6 +577,86 @@ public sealed class DiagnosticsTests
             await host.DisposeAsync();
         }
     }
+
+    /// <summary>Finding 4 回归：空闲会话的 <c>DisposeAsync</c> 全程同步完成——订阅者必须在
+    /// <c>DisposeAsync</c> 返回前收到 <c>SessionClosing{ModRequested}</c>（不能等宿主下一次 Drain，
+    /// 第 ④ 步的 <c>Dispose</c> 会把它作废掉）。</summary>
+    [Fact]
+    public async Task DisposeAsync_synchronously_delivers_SessionClosing_to_subscribers_on_an_idle_session()
+    {
+        var session = await NewSessionAsync();   // 无 store / 无在飞 run：DisposeAsync 同步完成
+
+        var seen = new List<AgentSessionEvent>();
+        var callerThread = Thread.CurrentThread.ManagedThreadId;
+        var callbackThread = -1;
+        using var sub = session.Subscribe(events =>
+        {
+            callbackThread = Thread.CurrentThread.ManagedThreadId;
+            seen.Add(events);
+        }, new[] { AgentSessionEventKind.SessionClosing });
+
+        var disposing = ((IAsyncDisposable)session).DisposeAsync();
+        Assert.True(disposing.IsCompletedSuccessfully);   // 空闲会话：同步完成（正是旧实现漏送的场景）
+        await disposing;
+
+        var payload = Assert.IsType<SessionClosingPayload>(Assert.Single(seen).Payload);
+        Assert.Equal(SessionCloseReason.ModRequested, payload.Reason);
+        Assert.Equal(callerThread, callbackThread);       // 在调用方线程的 DrainAll 上送达
+
+        // Dispose 仍是终态：之后 Subscribe 抛 ODE、Drain 恒 0。
+        Assert.Throws<ObjectDisposedException>(() => session.Subscribe(_ => { }, null));
+        Assert.Equal(0, session.Dispatcher.Drain(64));
+    }
+
+    /// <summary>Finding 4 回归：容器关闭路径（<c>SetWorldAsync</c> / <c>CloseAllAsync</c> / <c>DisposeAsync</c> / <c>DeleteAsync</c>）
+    /// 不依赖宿主手动 Drain 也能把带正确原因的 <c>SessionClosing</c> 送到活着的订阅者。</summary>
+    [Fact]
+    public async Task SessionHost_close_paths_deliver_SessionClosing_without_manual_drain()
+    {
+        static async Task<(SessionHost Host, AgentSession Session, List<AgentSessionEvent> Seen)> OpenAsync(MemoryFileStore files, string key)
+        {
+            var host = new TestHost(files);
+            var sessionHost = new SessionHost(host, new PiSettings(), "w1", null, TestModelRuntime.ForFaux(new FauxProvider(), host));
+            var store = new JsonlSessionStore(files, "World_w1/sessions/" + key + ".jsonl");
+            var session = (AgentSession)await sessionHost.GetOrCreateSessionAsync(key, Options(key: key, store: store), CancellationToken.None);
+            var seen = new List<AgentSessionEvent>();
+            _ = session.Subscribe(seen.Add, new[] { AgentSessionEventKind.SessionClosing });
+            return (sessionHost, session, seen);
+        }
+
+        // SetWorldAsync → WorldChanged（旧会话关闭时同步送达，无需宿主 Drain）。
+        {
+            var (host, session, seen) = await OpenAsync(new MemoryFileStore(), "world");
+            await host.SetWorldAsync("w2", CancellationToken.None);
+            Assert.Equal(SessionCloseReason.WorldChanged, Assert.IsType<SessionClosingPayload>(Assert.Single(seen).Payload).Reason);
+            Assert.Equal(0, session.Dispatcher.Drain(64));
+            await host.DisposeAsync();
+        }
+
+        // CloseAllAsync → Shutdown。
+        {
+            var (host, session, seen) = await OpenAsync(new MemoryFileStore(), "closeall");
+            await host.CloseAllAsync(CancellationToken.None);
+            Assert.Equal(SessionCloseReason.Shutdown, Assert.IsType<SessionClosingPayload>(Assert.Single(seen).Payload).Reason);
+            Assert.Equal(0, session.Dispatcher.Drain(64));
+            await host.DisposeAsync();
+        }
+
+        // host DisposeAsync → Shutdown。
+        {
+            var (host, _, seen) = await OpenAsync(new MemoryFileStore(), "hostdispose");
+            await host.DisposeAsync();
+            Assert.Equal(SessionCloseReason.Shutdown, Assert.IsType<SessionClosingPayload>(Assert.Single(seen).Payload).Reason);
+        }
+
+        // DeleteAsync → ModRequested（走 DisposeAsync 内部默认）。
+        {
+            var (host, _, seen) = await OpenAsync(new MemoryFileStore(), "delete");
+            Assert.True(await host.DeleteAsync("delete", CancellationToken.None));
+            Assert.Equal(SessionCloseReason.ModRequested, Assert.IsType<SessionClosingPayload>(Assert.Single(seen).Payload).Reason);
+            await host.DisposeAsync();
+        }
+    }
 }
 
 /// <summary>诊断测试用最小工具：执行成功返回 <c>"ok"</c>。</summary>

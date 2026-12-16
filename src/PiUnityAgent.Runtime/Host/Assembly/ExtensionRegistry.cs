@@ -193,9 +193,10 @@ internal sealed class ExtensionRegistry : IDisposable
                     {
                         try
                         {
-                            // 注入排队（P5.8 spec §4.6）：注册期间（持门）排队的 custom_message 在释放注册租约（放门）前
-                            // 按序落盘，避免永远滞留在 _pendingInjected 里（否则 PendingMessageCount 非 0、IsIdle 恒假）。
-                            await _loop.FlushPendingInjectedAsync().ConfigureAwait(false);
+                            // 注入排队（P5.8 spec §4.6 + Finding 3）：注册期间（持门）排队的 custom_message 在释放注册租约
+                            // （放门）前按序落盘，避免永远滞留在 _pendingInjected 里（否则 PendingMessageCount 非 0、IsIdle 恒假）。
+                            // flush 失败吞掉记诊断：不盖过 InitializeAsync 的原始异常，也不阻断租约释放 / 放门后的 Pump。
+                            await _loop.FlushPendingInjectedQuietAsync().ConfigureAwait(false);
                         }
                         finally
                         {
@@ -842,7 +843,8 @@ internal sealed class ExtensionRegistry : IDisposable
         {
             CustomType = msg.CustomType,
             Display = msg.Display,
-            Summarizable = msg.Summarizable,
+            // Finding 6：与写入 entry 的短路口径一致——ExcludeFromContext 时 Summarizable 无意义（写 false）。
+            Summarizable = msg.ExcludeFromContext ? false : msg.Summarizable,
             TriggerTurn = msg.TriggerTurn,
         });
 
@@ -883,20 +885,23 @@ internal sealed class ExtensionRegistry : IDisposable
         if ((scope & ~ReloadScope.All) != 0)
             throw new ArgumentOutOfRangeException(nameof(scope), scope, "未知的 ReloadScope 位");
 
-        using var lease = _loop.RequireIdleLease();
-
-        if ((scope & ReloadScope.Settings) != 0)
-            _facts.ReportDiagnostic("ReloadAsync(Settings)：设置由宿主构造注入，本阶段不重读磁盘");
-
-        if ((scope & ReloadScope.Templates) != 0)
-            _facts.ReportDiagnostic("ReloadAsync(Templates)：本阶段没有系统提示词模板的磁盘来源");
-
-        if ((scope & ReloadScope.Resources) != 0)
+        // 占空闲租约跑完重载，放门之后统一收尾（Finding 2/3）：重载期间排队的注入必须 flush + 起待起一轮，
+        // 否则 PendingInjectedCount 滞留 → IsIdle 恒 false / WaitForIdleAsync 挂起。flush 异常吞掉记诊断。
+        await _loop.RunWithIdleLeaseAsync(async () =>
         {
-            _context.InvalidateCatalog();
-            var catalog = await _context.GetCatalogAsync(ct).ConfigureAwait(false);
-            _state.SetResourceErrorCount(catalog.Diagnostics.Count(d => d.Severity != DiagnosticSeverity.Info));
-        }
+            if ((scope & ReloadScope.Settings) != 0)
+                _facts.ReportDiagnostic("ReloadAsync(Settings)：设置由宿主构造注入，本阶段不重读磁盘");
+
+            if ((scope & ReloadScope.Templates) != 0)
+                _facts.ReportDiagnostic("ReloadAsync(Templates)：本阶段没有系统提示词模板的磁盘来源");
+
+            if ((scope & ReloadScope.Resources) != 0)
+            {
+                _context.InvalidateCatalog();
+                var catalog = await _context.GetCatalogAsync(ct).ConfigureAwait(false);
+                _state.SetResourceErrorCount(catalog.Diagnostics.Count(d => d.Severity != DiagnosticSeverity.Info));
+            }
+        }).ConfigureAwait(false);
     }
 
     /// <summary>构造给 <see cref="ContextAssembler"/> 的目录贡献（锁内拷快照，锁外拼装）。</summary>

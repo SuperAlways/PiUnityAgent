@@ -82,21 +82,23 @@ internal sealed class RetryController
         return RetryableError.ServerError;
     }
 
-    /// <summary>本次失败该不该重试，并给出分类（spec §4.4.2 的条件 2/3/4/5）。</summary>
+    /// <summary>本次失败该不该重试，并给出分类（spec §4.4.2 的条件 2/3/4/5/6）。</summary>
     /// <param name="message">刚返回的助手消息。</param>
     /// <param name="retriesDone">已经做过的重试次数（不含首次；0 = 还没重试过）。</param>
     /// <param name="category">分类结果（未通过时为兜底值，调用方不应使用）。</param>
+    /// <param name="closing"><c>true</c> = 会话正在关闭（spec §4.4.2 #6：<c>!_closing</c> 才可重试；Finding 8）。</param>
     /// <returns><c>true</c> = 排一次重试。</returns>
     /// <remarks>
-    /// 四条全部成立才返回 <c>true</c>：① <see cref="AiRetry.IsRetryableAssistantError"/> 放行（含 <c>StopReason.Error</c> 与非空错误文本）；
+    /// 五条全部成立才返回 <c>true</c>：① <see cref="AiRetry.IsRetryableAssistantError"/> 放行（含 <c>StopReason.Error</c> 与非空错误文本）；
     /// ② <see cref="Enabled"/>；③ <paramref name="retriesDone"/> 小于允许的重试次数上限 <c>MaxAttempts - 1</c>（<c>MaxAttempts</c> 含首次）；
-    /// ④ <see cref="Classify"/> 的结果在 <see cref="RetryPolicy.RetryOn"/> 里。
+    /// ④ <see cref="Classify"/> 的结果在 <see cref="RetryPolicy.RetryOn"/> 里；⑤ <paramref name="closing"/> 为 <c>false</c>。
     /// </remarks>
-    internal bool TryDecide(AssistantMessage message, int retriesDone, out RetryableError category)
+    internal bool TryDecide(AssistantMessage message, int retriesDone, out RetryableError category, bool closing = false)
     {
         category = RetryableError.ServerError;
         if (message is null) return false;
         if (!Enabled) return false;
+        if (closing) return false;
         if (!AiRetry.IsRetryableAssistantError(message)) return false;
         if (retriesDone >= Math.Max(0, _policy.MaxAttempts - 1)) return false;
 

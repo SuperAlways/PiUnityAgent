@@ -539,7 +539,20 @@ public sealed class AgentSession : IAgentSession
 
         // 第 ④ 步：作废订阅（spec §4.6）。此后 Drain 恒 0、Subscribe 抛、Publish 静默丢弃。
         // 位置必须在五件之前：extensions 拆卸时可能发事件，那时订阅已死，事件只是丢弃而不是「入队后永不投递」。
-        // 不包 DisposeQuietly、不进 failure 链——它不抛（EventDispatcher.Dispose 里只有一次 lock 与数组遍历）。
+        // Finding 4：空闲会话的 DisposeAsync 全程没有 await 点（Quiesce / Flush 同步完成），宿主主线程的 Drain
+        // 永远轮不到——第 ① 步入队的 SessionClosing 会被紧接着的 Dispose 作废、订阅者永远收不到。所以作废之前
+        // 先把已入队的事件同步送达还活着的订阅者（有界：只送此刻队列里的，回调里新 Publish 的留给 Dispose 丢弃）。
+        // DrainAll 回调在锁外执行，回调里退订 / Publish / 再 DisposeAsync 都不会死锁；Dispose 仍是终态。
+        try
+        {
+            _dispatcher.DrainAll();
+        }
+        catch (Exception ex)
+        {
+            // 订阅者异常已在 Drain 内吞并计数；这里只兜底，不让收尾事件分发挡住后续拆件。
+            failure ??= ex;
+        }
+
         _dispatcher.Dispose();
 
         // 第 ⑤ 步：1 extensions（挂着 facts / context / tools）→ 2 loop（挂着它们 + host）→ 3 tools → 4 context → 5 facts。

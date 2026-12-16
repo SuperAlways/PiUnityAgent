@@ -1104,6 +1104,79 @@ public sealed class CacheWarmingTests
         Assert.True(token.IsCancellationRequested);            // Dispose → warmer.Cancel → 定时器 CTS 取消
     }
 
+    /// <summary>Finding 7 回归：定时器任务里 <c>FireAsync</c> 抛异常必须有兜底（记诊断、停成 warm request failed），
+    /// 不能变成未观察异常 / 卡在 Scheduled-Refreshing。</summary>
+    [Fact]
+    public async Task Timer_fire_exception_is_caught_reported_and_stops_the_run()
+    {
+        var nowCalls = 0;
+        using var unit = new WarmUnit(CacheWarmingMode.Streaming, nowTicks: () =>
+        {
+            // 调用序：OnRequestCompleted 取一次 now、ScheduleLocked 取一次 next、FireAsync 取 now 时抛。
+            if (Interlocked.Increment(ref nowCalls) >= 3) throw new InvalidOperationException("clock boom");
+            return 0;
+        });
+
+        unit.Warmer.OnRequestCompleted(unit.Model, ShortTranscript(), Op());
+        await WaitUntilAsync(() => unit.Delay.PendingCount == 1, "timer scheduled");
+        unit.Delay.CompleteNext();
+
+        await WaitUntilAsync(
+            () => unit.Facts.Diagnostics.Any(d => d.Message == "缓存预热定时器失败：InvalidOperationException"),
+            "timer failure diagnostic");
+        await WaitUntilAsync(
+            () => unit.Warmer.CurrentStatus!.State == CacheWarmingState.Inactive,
+            "stopped after timer failure");
+
+        Assert.Equal("warm request failed", unit.Warmer.CurrentStatus!.Reason);
+        Assert.Equal(0, unit.Faux.State.CallCount);
+    }
+
+    /// <summary>Finding 7 回归：<c>OnAgentSettled</c> 在 finally 里——run ⑧ 的自动压缩抛异常时也要按档位 settle
+    /// （否则 Streaming 档的排定停在 Scheduled）。</summary>
+    [Fact]
+    public async Task OnAgentSettled_runs_in_finally_when_auto_compaction_throws()
+    {
+        var faux = new FauxProvider();
+        var model = WarmModel(faux) with { ContextWindow = 100 };
+        var port = new FixedModelPort(faux, model);
+        var delay = new ManualCacheDelay();
+        var (loop, _, _, _) = TestLoop.Create(
+            systemPrompt: "",
+            models: port,
+            model: new ModelOptions { CacheWarming = CacheWarmingMode.Streaming },
+            cacheWarmDelay: delay.Delay,
+            cacheWarmNowTicks: new FakeCacheClock().Now);
+        try
+        {
+            loop.Compactor.SetStrategy(new ThrowingPlanStrategy());
+            Assert.True(loop.SetAutoCompactionEnabled(true));
+
+            faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("abcde")) });
+            // 350 字符 prompt + 小窗口 100 → ⑧ 时 ContextPercent ≥ 85 触发自动压缩；Plan 抛异常从 RunAsync 逃出。
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => loop.RunAsync(new UserTrigger(new string('a', 350)), CancellationToken.None));
+            Assert.Equal("plan boom", ex.Message);
+
+            // 异常路径下 OnAgentSettled 仍被执行：Streaming 档 → Inactive / "agent run settled"。
+            var status = Assert.IsType<CacheWarmingStatus>(loop.State.Status.CacheWarming);
+            Assert.Equal(CacheWarmingState.Inactive, status.State);
+            Assert.Equal("agent run settled", status.Reason);
+        }
+        finally
+        {
+            loop.Dispose();
+        }
+    }
+
+    private sealed class ThrowingPlanStrategy : ICompactionStrategy
+    {
+        public CompactionPlan Plan(CompactionInput input) => throw new InvalidOperationException("plan boom");
+
+        public Task<CompactionOutput> SummarizeAsync(CompactionPlan plan, CancellationToken ct)
+            => throw new InvalidOperationException("unreachable");
+    }
+
     // ═══════════════════════════════════════════════════════════════════
     // 测试夹具
     // ═══════════════════════════════════════════════════════════════════
@@ -1227,13 +1300,14 @@ public sealed class CacheWarmingTests
         internal WarmUnit(
             CacheWarmingMode mode = CacheWarmingMode.Streaming,
             Func<FauxProvider, FixedModelPort>? portFactory = null,
-            Func<CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult?>? decide = null)
+            Func<CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult?>? decide = null,
+            Func<long>? nowTicks = null)
         {
             Events = new EventDispatcher("k");
             Facts = SessionFacts.Create(null, "w", "k", null);
             State = new SessionState("k", Events);
             Port = portFactory?.Invoke(Faux) ?? new FixedModelPort(Faux, WarmModel(Faux));
-            Warmer = new CacheWarmer(Facts, State, Port, decide ?? Record, mode, Delay.Delay, Clock.Now);
+            Warmer = new CacheWarmer(Facts, State, Port, decide ?? Record, mode, Delay.Delay, nowTicks ?? Clock.Now);
         }
 
         private CacheWarmingDecisionEventResult? Record(CacheWarmingDecisionEvent evt)

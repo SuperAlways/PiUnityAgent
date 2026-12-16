@@ -49,10 +49,16 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 /// <para><b>写门</b>（P5.5）：<see cref="_writeGate"/>（<c>SemaphoreSlim(1,1)</c>）套住<b>所有</b>
 /// <see cref="ISessionStore.AppendAsync"/> 调用——<see cref="WriteSetupFirstAsync"/> 的整批（header + 队列）、
 /// <see cref="WriteQueuedAsync"/> 的排队写、<see cref="AppendAsync"/> 的直接写——同一时刻只有一个写进 store，
-/// 堵掉两个 <c>AppendLineAsync</c> 并发写同一文件的交错。它<b>只关掉写交错这一半</b>：P5.4 终审挂起的
-/// 「<see cref="SessionInfoEntry"/> 仍推进 leaf、同步写者的内存父链与磁盘顺序在并发 loop append 下可能不一致」
-/// 那一半<b>仍然 parked</b>（本阶段不动）。<see cref="AppendAsync"/> 必须<b>先</b> <see cref="AwaitPendingWritesAsync"/>
-/// <b>再</b>拿写门：排队写自己也要拿门，反过来会死锁。</para>
+/// 堵掉两个 <c>AppendLineAsync</c> 并发写同一文件的交错。<see cref="AppendAsync"/> 必须<b>先</b>
+/// <see cref="AwaitPendingWritesAsync"/> <b>再</b>拿写门：排队写自己也要拿门，反过来会死锁。</para>
+/// <para><b>追加门</b>（P5.8 终审 Finding 1）：<see cref="_appendGate"/>（<c>SemaphoreSlim(1,1)</c>）套住<b>整条逻辑追加</b>
+/// ——<c>Stamp → 落盘 → Append</c>（<see cref="AppendAsync"/> / <see cref="AppendWithParentAsync"/>）以及
+/// <see cref="AppendSync"/> / <see cref="AppendWithParentSync"/> 的 <c>AppendFresh → 入队</c>。没有它时，两个并发
+/// <see cref="AppendAsync"/>（loop 线程发消息 + 旁路线程写 <c>usage</c> / <c>tool_quarantine</c>）会各自从同一个旧 leaf
+/// 取父，后完成的那个把 leaf 推进到自己，先完成的那条<b>永久掉出当前分支</b>（投影 / 历史 / 统计 / 重载全丢）。
+/// 同步路也走同一把门（有界等一次在飞追加），所以同步写者的父链与磁盘顺序不再分叉。
+/// <b>锁序固定</b>：<see cref="_appendGate"/> → <see cref="_writeGate"/> / <see cref="_gate"/>；反向一律不成立，
+/// 排队写（<see cref="WriteQueuedAsync"/>）不碰追加门，所以不会与本门死锁。</para>
 /// </remarks>
 internal sealed class SessionFacts : IDisposable
 {
@@ -74,6 +80,11 @@ internal sealed class SessionFacts : IDisposable
     // 写门（P5.5，spec §4.15）：所有 store.AppendAsync 都从这里过——同一时刻只有一个写进 store。
     // 只包 store.AppendAsync 调用（不是整段逻辑），且不跟 _gate 嵌套：AppendAsync 的拿门顺序见那里的注释。
     private readonly SemaphoreSlim _writeGate = new SemaphoreSlim(1, 1);
+
+    // 追加门（P5.8 终审 Finding 1）：把「Stamp → 落盘 → Append」整段串行化——否则两个并发 AppendAsync 都从旧 leaf
+    // 取父，后写进索引的那个把先完成的那条挤出父链（它已落盘，重载后同样掉出分支）。同步追加也走同一把门。
+    // 锁序：_appendGate → _writeGate / _gate（WriteQueuedAsync 不碰本门，无环）。
+    private readonly SemaphoreSlim _appendGate = new SemaphoreSlim(1, 1);
 
     // 首写之前攒下的 setup 条目（改名 / 用量 / 思考档位 / 自定义……）：等首条对话时一起写（§4.2 的"不能省"）。
     // 由 _gate 保护：两个写者——loop 的 AppendAsync（池线程）与主线程的 SetSessionName（P5.4 起可并发）。
@@ -318,32 +329,42 @@ internal sealed class SessionFacts : IDisposable
         if (entry is null) throw new ArgumentNullException(nameof(entry));
         ct.ThrowIfCancellationRequested();
 
-        var stamped = _index.Stamp(entry);
-        var store = _store;
-
-        // 没有 store：没有 IO 可失败，"索引 + 内存队列"就是全部（P5.1 的 Store=null 合法状态）。
-        if (store is null)
+        // 追加门（Finding 1）：Stamp 取到的 parent 与最后的 Append（推进 leaf）必须在同一个临界区里——
+        // 分在两个锁里时，并发的另一条追加会从同一个旧 leaf 取父，后完成者把先完成者挤出父链（永久掉出分支）。
+        await _appendGate.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            _index.Append(stamped);
-            if (!EntryIndex.IsConversation(stamped))
+            var stamped = _index.Stamp(entry);
+            var store = _store;
+
+            // 没有 store：没有 IO 可失败，"索引 + 内存队列"就是全部（P5.1 的 Store=null 合法状态）。
+            if (store is null)
             {
-                lock (_gate) _pendingSetup.Add(stamped);
+                _index.Append(stamped);
+                if (!EntryIndex.IsConversation(stamped))
+                {
+                    lock (_gate) _pendingSetup.Add(stamped);
+                }
+                return stamped;
             }
+
+            // 懒创建期里的非对话条目：只排队（G6：没有对话就不建文件）。
+            if (!_headerWritten && !EntryIndex.IsConversation(stamped))
+            {
+                _index.Append(stamped);
+                lock (_gate) _pendingSetup.Add(stamped);
+                return stamped;
+            }
+
+            await WriteEntryAsync(stamped, store, ct).ConfigureAwait(false);
+
+            _index.Append(stamped);   // 落盘成功之后才进索引（规则 ③）
             return stamped;
         }
-
-        // 懒创建期里的非对话条目：只排队（G6：没有对话就不建文件）。
-        if (!_headerWritten && !EntryIndex.IsConversation(stamped))
+        finally
         {
-            _index.Append(stamped);
-            lock (_gate) _pendingSetup.Add(stamped);
-            return stamped;
+            _appendGate.Release();
         }
-
-        await WriteEntryAsync(stamped, store, ct).ConfigureAwait(false);
-
-        _index.Append(stamped);   // 落盘成功之后才进索引（规则 ③）
-        return stamped;
     }
 
     /// <summary>同步成员的追加：<b>立刻进索引</b>（盖章 + 进索引一次加锁），写盘排进队列（<b>不等 IO</b>）。</summary>
@@ -367,19 +388,30 @@ internal sealed class SessionFacts : IDisposable
     {
         if (entry is null) throw new ArgumentNullException(nameof(entry));
 
-        // 盖章与进索引必须一次做完（AppendFresh）：分两次加锁的话，两次之间 loop 可能追加一条消息——
-        // 那条消息的 parentId 与这次追加相同、却排在它之后，于是从 leaf 往回走的父链上再也没有它。
-        // 它已经落盘，重载后 BuildIndex 给的是同一条链，永久掉出投影（D-282 的并发版，review I1）。
-        var stamped = _index.AppendFresh(entry);   // 立刻可见
-        var store = _store;
-        if (store is null || !_headerWritten)
+        // 同步路也走追加门（Finding 1）：若此刻有一条 AppendAsync 正在飞（已 Stamp、未 Append），
+        // 不等它就会拿同一个旧 leaf 盖章并把 leaf 推到自己身上，先完成的那条从此掉出父链。
+        // 这里只等「一次在飞追加的逻辑临界区」，写完立刻放门；它自己那条写盘仍是后台队列、不等 IO。
+        _appendGate.Wait();
+        try
         {
-            lock (_gate) _pendingSetup.Add(stamped);
+            // 盖章与进索引必须一次做完（AppendFresh）：分两次加锁的话，两次之间 loop 可能追加一条消息——
+            // 那条消息的 parentId 与这次追加相同、却排在它之后，于是从 leaf 往回走的父链上再也没有它。
+            // 它已经落盘，重载后 BuildIndex 给的是同一条链，永久掉出投影（D-282 的并发版，review I1）。
+            var stamped = _index.AppendFresh(entry);   // 立刻可见
+            var store = _store;
+            if (store is null || !_headerWritten)
+            {
+                lock (_gate) _pendingSetup.Add(stamped);
+                return stamped;
+            }
+
+            EnqueueWrite(store, stamped);
             return stamped;
         }
-
-        EnqueueWrite(store, stamped);
-        return stamped;
+        finally
+        {
+            _appendGate.Release();
+        }
     }
 
     /// <summary>按<b>显式父</b>追加一条会话条目：索引立刻可见（并推进 leaf），落盘走与 <see cref="AppendAsync"/> 相同的写门管线。</summary>
@@ -406,25 +438,35 @@ internal sealed class SessionFacts : IDisposable
         if (entry is null) throw new ArgumentNullException(nameof(entry));
         ct.ThrowIfCancellationRequested();
 
-        // 父不存在在 AppendFreshAt 里就抛（先于任何写盘）；成功则盖章 + 进索引 + 推 leaf 一次做完。
-        var stamped = _index.AppendFreshAt(parentId, entry);
-        var store = _store;
-
-        if (store is null)
+        // 与 AppendAsync 同一把追加门（Finding 1）：本方法先 AppendFreshAt 再落盘，不放门的话旁路线程的
+        // AppendAsync 会在中间从旧 leaf 取父、或在落盘期间改写 leaf（导航后新分支被挤出）。
+        await _appendGate.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            lock (_gate) _pendingSetup.Add(stamped);
+            // 父不存在在 AppendFreshAt 里就抛（先于任何写盘）；成功则盖章 + 进索引 + 推 leaf 一次做完。
+            var stamped = _index.AppendFreshAt(parentId, entry);
+            var store = _store;
+
+            if (store is null)
+            {
+                lock (_gate) _pendingSetup.Add(stamped);
+                return stamped;
+            }
+
+            // 懒创建期里的非对话条目：只排队（G6：没有对话就不建文件）。
+            if (!_headerWritten && !EntryIndex.IsConversation(stamped))
+            {
+                lock (_gate) _pendingSetup.Add(stamped);
+                return stamped;
+            }
+
+            await WriteEntryAsync(stamped, store, ct).ConfigureAwait(false);
             return stamped;
         }
-
-        // 懒创建期里的非对话条目：只排队（G6：没有对话就不建文件）。
-        if (!_headerWritten && !EntryIndex.IsConversation(stamped))
+        finally
         {
-            lock (_gate) _pendingSetup.Add(stamped);
-            return stamped;
+            _appendGate.Release();
         }
-
-        await WriteEntryAsync(stamped, store, ct).ConfigureAwait(false);
-        return stamped;
     }
 
     /// <summary>按<b>显式父</b>同步追加：<b>立刻进索引</b>（盖章 + 进索引 + 推 leaf 一次加锁），写盘排进队列（<b>不等 IO</b>）。</summary>
@@ -446,17 +488,26 @@ internal sealed class SessionFacts : IDisposable
     {
         if (entry is null) throw new ArgumentNullException(nameof(entry));
 
-        // 与 AppendSync 同理：盖章 + 进索引必须一次做完（AppendFreshAt），中间不留缝。
-        var stamped = _index.AppendFreshAt(parentId, entry);   // 立刻可见
-        var store = _store;
-        if (store is null || !_headerWritten)
+        // 同步路也走追加门（与 AppendSync 同理）：不在一条在飞追加的 Stamp 与 Append 之间插进去。
+        _appendGate.Wait();
+        try
         {
-            lock (_gate) _pendingSetup.Add(stamped);
+            // 与 AppendSync 同理：盖章 + 进索引必须一次做完（AppendFreshAt），中间不留缝。
+            var stamped = _index.AppendFreshAt(parentId, entry);   // 立刻可见
+            var store = _store;
+            if (store is null || !_headerWritten)
+            {
+                lock (_gate) _pendingSetup.Add(stamped);
+                return stamped;
+            }
+
+            EnqueueWrite(store, stamped);
             return stamped;
         }
-
-        EnqueueWrite(store, stamped);
-        return stamped;
+        finally
+        {
+            _appendGate.Release();
+        }
     }
 
     /// <summary>改名：追加一条 <see cref="SessionInfoEntry"/>。<b>同步</b>（<c>19</c> L624 冻结）。</summary>

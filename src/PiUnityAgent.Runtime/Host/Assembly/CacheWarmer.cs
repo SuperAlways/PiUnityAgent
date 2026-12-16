@@ -293,7 +293,28 @@ internal sealed class CacheWarmer
             cts.Dispose();
         }
 
-        await FireAsync(run).ConfigureAwait(false);
+        // Finding 7：定时器任务在 Task.Run 里 fire-and-forget——FireAsync 的任何逃逸异常都会变成未观察异常。
+        // 兜底记诊断（不带正文），并尽量把仍在排定的 run 收成 "warm request failed"（避免 Refreshing / Scheduled 卡住）。
+        try
+        {
+            await FireAsync(run).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            try
+            {
+                lock (_lock)
+                {
+                    if (IsCurrentLocked(run)) StopLocked(ReasonWarmFailed, run.Decision, run.ExtensionOverride);
+                }
+            }
+            catch
+            {
+                // 收尾 also best-effort：诊断比状态更重要。
+            }
+
+            _facts.ReportDiagnostic("缓存预热定时器失败：" + ex.GetType().Name);
+        }
     }
 
     /// <summary>定时器到点（spec §4.5 的六步）：校验 → 评估 → 问扩展 → 停下或发续命请求。</summary>

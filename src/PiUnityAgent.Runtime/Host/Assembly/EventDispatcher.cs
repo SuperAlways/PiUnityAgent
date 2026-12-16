@@ -133,6 +133,38 @@ internal sealed class EventDispatcher : IDisposable
         var batch = _queue.Take(max);
         if (batch.Count == 0) return 0;
 
+        return Deliver(batch);
+    }
+
+    /// <summary>把调用时刻已入队的全部事件同步送达活着的订阅者（关闭前最后一步用，Finding 4）。</summary>
+    /// <returns>至少有一个订阅者匹配到的事件条数；队列空或已作废时为 0。</returns>
+    /// <remarks>
+    /// <para><b>为什么不能简单循环 <see cref="Drain"/> 直到返回 0</b>：<see cref="Drain"/> 按「有订阅者匹配的事件」计数——
+    /// 队头 64 条都没人订阅时它返回 0，但后面那条 <c>SessionClosing</c> 仍有人在等；用 0 当停机哨兵会把它漏掉。</para>
+    /// <para><b>有界</b>：预算 = 调用时刻的 <see cref="_queue"/> 条数（快照），回调里新 <c>Publish</c> 的事件留给
+    /// 之后的 <see cref="Dispose"/> 丢弃，不会无限绕。回调在锁外执行（<see cref="Deliver"/> 先拍订阅表快照），
+    /// 回调里退订 / 再入队 / 甚至 <c>Dispose</c> 都不会死锁（下一批开头的 <c>_disposed</c> 判断会停下）。</para>
+    /// </remarks>
+    internal int DrainAll()
+    {
+        if (_disposed) return 0;
+
+        var remaining = _queue.Count;
+        var delivered = 0;
+        while (remaining > 0 && !_disposed)
+        {
+            var batch = _queue.Take(remaining < 256 ? remaining : 256);
+            if (batch.Count == 0) break;
+            remaining -= batch.Count;
+            delivered += Deliver(batch);
+        }
+
+        return delivered;
+    }
+
+    /// <summary>把一批事件按序分发给订阅者快照；返回至少有一个订阅者匹配的事件条数。</summary>
+    private int Deliver(IReadOnlyList<AgentSessionEvent> batch)
+    {
         // ③ 拍订阅表快照（锁内复制、锁外遍历）：调用方在回调里退订/新增订阅，都不会把这张表改坏。
         var subs = Snapshot();
 

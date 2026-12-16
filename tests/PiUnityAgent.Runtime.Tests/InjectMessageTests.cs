@@ -506,6 +506,8 @@ public sealed class InjectMessageTests
         var injected = Assert.IsType<MessageInjectedPayload>(seen.Single(e => e.Kind == AgentSessionEventKind.MessageInjected).Payload);
         Assert.Equal("yaolao.hidden", injected.CustomType);
         Assert.False(injected.Display);
+        // Finding 6：ExcludeFromContext 时 payload 的 Summarizable 与 entry 写入短路口径一致（false）。
+        Assert.False(injected.Summarizable);
         Assert.False(injected.TriggerTurn);
 
         faux.SetResponses(new FauxResponseStep[] { new FauxResponseStep.Response(Faux.AssistantMessage("ok")) });
@@ -547,6 +549,12 @@ public sealed class InjectMessageTests
         Assert.True(recording.Transcripts.Count > before);
         var preview2 = await loop.BuildContextPreviewAsync(CancellationToken.None);
         Assert.DoesNotContain(preview2.Messages, m => IsUserText(m, "忙时隐藏"));
+
+        events.Drain();
+        var busyInjected = seen.Where(e => e.Kind == AgentSessionEventKind.MessageInjected)
+            .Select(e => Assert.IsType<MessageInjectedPayload>(e.Payload))
+            .Single(p => p.CustomType == "yaolao.hidden-busy");
+        Assert.False(busyInjected.Summarizable);   // Finding 6：同上，忙路径也同口径
     }
 }
 
