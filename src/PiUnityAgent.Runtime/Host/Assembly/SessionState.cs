@@ -325,6 +325,23 @@ internal sealed class SessionState
         }
     }
 
+    /// <summary>换缓存预热状态（<c>Status.CacheWarming</c>；P5.8 预热，spec §4.4 / §4.5）。</summary>
+    /// <remarks>
+    /// <para><c>null</c> = Off / 未启用（默认；从未启用过）；非 null 是 <see cref="CacheWarmingStatus"/> 快照。</para>
+    /// <para>同值早退不换引用（<c>19</c> §四）：<see cref="Equals(object?, object?)"/> 走 record 的结构相等——
+    /// 七个字段全是值 / 字符串 / 嵌套 record。</para>
+    /// </remarks>
+    internal void SetCacheWarmingStatus(CacheWarmingStatus? status)
+    {
+        lock (_gate)
+        {
+            var current = Volatile.Read(ref _status);
+            if (Equals(current.CacheWarming, status)) return;
+
+            Volatile.Write(ref _status, current with { CacheWarming = status });
+        }
+    }
+
     /// <summary>写一次心跳：<c>LastHeartbeatTicks = Stopwatch.GetTimestamp()</c>（spec §4.4 #25 / §4.8.1）。</summary>
     /// <remarks>
     /// <para><b>与 <see cref="SetPhase"/> 的分工</b>：阶段迁移顺带写心跳（已有）；长工具 / 流式 / 退避期间没有阶段迁移，

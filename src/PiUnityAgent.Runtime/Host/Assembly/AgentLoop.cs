@@ -67,6 +67,9 @@ internal sealed class AgentLoop : IDisposable
     /// <summary>重试判定 / 退避（spec §4.4）：策略快照 + 会话级开关 + 可注入延迟。</summary>
     private readonly RetryController _retry;
 
+    /// <summary>缓存预热（P5.8，spec §4.5）：定时器与续命在它里面；<see cref="Dispose"/> 后置 <c>null</c>。</summary>
+    private CacheWarmer? _warmer;
+
     /// <summary>当前重试的取消源（退避 sleep 与重试请求在飞时有效）；<c>null</c> = 没有重试在跑（spec §4.4.1）。</summary>
     /// <remarks>写：loop 线程（重试排定时建、<c>EndRetry</c>/<see cref="Dispose"/> 清）；读：<see cref="AbortAsync"/> /
     /// <see cref="AbortRetryAsync"/>（任意线程）——一律 <see cref="Volatile.Read{T}"/> / <see cref="Interlocked.Exchange{T}(ref T, T)"/>，
@@ -140,6 +143,8 @@ internal sealed class AgentLoop : IDisposable
     /// <c>null</c> = 取 <c>new PiSettings()</c> 的默认 <c>HealthPolicy</c> / <c>RetryPolicy</c>——既有直接构造的测试不必改。</param>
     /// <param name="retryDelay">退避延迟接缝（spec §4.4.4）：<c>null</c> → <see cref="Task.Delay(TimeSpan, CancellationToken)"/>；
     /// 测试注入立即完成或可阻塞的假实现（不传即默认，生产路径不经这里）。</param>
+    /// <param name="cacheWarmDelay">预热定时器延迟接缝（spec §4.5）：<c>null</c> → <see cref="Task.Delay(TimeSpan, CancellationToken)"/>。</param>
+    /// <param name="cacheWarmNowTicks">预热时钟接缝（spec §4.5）：<c>null</c> → <see cref="Stopwatch.GetTimestamp()"/>。</param>
     /// <remarks>
     /// <para><b>参数从 <c>ModelOptions?</c> 换成整份 <see cref="AgentSessionOptions"/></b>（spec §7.12）：本段要的不止模型，
     /// 还有 <c>SystemPrompt</c> 与 <c>ThinkingLevel</c>——再开两个参数只会让装配链多两处"传什么"。</para>
@@ -159,7 +164,9 @@ internal sealed class AgentLoop : IDisposable
         IModelPort? models,
         SessionState state,
         PiSettings? settings = null,
-        Func<TimeSpan, CancellationToken, Task>? retryDelay = null)
+        Func<TimeSpan, CancellationToken, Task>? retryDelay = null,
+        Func<TimeSpan, CancellationToken, Task>? cacheWarmDelay = null,
+        Func<long>? cacheWarmNowTicks = null)
     {
         if (options is null) throw new ArgumentNullException(nameof(options));
         if (state is null) throw new ArgumentNullException(nameof(state));
@@ -212,6 +219,17 @@ internal sealed class AgentLoop : IDisposable
         // （解析失败当作没有）；PrepareRequest 比对后写、NavigateTreeAsync 后重取。
         _snapshots = facts is null ? null : new ContextSnapshotRecorder(facts);
         _snapshots?.Reseed();
+
+        // 缓存预热（P5.8 spec §4.5）：初值 = options.Model?.CacheWarming ?? Off；扩展决策链按调用时读 _extensions
+        // （AttachExtensions 晚于本处，闭包在定时器到点才解引用）。默认延迟 / 时钟可注入（测试用）。
+        _warmer = new CacheWarmer(
+            facts!,
+            State,
+            models,
+            evt => _extensions?.EvaluateCacheWarmingDecision(evt),
+            options.Model?.CacheWarming ?? CacheWarmingMode.Off,
+            cacheWarmDelay,
+            cacheWarmNowTicks);
     }
 
     /// <summary>健康判定阈值（P5.8 配置通道的出口；<see cref="PiSettings.HealthPolicy"/> 的快照）。</summary>
@@ -255,19 +273,29 @@ internal sealed class AgentLoop : IDisposable
     internal ModelChangeOutcome SetModel(ModelRef model)
     {
         var modelController = Model;
+        ModelChangeOutcome outcome;
         if (_gate.Wait(0))
         {
             try
             {
-                return modelController.SetModelNow(model);
+                outcome = modelController.SetModelNow(model);
             }
             finally
             {
                 _gate.Release();
             }
         }
+        else
+        {
+            outcome = modelController.SetModelQueued(model);
+        }
 
-        return modelController.SetModelQueued(model);
+        // 缓存预热失效（P5.8 spec §4.5）：模型变了（生效或排队）→ 旧排定按 "conversation context changed" 停掉；
+        // 被拒（校验没过）什么也没变，不动。
+        if (outcome.Status != ModelChangeStatus.Rejected)
+            _warmer?.Invalidate("conversation context changed");
+
+        return outcome;
     }
 
     /// <summary>设思考档位：空闲立刻生效，run 在跑则排队（spec §4.7）。返回实际生效的档位（clamp 后）。</summary>
@@ -444,6 +472,9 @@ internal sealed class AgentLoop : IDisposable
             try
             {
                 result = await compactor.RunAsync(mode, p, reqCts.Token).ConfigureAwait(false);
+                // 压缩真的写了新档 → 上下文变了，停掉旧的预热排定（P5.8 spec §4.5）。
+                if (result is { Status: CompactionStatus.Completed })
+                    _warmer?.Invalidate("conversation context changed");
             }
             finally
             {
@@ -696,6 +727,9 @@ internal sealed class AgentLoop : IDisposable
             State.PublishMessages(BuildPublished(projection, options, context, State, path));
             RefreshWriteCounts();   // 新分支上的 pending / quarantine 计数（P5.8 写保护）
             snapshots.Reseed();     // R17（spec §7.2-13）：按新分支最后一条 snapshot 重取基线
+
+            // 缓存预热失效（P5.8 spec §4.5）：落点后分支上下文已变，停掉旧排定。
+            _warmer?.Invalidate("conversation context changed");
 
             // ⑨ 最后发 Navigated（ToLeafId 取当前 leaf：label 之后是 label 的 id）
             dispatcher.Publish(
@@ -1020,6 +1054,21 @@ internal sealed class AgentLoop : IDisposable
         }
 
         return Task.CompletedTask;
+    }
+
+    /// <summary>设置缓存预热档位（spec §4.5 / §7.2-25；<c>AgentSession.SetCacheWarmingMode</c> 的转发目标）：同步、返回生效值。</summary>
+    /// <param name="mode">目标档位（<see cref="CacheWarmingMode.Off"/> / <see cref="CacheWarmingMode.Streaming"/> / <see cref="CacheWarmingMode.Idle"/>）。</param>
+    /// <returns><paramref name="mode"/> 原样（生效值）。</returns>
+    /// <remarks>协调当前排定（关 / 已 settle 的 run 按档停止，其余保留）在 <see cref="CacheWarmer.SetMode"/> 里；不写 entry、不发事件。</remarks>
+    /// <exception cref="ObjectDisposedException">loop 已 <see cref="Dispose"/>。</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="mode"/> 不是三个已定义值之一。</exception>
+    internal CacheWarmingMode SetCacheWarmingMode(CacheWarmingMode mode)
+    {
+        ThrowIfDisposed();
+        if (mode != CacheWarmingMode.Off && mode != CacheWarmingMode.Streaming && mode != CacheWarmingMode.Idle)
+            throw new ArgumentOutOfRangeException(nameof(mode), mode, "未知的 CacheWarmingMode");
+
+        return (_warmer ?? throw new ObjectDisposedException(nameof(AgentLoop))).SetMode(mode);
     }
 
     /// <summary>分支上最后一条压缩的摘要；没压过 → <c>null</c>（spec §4.5 / §7.17-7）。</summary>
@@ -1549,6 +1598,12 @@ internal sealed class AgentLoop : IDisposable
                 var usage = new Usage();
                 Exception? failure = null;
 
+                // 最近一次真实请求的快照（P5.8 缓存预热 spec §4.5）：StreamFn 每次被调时更新；MessageEnd 里交给 warmer。
+                // 消息列表在 streamFn 里另拷一份（Core 的 transcript 是活列表，会被后续轮次追加）。
+                Model? lastRequestModel = null;
+                List<Message>? lastRequestMessages = null;
+                SimpleStreamOptions? lastRequestOptions = null;
+
                 // emit：Core 的节拍 → spec §4.6 的事件表（TurnStart / MessageUpdate / MessageEnd / TurnEnd）。
                 // 这个委托里抛出的任何异常（最要紧的是 AppendAsync 的落盘失败）都由下面 RunAsync 的 catch 接住，
                 // 变成 RunResult.Failed —— 不逃出 RunAsync（§4.6「emit 抛了怎么办」）。
@@ -1650,6 +1705,19 @@ internal sealed class AgentLoop : IDisposable
                                     Output = usage.Output + assistantMessage.Usage.Output,
                                     TotalTokens = usage.TotalTokens + assistantMessage.Usage.TotalTokens,
                                 };
+
+                                // 缓存预热捕获（P5.8 spec §4.5）：真实请求拿到终态 assistant（非 Error / Aborted）后
+                                // 把本次请求的（模型、transcript 快照、生效选项）交给 warmer 排下一次预热。
+                                var warmer = _warmer;
+                                if (warmer is not null
+                                    && assistantMessage.StopReason != StopReason.Error
+                                    && assistantMessage.StopReason != StopReason.Aborted
+                                    && lastRequestModel is not null
+                                    && lastRequestMessages is not null
+                                    && lastRequestOptions is not null)
+                                {
+                                    warmer.OnRequestCompleted(lastRequestModel, lastRequestMessages, lastRequestOptions);
+                                }
                             }
 
                             // ⑤ 定稿之后回 Thinking（spec §4.4 的图：Streaming ──MessageEnd / TurnEnd──▶ Thinking）。
@@ -1731,6 +1799,10 @@ internal sealed class AgentLoop : IDisposable
                             Fetch = streamOptions?.Fetch,
                         };
                     simple = modelController.ApplyParamsTo(simple);
+                    // 捕获本次真实请求（P5.8 缓存预热）：终态 assistant 的 MessageEnd 里交给 warmer。
+                    lastRequestModel = m;
+                    lastRequestMessages = new List<Message>(transcript.Messages);
+                    lastRequestOptions = simple;
                     return models!.Stream(m, transcript, simple);
                 };
 
@@ -2019,8 +2091,15 @@ internal sealed class AgentLoop : IDisposable
                 if (!_closing && !runToken.IsCancellationRequested)
                 {
                     _ = EnsureIdleSignal();
+                    var leafBeforeCompaction = facts.Index.LeafId;
                     await compactor.TryAutoCompactAsync(CancellationToken.None).ConfigureAwait(false);
+                    // 自动压缩真的写了新档 → 上下文变了，停掉旧排定（与手动 CompactAsync 同口径）。
+                    if (!string.Equals(leafBeforeCompaction, facts.Index.LeafId, StringComparison.Ordinal))
+                        _warmer?.Invalidate("conversation context changed");
                 }
+
+                // 缓存预热收尾（P5.8 spec §4.5）：run 真正落定（⑧ 收尾、自动压缩之后）按当前档位决定停或转 idle。
+                _warmer?.OnAgentSettled();
 
                 // ⑨ 返回（PendingAtEnd 已在 ⑧ 从 Clear 的返回值算出）。
                 return result;
@@ -2420,6 +2499,10 @@ internal sealed class AgentLoop : IDisposable
         _extensions = null;
         _repeat = null;
         _snapshots = null;
+
+        // 缓存预热（P5.8 spec §4.5）：撤销定时器与在飞续命（不写状态）；此后不再有预热。
+        _warmer?.Cancel();
+        _warmer = null;
 
         // 自动重试（P5.8 spec §4.4）：拆完不再重试；把取消源摘掉并 Dispose（在飞的重试被取消）。
         _retry.Enabled = false;

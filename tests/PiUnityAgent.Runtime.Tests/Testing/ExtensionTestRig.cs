@@ -64,7 +64,10 @@ internal sealed class ExtensionTestRig : IDisposable
         IReadOnlyList<IToolGuard>? guards = null,
         bool withRuntime = true,
         bool record = false,
-        ISessionStore? store = null)
+        ISessionStore? store = null,
+        Func<FauxProvider, IModelPort>? portFactory = null,
+        Func<TimeSpan, CancellationToken, Task>? cacheWarmDelay = null,
+        Func<long>? cacheWarmNowTicks = null)
     {
         Faux = new FauxProvider();
         Facts = SessionFacts.Create(store, "w", "k", null);
@@ -74,7 +77,7 @@ internal sealed class ExtensionTestRig : IDisposable
         var guardList = guards ?? Array.Empty<IToolGuard>();
         Tools = new ToolRegistry(
             Array.Empty<ITool>(), tools ?? Array.Empty<ITool>(), Facts, State, Events, guardList, "k");
-        var inner = new FauxModelPort(Faux);
+        IModelPort inner = portFactory?.Invoke(Faux) ?? new FauxModelPort(Faux);
         IModelPort port = inner;
         if (record)
         {
@@ -85,7 +88,8 @@ internal sealed class ExtensionTestRig : IDisposable
         Loop = new AgentLoop(
             Facts, Context, Tools, guardList,
             new AgentSessionOptions("k", systemPrompt, Array.Empty<ITool>()),
-            new TestHost(), Events, port, State);
+            new TestHost(), Events, port, State,
+            settings: null, retryDelay: null, cacheWarmDelay: cacheWarmDelay, cacheWarmNowTicks: cacheWarmNowTicks);
         Registry = new ExtensionRegistry(Facts, State, Context, Tools, Events, Loop, Runtime);
         Context.AttachExtensionCatalog(Registry.BuildCatalogContribution);
         Loop.AttachExtensions(Registry);

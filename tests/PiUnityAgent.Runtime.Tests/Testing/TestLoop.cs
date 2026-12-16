@@ -33,9 +33,12 @@ internal static class TestLoop
             IResourceSource? resources = null,
             ModelOptions? model = null,
             PiSettings? settings = null,
-            Func<TimeSpan, CancellationToken, Task>? retryDelay = null)
+            Func<TimeSpan, CancellationToken, Task>? retryDelay = null,
+            Func<TimeSpan, CancellationToken, Task>? cacheWarmDelay = null,
+            Func<long>? cacheWarmNowTicks = null)
     {
-        var (loop, faux, events, facts, _) = CreateWithRegistry(systemPrompt, store, models, tools, resources, model, settings, retryDelay);
+        var (loop, faux, events, facts, _) = CreateWithRegistry(
+            systemPrompt, store, models, tools, resources, model, settings, retryDelay, cacheWarmDelay, cacheWarmNowTicks);
         return (loop, faux, events, facts);
     }
 
@@ -49,7 +52,9 @@ internal static class TestLoop
             IResourceSource? resources = null,
             ModelOptions? model = null,
             PiSettings? settings = null,
-            Func<TimeSpan, CancellationToken, Task>? retryDelay = null)
+            Func<TimeSpan, CancellationToken, Task>? retryDelay = null,
+            Func<TimeSpan, CancellationToken, Task>? cacheWarmDelay = null,
+            Func<long>? cacheWarmNowTicks = null)
     {
         var faux = models as FauxModelPort ?? new FauxModelPort();
         var registryTools = tools ?? Array.Empty<ITool>();
@@ -71,7 +76,9 @@ internal static class TestLoop
             models ?? faux,
             state,
             settings,
-            retryDelay);
+            retryDelay,
+            cacheWarmDelay,
+            cacheWarmNowTicks);
 
         return (loop, faux, events, facts, registry);
     }

@@ -50,7 +50,7 @@ public sealed class AgentSessionSkeletonTests
     {
         // P5.2 接线的 7 个 + P5.3 的 Subscribe + P5.4 的 13 个运行面成员 + P5.5 的 13 个模型 / 工具成员
         // + P5.6 的 8 个上下文 / 压缩成员 + P5.7 的 3 个扩展面成员 + P5.8 的 ResolveQuarantineAsync / InjectMessageAsync
-        // / SetAutoRetryEnabled / AbortRetryAsync + 唯一有真行为的 DisposeAsync = 50 个不抛的成员。
+        // / SetAutoRetryEnabled / AbortRetryAsync / SetCacheWarmingMode + 唯一有真行为的 DisposeAsync = 51 个不抛的成员。
         var implemented = new[]
         {
             nameof(IAgentSessionRead.SessionFile),              // P5.2 → SessionFacts.SessionFile
@@ -103,14 +103,15 @@ public sealed class AgentSessionSkeletonTests
             nameof(IAgentSessionControl.InjectMessageAsync),    // P5.8 → AgentLoop.InjectMessageAsync
             nameof(IAgentSessionControl.SetAutoRetryEnabled),   // P5.8 → AgentLoop.SetAutoRetryEnabled
             nameof(IAgentSessionControl.AbortRetryAsync),       // P5.8 → AgentLoop.AbortRetryAsync
+            nameof(IAgentSessionControl.SetCacheWarmingMode),    // P5.8 → AgentLoop.SetCacheWarmingMode
         };
 
         var members = PublicMembers(typeof(AgentSession))
             .Where(m => !implemented.Contains(MemberName(m), StringComparer.Ordinal))
             .ToArray();
 
-        // 55 减掉 50 个已接线 = 5 个 throw（P5.8 5）。这个数字变了只有两种可能：接了一个（该改台账）或漏了一个（该红）。
-        Assert.Equal(5, members.Length);
+        // 55 减掉 51 个已接线 = 4 个 throw（P5.8 4）。这个数字变了只有两种可能：接了一个（该改台账）或漏了一个（该红）。
+        Assert.Equal(4, members.Length);
         foreach (var m in members)
         {
             var ex = Assert.Throws<TargetInvocationException>(() => m.Invoke(NewSkeleton(), BuildArgs(m)));
@@ -121,7 +122,7 @@ public sealed class AgentSessionSkeletonTests
             Assert.Contains(MemberName(m), inner.Message, StringComparison.Ordinal);
         }
 
-        // 反过来钉一次台账：50 个已接线的名字必须真的在 55 个成员里（否则除名写错一个字母，
+        // 反过来钉一次台账：51 个已接线的名字必须真的在 55 个成员里（否则除名写错一个字母，
         // 那一条就会被当成"已经接好"而永远不再被这条测试看到）。
         var all = PublicMembers(typeof(AgentSession)).Select(MemberName).ToArray();
         foreach (var name in implemented)

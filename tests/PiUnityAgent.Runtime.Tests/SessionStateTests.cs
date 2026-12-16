@@ -552,6 +552,33 @@ public sealed class SessionStateTests
     }
 
     [Fact]
+    public void SetCacheWarmingStatus_sets_with_same_value_early_return_and_does_not_affect_is_idle()
+    {
+        var (state, _) = NewState();
+        Assert.Null(state.Status.CacheWarming);
+
+        var inactive = new CacheWarmingStatus(CacheWarmingState.Inactive, "waiting for first request", null, null, false);
+        state.SetCacheWarmingStatus(inactive);
+        Assert.Same(inactive, state.Status.CacheWarming);
+        Assert.True(state.Status.IsIdle);                    // 预热状态不参与 IsIdle（spec §7.2-14）
+        var snap = state.Status;
+
+        state.SetCacheWarmingStatus(new CacheWarmingStatus(CacheWarmingState.Inactive, "waiting for first request", null, null, false));
+        Assert.Same(snap, state.Status);                     // 结构相等 → 同值早退（不换引用）
+
+        var scheduled = new CacheWarmingStatus(
+            CacheWarmingState.Scheduled, null, 123456L,
+            new CacheWarmingDecision(CacheWarmingPhase.Streaming, 0.01m, 0.5m, 1f, 0.49m, true, CacheWarmingAction.Warm),
+            true);
+        state.SetCacheWarmingStatus(scheduled);
+        Assert.Same(scheduled, state.Status.CacheWarming);
+        Assert.NotSame(snap, state.Status);
+
+        state.SetCacheWarmingStatus(null);
+        Assert.Null(state.Status.CacheWarming);
+    }
+
+    [Fact]
     public void Beat_advances_last_heartbeat_ticks()
     {
         var (state, _) = NewState();
