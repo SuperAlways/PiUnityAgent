@@ -10,6 +10,9 @@ namespace PiUnityAgent.Runtime.Host;
 // 成员数：IPiUnityHost 4 个属性；四个子接口 P5.0 时是 **0**（有意为空，spec §4.7 Q2）→ P5.1 按 TestHost 的判据补成
 // **7 / 1 / 3 / 1** → P5.2 给 IFileStore 加第 8 个（FlushAsync，关键条目 fsync 要一条能穿透到磁盘的通道）
 // = **8 / 1 / 3 / 1**（HostContractTests 钉住；P5.9 的 UnityHost 若还缺再回本层加，两个实现一起改）。
+// P5.9：成员数仍 **8 / 1 / 3 / 1**（本文件与四子接口零成员改动）；宿主可选接口不挂在本接口上，
+// 单独放在 Host/ 下：IFramePump / IFramePumpHost（帧泵，IFramePumpHost.cs）与 IWorldGenerationSource（存档世代，IWorldGenerationSource.cs）——
+// 宿主自愿实现，不实现时行为与 P5.8 相同（TestHost 无需改）。
 
 /// <summary>运行时环境适配器：四样环境能力（15 §二，<b>4 个属性</b>）。</summary>
 /// <remarks>

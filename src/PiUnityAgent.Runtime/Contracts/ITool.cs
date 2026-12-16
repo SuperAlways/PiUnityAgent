@@ -71,6 +71,19 @@ public interface ITool
         => new ValueTask<ToolReconcile>(new ToolReconcile(ReconcileVerdict.Unknown, null));
 }
 
+/// <summary>域 B 标记接口（P5.9，mod 实现面的第 8 个）：碰 <c>UnityEngine</c> 的工具与 <see cref="ITool"/> 一起实现。</summary>
+/// <remarks>
+/// <para><b>空标记，无成员</b>：mod 写 <c>class X : ITool, IMainThreadTool</c>；<see cref="ITool"/> 的 8 个成员一个不动，
+/// <c>ToolInfo</c> 的 11 个字段也不动（<c>RunsOnMainThread</c> 已冻结，P5.9 起由 <c>tool is IMainThreadTool</c> 如实填写）。</para>
+/// <para><b>为什么是标记接口而不是给 <see cref="ITool"/> 加 <c>RunsOnMainThread</c> 成员</b>：加成员会破 8 成员冻结、
+/// 让既有 mod 源码编译不过；可选能力用独立接口表达（<c>24-b</c> §4.4 的 mod 实现面 7 → 8）。</para>
+/// <para>运行时语义：<c>ToolRegistry</c> 对实现本接口的工具经注入的 <c>IMainThread</c> 把
+/// <c>ExecuteAsync</c> / <c>ReconcileAsync</c> 编组到主线程；写保护预写仍在 loop 线程、派发之前。</para>
+/// </remarks>
+public interface IMainThreadTool
+{
+}
+
 /// <summary>工具执行时拿到的窄视图（23 L357，<b>8 个成员</b>）。</summary>
 /// <remarks>
 /// <para><b>能力不是靠自觉，是靠不给句柄</b>（23 §5.0）：不给 <c>SessionFile</c> 路径、不给打开 entries 的入口、不给 <c>RunAsync</c>。</para>
