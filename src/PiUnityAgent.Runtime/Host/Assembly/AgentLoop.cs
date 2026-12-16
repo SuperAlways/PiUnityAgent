@@ -72,7 +72,7 @@ internal sealed class AgentLoop : IDisposable
     private IModelPort? _models;
     private ModelController? _model;
     private ArtifactStore? _artifacts;
-    private ToolResultGate? _resultGate;
+    private ResultGate? _resultGate;
     private Compactor? _compactor;
     private BranchSummarizer? _branch;
     private ExtensionRegistry? _extensions;
@@ -153,7 +153,7 @@ internal sealed class AgentLoop : IDisposable
         _artifacts = new ArtifactStore(
             (host ?? throw new ArgumentNullException(nameof(host))).Files,
             facts.Store?.Location);
-        _resultGate = new ToolResultGate(_artifacts);
+        _resultGate = new ResultGate(new ToolResultGate(_artifacts), facts);
         _compactor = new Compactor(
             facts, state, events, options, models, _model,
             SnapshotSystemMessage, MeasureTokensAsync, RefreshMessagesFromPath);
@@ -962,6 +962,7 @@ internal sealed class AgentLoop : IDisposable
             var contextAssembler = _context!;
             var compactor = _compactor!;
             var resultGate = _resultGate!;
+            var extensionRegistry = _extensions;
             var repeatGuard = _repeat!;
 
             // R16 每 run 清零（36 §3.3）：上一轮的重复计数不跨 run 继承；策略不清（mod 声明、框架执行）。
@@ -1090,9 +1091,9 @@ internal sealed class AgentLoop : IDisposable
                     ToolExecution = ToolExecutionMode.Sequential,   // 17 §二之四：先定死（并发批归后续阶段）
                     // 写保护链（spec §4.11 / §4.8-4）：tools 是顶部捕获的局部引用，不是字段。
                     BeforeToolCall = (ctx, signal) => tools.CheckGuardAsync(ctx, signal),
-                    // 工具结果闸门（spec §4.11）：唯一 AfterToolCall delegate——超 16 KB 截断 + 落 artifact；
-                    // resultGate 是顶部捕获的局部引用，不是字段。
-                    AfterToolCall = (c, _) => Task.FromResult(resultGate.Apply(c)),
+                    // 工具结果闸门（spec §4.11）：唯一 AfterToolCall delegate——OnAfterToolCall 扩展链接力在前，
+                    // 超 16 KB 截断 + 落 artifact 的 ToolResultGate 在后；resultGate / extensionRegistry 是顶部捕获的局部引用，不是字段。
+                    AfterToolCall = (c, signal) => resultGate.RunAsync(c, extensionRegistry, signal),
                     // 轮次边界：控制槽应用 + 工具集快照刷新（上面那个局部函数）。
                     PrepareNextTurn = PrepareNextTurnAsync,
                     StreamOptions = new SimpleStreamOptions

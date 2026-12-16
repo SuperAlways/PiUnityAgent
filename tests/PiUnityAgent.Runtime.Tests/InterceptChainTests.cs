@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
@@ -302,5 +303,157 @@ public sealed class CompactNavigateHookTests
         while (rig4.Events.Drain(64) > 0) { }
         Assert.Equal(countBefore4, rig4.Facts.Tail(50, null).Count);     // 无新 entry
         Assert.False(Assert.IsType<NavigatedPayload>(seen4.Single(e => e.Kind == AgentSessionEventKind.Navigated).Payload).InjectedDriftNote);
+    }
+}
+
+public sealed class AfterToolCallChainTests
+{
+    private static ToolResultMessage LastResult(SessionFacts facts, string callId)
+        => facts.Tail(50, new[] { EntryKind.Message }).OfType<MessageEntry>()
+            .Select(e => e.Message).OfType<ToolResultMessage>().Last(m => m.ToolCallId == callId);
+
+    private static string TextOf(ToolResultMessage m)
+        => string.Concat(m.Content.OfType<TextContent>().Select(t => t.Text));
+
+    private static void QueueToolCall(ExtensionTestRig rig, string tool, string callId)
+        => rig.Faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage(Faux.ToolCall(tool, new JsonObject(), callId), StopReason.ToolUse)),
+            new FauxResponseStep.Response(Faux.AssistantMessage("done")),
+        });
+
+    [Fact]
+    public async Task OnAfterToolCall_relays_patches_clears_structured_content_and_preserves_details()
+    {
+        using var rig = new ExtensionTestRig(tools: new ITool[]
+        {
+            new ContentProbeTool("probe", () => new AgentToolResult
+            {
+                Content = new ContentBlock[] { new TextContent { Text = "原始" } },
+                StructuredContent = new JsonObject { ["k"] = 1 },
+                Details = new JsonObject { ["d"] = 1 },
+            }),
+        });
+        var sawText = "";
+        var sawStructured = "unset";
+        rig.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnAfterToolCall((_, _) => new ValueTask<AfterToolCallResult?>(new AfterToolCallResult(
+                Content: new ContentBlock[] { new TextContent { Text = "A" } })));
+            return Task.CompletedTask;
+        }));
+        rig.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnAfterToolCall((ctx, _) =>
+            {
+                sawText = Assert.IsType<TextContent>(ctx.Result.Content[0]).Text;
+                sawStructured = ctx.Result.StructuredContent is null ? "null" : "not-null";
+                return new ValueTask<AfterToolCallResult?>(new AfterToolCallResult(
+                    Content: new ContentBlock[] { new TextContent { Text = "B" } },
+                    Details: new JsonObject { ["patched"] = true }));
+            });
+            return Task.CompletedTask;
+        }));
+        QueueToolCall(rig, "probe", "call-18");
+
+        var run = await rig.Loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        Assert.Equal(RunStatus.Completed, run.Status);
+        var msg = LastResult(rig.Facts, "call-18");
+        Assert.Equal("B", TextOf(msg));
+        Assert.Equal("A", sawText);
+        Assert.Equal("null", sawStructured);
+        Assert.False(msg.IsError);
+        Assert.True(Assert.IsType<JsonObject>(msg.Details)["patched"]!.GetValue<bool>());
+    }
+
+    [Fact]
+    public async Task OnAfterToolCall_throwers_are_skipped_null_is_noop_and_IsError_patch_applies()
+    {
+        using var rig = new ExtensionTestRig(tools: new ITool[]
+        {
+            new ContentProbeTool("probe", () => new AgentToolResult
+            {
+                Content = new ContentBlock[] { new TextContent { Text = "原始" } },
+            }),
+        });
+        rig.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnAfterToolCall((_, _) => throw new InvalidOperationException("boom"));
+            return Task.CompletedTask;
+        }));
+        rig.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnAfterToolCall((_, _) => new ValueTask<AfterToolCallResult?>((AfterToolCallResult?)null));
+            return Task.CompletedTask;
+        }));
+        rig.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnAfterToolCall((_, _) => new ValueTask<AfterToolCallResult?>((AfterToolCallResult?)new AfterToolCallResult(IsError: true)));
+            return Task.CompletedTask;
+        }));
+        QueueToolCall(rig, "probe", "call-19");
+
+        await rig.Loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        var msg = LastResult(rig.Facts, "call-19");
+        Assert.True(msg.IsError);
+        Assert.Equal("原始", TextOf(msg));
+        Assert.Contains(rig.Facts.Diagnostics, d => d.Message == "扩展 OnAfterToolCall 抛出异常已忽略：InvalidOperationException");
+    }
+
+    [Fact]
+    public async Task Gate_runs_after_the_AfterToolCall_chain_for_oversize_and_shrunk_results()
+    {
+        using var rig = new ExtensionTestRig(tools: new ITool[]
+        {
+            new ContentProbeTool("probe", () => new AgentToolResult
+            {
+                Content = new ContentBlock[] { new TextContent { Text = new string('s', 5 * 1024) } },
+            }),
+        });
+        rig.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnAfterToolCall((_, _) => new ValueTask<AfterToolCallResult?>(new AfterToolCallResult(
+                Content: new ContentBlock[] { new TextContent { Text = new string('x', 20 * 1024) } })));
+            return Task.CompletedTask;
+        }));
+        QueueToolCall(rig, "probe", "call-20");
+
+        await rig.Loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        var truncated = LastResult(rig.Facts, "call-20");
+        Assert.False(truncated.IsError);
+        Assert.Equal(2, truncated.Content.Count);
+        var kept = Assert.IsType<TextContent>(truncated.Content[0]).Text;
+        Assert.True(Encoding.UTF8.GetByteCount(kept) <= 16 * 1024);
+        var pointer = Assert.IsType<TextContent>(truncated.Content[1]).Text;
+        Assert.Contains("[truncated:", pointer);
+        Assert.Contains("artifact://", pointer);
+        Assert.Equal("tool_result_limit_exceeded", Assert.IsType<JsonObject>(truncated.Details)["code"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task Chain_shrinking_an_oversize_tool_result_reenables_the_normal_path()
+    {
+        using var rig = new ExtensionTestRig(tools: new ITool[]
+        {
+            new ContentProbeTool("probe", () => new AgentToolResult
+            {
+                Content = new ContentBlock[] { new TextContent { Text = new string('s', 20 * 1024) } },
+            }),
+        });
+        rig.Register(new RecordingExtension((host, _) =>
+        {
+            host.OnAfterToolCall((_, _) => new ValueTask<AfterToolCallResult?>(new AfterToolCallResult(
+                Content: new ContentBlock[] { new TextContent { Text = new string('y', 5 * 1024) } })));
+            return Task.CompletedTask;
+        }));
+        QueueToolCall(rig, "probe", "call-21");
+
+        await rig.Loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+        var shrunk = LastResult(rig.Facts, "call-21");
+        Assert.False(shrunk.IsError);
+        var single = Assert.Single(shrunk.Content);
+        Assert.Equal(5 * 1024, Assert.IsType<TextContent>(single).Text.Length);
+        Assert.DoesNotContain("artifact://", Assert.IsType<TextContent>(single).Text);
+        Assert.False(shrunk.Details is JsonObject d && d.ContainsKey("code"));
     }
 }
