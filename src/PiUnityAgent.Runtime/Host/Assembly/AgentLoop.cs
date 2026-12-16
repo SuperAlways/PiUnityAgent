@@ -103,6 +103,11 @@ internal sealed class AgentLoop : IDisposable
     private ContextSnapshotRecorder? _snapshots;
     private volatile bool _closing;
 
+    /// <summary><c>SessionClosing</c> 只发一次的守卫：<c>0</c> = 未发，<c>1</c> = 已发（<see cref="Interlocked.Exchange(ref int, int)"/> 原子置位）。</summary>
+    /// <remarks>先到先得：容器路径（<c>SetWorldAsync</c> / <c>CloseAllAsync</c> / host <c>DisposeAsync</c>）与裸
+    /// <c>DisposeAsync</c> / <see cref="QuiesceAsync"/> 可能先后调用 <see cref="BeginClosing"/>——首次调用的原因保留、事件只发一条（spec §4.8.3）。</remarks>
+    private int _closingPublished;
+
     // —— 消息注入（P5.8，spec §4.6 / §7.2-16 / §7.2-24）——
     // 忙时（_gate.CurrentCount == 0：run / 压缩 / 导航 / 注册事务持门）注入的普通消息先进 _pendingInjected，
     // 在各持门操作释放门之前 / 之后的统一 flush 点按序落盘（保序：本轮所有 tool_result 之后才出现 custom_message）。
@@ -2422,16 +2427,27 @@ internal sealed class AgentLoop : IDisposable
         }
     }
 
-    /// <summary>关闸（spec §4.11 关闭 / §4.9 ①）：此后 <c>RunAsync</c> 抛 <c>InvalidOperationException</c>、<c>Enqueue*</c> 返回 <c>Rejected</c>。</summary>
+    /// <summary>关闸（spec §4.11 关闭 / §4.9 ①）：此后 <c>RunAsync</c> 抛 <c>InvalidOperationException</c>、<c>Enqueue*</c> 返回 <c>Rejected</c>；首次调用发 <c>SessionClosing{reason}</c>。</summary>
+    /// <param name="reason">关闭原因（容器路径显式给；裸 <c>DisposeAsync</c> 默认 <see cref="SessionCloseReason.ModRequested"/>）。</param>
     /// <remarks>
     /// <para><b>幂等</b>（重复调不抛）。<b>不持门</b>：门在正在跑的 run 手里——拿不到也不该拿。</para>
+    /// <para><b>首个原因优先、事件只发一次</b>（spec §4.8.3）：<c>SessionHost</c> 先在关闭路径上带原因调本方法，
+    /// 随后 <c>AgentSession.DisposeAsync</c> 第 ① 步 / <see cref="QuiesceAsync"/> 的默认调用看到已发布就不再发，
+    /// 订阅者只收到一条 <see cref="SessionClosingPayload"/>。事件在 <c>EventDispatcher.Dispose</c>（<c>DisposeAsync</c> 第 ④ 步）之前入队。</para>
     /// <para>因为不持门，<c>RunAsync</c> 拿门后必须重判一次 <c>_closing</c>（②′，§7.9）：否则"读到 false → 等门 → 关闸 → 拿到门"的
     /// 窗口里，排队的第二个 run 会在 abort 之后、flush / dispose 期间开跑。</para>
     /// </remarks>
-    internal void BeginClosing()
+    internal void BeginClosing(SessionCloseReason reason = SessionCloseReason.ModRequested)
     {
         _closing = true;
         Queue.Accepting = false;
+
+        if (Interlocked.Exchange(ref _closingPublished, 1) == 0)
+        {
+            var dispatcher = _dispatcher;
+            if (dispatcher is not null)
+                dispatcher.Publish(AgentSessionEventKind.SessionClosing, new SessionClosingPayload { Reason = reason });
+        }
     }
 
     /// <summary>关闭收口：① 标 closing → ② abort 当前 run → ②′ 等门排空（带 <c>AbortTimeout</c>，超时不无限等）。</summary>
@@ -2579,7 +2595,9 @@ internal sealed class AgentLoop : IDisposable
     };
 
     /// <summary>已 <see cref="Dispose"/> → <see cref="ObjectDisposedException"/>（控制面入口共用的守卫；P5.8 起）。</summary>
-    private void ThrowIfDisposed()
+    /// <remarks><c>internal</c>：<c>AgentSession.BuildDiagnosticsAsync</c> / <c>GetSessionStatsAsync</c> 的转发目标是静态助手，
+    /// 自身不知道 loop 的销毁位；由 <c>AgentSession</c> 在转发前调本方法维持「disposed → ODE」的统一口径（spec §4.9 / T59）。</remarks>
+    internal void ThrowIfDisposed()
     {
         if (Volatile.Read(ref _disposed) != 0) throw new ObjectDisposedException(nameof(AgentLoop));
     }

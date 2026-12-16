@@ -11,14 +11,16 @@ using PiUnityAgent.Runtime.Types;
 
 namespace PiUnityAgent.Runtime.Tests;
 
-// 对外收口对象（P5.1 Task 4）：这一阶段它只有形状——55 个成员里绝大多数 throw，真行为是 DisposeAsync（P5.1）
-// 与 7 个 facts 成员（P5.2 转发到 SessionFacts）+ Subscribe（P5.3 转发到 EventDispatcher）+ 运行面 13 个成员
-// （P5.4 转发到 AgentLoop / SessionState / TriggerQueue）+ 模型 / 工具面 13 个成员（P5.5 转发到 ModelRuntime /
-// AgentLoop / ToolRegistry）+ 上下文 / 压缩面 8 个成员（P5.6 转发到 ContextAssembler / AgentLoop）+ 扩展面 3 个成员
-// （P5.7 转发到 ExtensionRegistry）+ P5.8 隔离裁决与注入 2 个成员（ResolveQuarantineAsync / InjectMessageAsync 转发到 AgentLoop）
-// + P5.8 健康与崩溃 2 个成员（GetHealthAsync / GetCrashesAsync 转发到 AgentLoop）。
-// 三件断言：① 四个面都实现了、且对外成员正好 55 个（23 + 23 + 9）；② 每个<b>还没接线</b>的 throw 都写明归属阶段——
-// 否则 P5.3–P5.8 会把"还没轮到"当成 bug 修；③ DisposeAsync 幂等、且真把五个部件释放了。
+// 对外收口对象（P5.1 Task 4）：P5.1 它只有形状，P5.2–P5.8 把 55 个成员逐个接线完毕（throw 9 → 0，P5.8 收口）。
+// 真行为：DisposeAsync（P5.1）+ 7 个 facts 成员（P5.2 转发到 SessionFacts）+ Subscribe（P5.3 转发到 EventDispatcher）
+// + 运行面 13 个成员（P5.4 转发到 AgentLoop / SessionState / TriggerQueue）+ 模型 / 工具面 13 个成员（P5.5 转发到
+// ModelRuntime / AgentLoop / ToolRegistry）+ 上下文 / 压缩面 8 个成员（P5.6 转发到 ContextAssembler / AgentLoop）
+// + 扩展面 3 个成员（P5.7 转发到 ExtensionRegistry）+ P5.8 全 9 个成员：隔离裁决与注入 2 个（ResolveQuarantineAsync /
+// InjectMessageAsync）、自动重试 2 个（SetAutoRetryEnabled / AbortRetryAsync）、缓存预热 1 个（SetCacheWarmingMode）、
+// 健康与崩溃 2 个（GetHealthAsync / GetCrashesAsync）、诊断与统计 2 个（BuildDiagnosticsAsync → DiagnosticsBuilder /
+// GetSessionStatsAsync → SessionStatsReader）。
+// 三件断言：① 四个面都实现了、且对外成员正好 55 个（23 + 23 + 9）；② `implemented` 名单正好覆盖 55 个成员、剩余 0 个 throw，
+// 且 `AgentSession` 的方法体里不再残留带 `P5.8:` 前缀的 `NotImplementedException`（T59）；③ DisposeAsync 幂等、且真把五个部件释放了。
 public sealed class AgentSessionSkeletonTests
 {
     [Fact]
@@ -42,17 +44,18 @@ public sealed class AgentSessionSkeletonTests
         Assert.Same(options, session.Options);
     }
 
-    // 每个<b>还没接线</b>的成员体只有一句 throw，且 message 写明归属阶段（spec §4.3）——
-    // 否则 P5.3–P5.8 会把这句当成 bug 而不是"还没轮到"。
-    // 已接线的成员不在这里（它们不抛），但**除名要一个一个点**：这条测试是 55 个成员归属阶段的唯一台账，
-    // 整条删掉 / 放宽成"至少有一个抛"都会让"某个成员悄悄退回 throw"或"某个成员被误删"再也查不出来。
+    // P5.8 之前：每个<b>还没接线</b>的成员体只有一句带阶段号的 throw（spec §4.3）。P5.8 收口后 `implemented` 名单
+    // 正好覆盖 55 个成员、剩余 0 个 throw；但名单与 `Assert.Equal(0, …)` 一条都不删——它仍是 55 个成员的唯一台账
+    // （整条删掉 / 放宽都会让"某个成员悄悄退回 throw"或"某个成员被误删"再也查不出来），并额外扫描方法体里的
+    // `ldstr "P5.8:"` 字面量，确认没有带阶段号的 throw 残留（T59）。
     [Fact]
     public void Every_member_throws_with_its_owning_stage()
     {
         // P5.2 接线的 7 个 + P5.3 的 Subscribe + P5.4 的 13 个运行面成员 + P5.5 的 13 个模型 / 工具成员
-        // + P5.6 的 8 个上下文 / 压缩成员 + P5.7 的 3 个扩展面成员 + P5.8 的 ResolveQuarantineAsync / InjectMessageAsync
-        // / SetAutoRetryEnabled / AbortRetryAsync / SetCacheWarmingMode / GetHealthAsync / GetCrashesAsync + 唯一有真行为的
-        // DisposeAsync = 53 个不抛的成员。
+        // + P5.6 的 8 个上下文 / 压缩成员 + P5.7 的 3 个扩展面成员 + P5.8 的 9 个成员
+        // （ResolveQuarantineAsync / InjectMessageAsync / SetAutoRetryEnabled / AbortRetryAsync / SetCacheWarmingMode /
+        // GetHealthAsync / GetCrashesAsync / BuildDiagnosticsAsync / GetSessionStatsAsync）+ 唯一有真行为的
+        // DisposeAsync = 55 个不抛的成员（throw 9 → 0，P5.8 全接完）。
         var implemented = new[]
         {
             nameof(IAgentSessionRead.SessionFile),              // P5.2 → SessionFacts.SessionFile
@@ -108,14 +111,17 @@ public sealed class AgentSessionSkeletonTests
             nameof(IAgentSessionControl.SetCacheWarmingMode),    // P5.8 → AgentLoop.SetCacheWarmingMode
             nameof(IAgentSessionRead.GetHealthAsync),            // P5.8 → AgentLoop.GetHealthAsync
             nameof(IAgentSessionRead.GetCrashesAsync),           // P5.8 → AgentLoop.GetCrashesAsync
+            nameof(IAgentSessionAdmin.BuildDiagnosticsAsync),    // P5.8 → DiagnosticsBuilder.BuildAsync
+            nameof(IAgentSessionRead.GetSessionStatsAsync),      // P5.8 → SessionStatsReader.Read
         };
 
         var members = PublicMembers(typeof(AgentSession))
             .Where(m => !implemented.Contains(MemberName(m), StringComparer.Ordinal))
             .ToArray();
 
-        // 55 减掉 53 个已接线 = 2 个 throw（P5.8 2）。这个数字变了只有两种可能：接了一个（该改台账）或漏了一个（该红）。
-        Assert.Equal(2, members.Length);
+        // 55 减掉 55 个已接线 = 0 个 throw（P5.8 全接完）。这个数字变了只有两种可能：接了一个（该改台账）或漏了一个（该红）。
+        var remaining = members.Length;
+        Assert.Equal(0, remaining);
         foreach (var m in members)
         {
             var ex = Assert.Throws<TargetInvocationException>(() => m.Invoke(NewSkeleton(), BuildArgs(m)));
@@ -126,11 +132,46 @@ public sealed class AgentSessionSkeletonTests
             Assert.Contains(MemberName(m), inner.Message, StringComparison.Ordinal);
         }
 
-        // 反过来钉一次台账：53 个已接线的名字必须真的在 55 个成员里（否则除名写错一个字母，
-        // 那一条就会被当成"已经接好"而永远不再被这条测试看到）。
+        // 反过来钉一次台账：55 个已接线的名字必须真的在 55 个成员里（否则除名写错一个字母 / 漏一个名字，
+        // `Assert.Equal(0, …)` 与这条都会红）。
         var all = PublicMembers(typeof(AgentSession)).Select(MemberName).ToArray();
+        Assert.Equal(55, implemented.Length);
+        Assert.Equal(55, all.Length);
         foreach (var name in implemented)
             Assert.Contains(name, all);
+
+        // T59：`AgentSession` 的方法体里不再残留带 `P5.8:` 前缀的 `NotImplementedException` 字面量。
+        var staleLiterals = typeof(AgentSession)
+            .GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly)
+            .SelectMany(StringLiterals)
+            .Where(s => s.StartsWith("P5.8:", StringComparison.Ordinal))
+            .ToArray();
+        Assert.Empty(staleLiterals);
+    }
+
+    // 读一个方法 IL 里的 ldstr（0x72）字面量：只用来确认 `AgentSession` 里不再有 "P5.8:" 的 throw 字面量残留。
+    private static IEnumerable<string> StringLiterals(MethodInfo method)
+    {
+        var body = method.GetMethodBody();
+        var il = body?.GetILAsByteArray();
+        if (il is null) yield break;
+
+        for (var i = 0; i + 4 < il.Length; i++)
+        {
+            if (il[i] != 0x72) continue;   // ldstr <4 字节 token>
+            var token = BitConverter.ToInt32(il, i + 1);
+            string? literal = null;
+            try
+            {
+                literal = method.Module.ResolveString(token);
+            }
+            catch
+            {
+                // 0x72 可能只是别的指令操作数里的一个字节：解析失败就跳过。
+            }
+
+            if (literal is not null) yield return literal;
+        }
     }
 
     [Fact]

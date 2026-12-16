@@ -6,12 +6,14 @@ using System.Threading.Tasks;
 using PiUnityAgent.Runtime.Contracts;
 using PiUnityAgent.Runtime.Facts;
 using PiUnityAgent.Runtime.Host.Assembly;
+using PiUnityAgent.Runtime.Types;
 
 namespace PiUnityAgent.Runtime.Host;
 
 // ISessionHost 的唯一实现（18 §ISessionHost / spec §4.1）：_live 容器 + 换档五步 + 全关 + 单删。
 // 本阶段（P5.1）唯一有真实行为的类；P5.2 起它还负责三件接线：给每个会话注入 store（路径 = World_<worldId> +
-// sanitize(key)）、关闭时对每个会话真 flush、单删时真删文件。会话自身仍有一批成员带阶段号 throw。
+// sanitize(key)）、关闭时对每个会话真 flush、单删时真删文件。P5.8 收口：会话自身 55 个成员已全部接线（无阶段号 throw），
+// 容器关闭路径按场景给 SessionClosing 原因（SetWorld → WorldChanged；CloseAll / DisposeAsync → Shutdown；Delete 走 DisposeAsync 默认 ModRequested）。
 // 唯一有并发语义的地方：五步换档与 GetOrCreate 必须串行，否则换档窗口里来的 GetOrCreate 会拿到旧档的会话
 // （新会话带着旧档的 store 进新档：串档且不报错，17 §二之三 10 / ledger Ruling 1）。
 
@@ -125,7 +127,7 @@ public sealed class SessionHost : ISessionHost
         try
         {
             ThrowIfDisposed();
-            await CloseLiveAsync(ct).ConfigureAwait(false);
+            await CloseLiveAsync(ct, SessionCloseReason.WorldChanged).ConfigureAwait(false);
 
             // 第 ⑤ 步之后才改档：反了就是"新档的会话还没关、旧档的文件已经换了根"。
             // ⚠️ 这一行必须在五步之后：提到前面会让旧档的会话在关闭时读到新档（P5.1 无自动断言，spec §9.3 的人工项）
@@ -285,7 +287,7 @@ public sealed class SessionHost : ISessionHost
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            await CloseLiveAsync(ct).ConfigureAwait(false);
+            await CloseLiveAsync(ct, SessionCloseReason.Shutdown).ConfigureAwait(false);
         }
         finally
         {
@@ -311,8 +313,8 @@ public sealed class SessionHost : ISessionHost
             if (_disposed) return;
 
             // 销毁 = 关闭 + 标记，与 SetWorldAsync 同一套五步。这里没有 ct 可用（IAsyncDisposable 的无参形状），
-            // 所以给 None：销毁不设取消窗口，半截的关闭与没关闭一样糟。
-            await CloseLiveAsync(CancellationToken.None).ConfigureAwait(false);
+            // 所以给 None：销毁不设取消窗口，半截的关闭与没关闭一样糟。原因 = Shutdown（spec §4.8.3）。
+            await CloseLiveAsync(CancellationToken.None, SessionCloseReason.Shutdown).ConfigureAwait(false);
             _disposed = true;
         }
         finally
@@ -332,11 +334,15 @@ public sealed class SessionHost : ISessionHost
     /// "容器空了、部件全泄漏"。</para>
     /// <para><b><paramref name="ct"/> 在本方法里不再使用</b>：flush 已收进 <c>DisposeAsync</c>，那里是 <c>CancellationToken.None</c>。
     /// 保留参数是为了让调用方（换档 / 全关 / 销毁）的取消语境在签名上仍然可见——真正的取消点只剩门外那次 <c>WaitAsync</c>。</para>
+    /// <para><b>关闭原因</b>（spec §4.8.3）：<paramref name="reason"/> 原样交给每个会话的 <c>BeginClosing(reason)</c>
+    /// 并随首次 <c>SessionClosing</c> 发出——<see cref="SetWorldAsync"/> → <c>WorldChanged</c>，
+    /// <see cref="CloseAllAsync"/> / <see cref="DisposeAsync"/> → <c>Shutdown</c>；<see cref="DeleteAsync"/> 不走本方法
+    /// （裸 <c>DisposeAsync</c> 默认 <c>ModRequested</c>）。</para>
     /// <para><b>测试覆盖</b>：<see cref="DeleteAsync"/> 那一条读 ①②③ 三个名字（单删与换档共用同一套）；
     /// ③ 真的刷了盘由 <c>FactWiringTests.Set_world_flushes_before_switching</c> 钉（它卡住 store 的 flush，
     /// 换档必须停在那里、且停下时 <see cref="WorldId"/> 还是旧档）。</para>
     /// </remarks>
-    private async Task CloseLiveAsync(CancellationToken ct)
+    private async Task CloseLiveAsync(CancellationToken ct, SessionCloseReason reason)
     {
         TraceCloseSteps();
         _ = ct;   // 取消窗口只剩门外那次 WaitAsync；DisposeAsync 里的 flush 用 None（spec §4.9）
@@ -350,11 +356,11 @@ public sealed class SessionHost : ISessionHost
             {
                 var session = await entry.Value.ConfigureAwait(false);
 
-                // ① 标 closing、拒收新触发（幂等；DisposeAsync 内部还会再调一次）。
-                // 容器只负责这第 ① 步的前置与第 ⑤ 步（spec §4.9）——必须在 DisposeAsync 之前，新触发立刻被拒。
+                // ① 标 closing、拒收新触发、发 SessionClosing{reason}（幂等；DisposeAsync 内部还会用 ModRequested 再调一次，
+                // 但首次原因优先、不重复发）。容器只负责这第 ① 步的前置与第 ⑤ 步（spec §4.9）——必须在 DisposeAsync 之前，新触发立刻被拒。
                 try
                 {
-                    ((AgentSession)session).BeginClosing();
+                    ((AgentSession)session).BeginClosing(reason);
                 }
                 catch (Exception ex)
                 {

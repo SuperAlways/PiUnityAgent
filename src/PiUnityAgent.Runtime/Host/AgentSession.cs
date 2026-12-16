@@ -27,9 +27,10 @@ namespace PiUnityAgent.Runtime.Host;
 // P5.7 把扩展面的 3 个成员接上 ExtensionRegistry（RegisterExtensionAsync / ReloadAsync / HasExtensionHandlers）；
 // P5.8 把隔离裁决 1 个成员接上 AgentLoop（ResolveQuarantineAsync）、注入 1 个成员接上 AgentLoop（InjectMessageAsync）、
 // 把自动重试 2 个成员接上 AgentLoop（SetAutoRetryEnabled / AbortRetryAsync）、缓存预热 1 个成员接上 AgentLoop（SetCacheWarmingMode）、
-// 健康与崩溃 2 个成员接上 AgentLoop（GetHealthAsync / GetCrashesAsync）——剩下的 2 个仍是带阶段号的 throw（P5.8 2）。
+// 健康与崩溃 2 个成员接上 AgentLoop（GetHealthAsync / GetCrashesAsync）、诊断 1 个成员接上 DiagnosticsBuilder（BuildDiagnosticsAsync）、
+// 统计 1 个成员接上 SessionStatsReader（GetSessionStatsAsync）——55 个成员全部可用，带阶段号的 throw 已清零（P5.8 0 剩）。
 // 每个 throw 的 message 形如 "P5.4: RunAsync / 19 A.4"——阶段号取自 39 的归属表（spec §4.3 明写"x 是该成员在 39 里的
-// 归属阶段"），斜杠后是文档坐标，给 P5.3–P5.8 的 implementer 当入口索引。
+// 归属阶段"），斜杠后是文档坐标，给 P5.3–P5.8 的 implementer 当入口索引（P5.8 收口后此类 throw 已不存在）。
 // 每个未接线的成员体只有一句 throw：不留待办标记、不返回默认值、不写空实现（反目标 §2.3——"看起来能跑"比"明确没写"贵得多）。
 
 /// <summary>会话的对外对象（<c>19</c> A.9b / <c>18</c> §二 第 ⑦ 步，<b>55 个成员</b>）。</summary>
@@ -58,10 +59,12 @@ namespace PiUnityAgent.Runtime.Host;
 /// <see cref="HasExtensionHandlers"/> 转发 <see cref="ExtensionRegistry"/>。
 /// <b>P5.8 的接线面</b>：<see cref="ResolveQuarantineAsync"/> / <see cref="InjectMessageAsync"/> 转发 <see cref="AgentLoop"/>；
 /// <see cref="SetAutoRetryEnabled"/> / <see cref="AbortRetryAsync"/> / <see cref="SetCacheWarmingMode"/> 转发 <see cref="AgentLoop"/>；
-/// <see cref="GetHealthAsync"/> / <see cref="GetCrashesAsync"/> 转发 <see cref="AgentLoop"/>。
-/// <b>其余 2 个（GetSessionStatsAsync / BuildDiagnosticsAsync）仍 <c>throw</c></b>（P5.8 2）。</para>
+/// <see cref="GetHealthAsync"/> / <see cref="GetCrashesAsync"/> 转发 <see cref="AgentLoop"/>；
+/// <see cref="BuildDiagnosticsAsync"/> 转发 <see cref="DiagnosticsBuilder"/>、<see cref="GetSessionStatsAsync"/> 转发 <see cref="SessionStatsReader"/>
+/// ——55 个成员全部接线完毕（P5.8 剩 0 个 throw）。</para>
 /// <para><b>message 里的阶段号是契约，不是注释</b>（spec §4.3）：P5.3–P5.8 的 implementer 靠它分清"这里还没轮到"
-/// 与"这里写错了"。裸的 <see cref="NotImplementedException"/> 会被当成 bug 修，带阶段号的会被当成进度。</para>
+/// 与"这里写错了"。裸的 <see cref="NotImplementedException"/> 会被当成 bug 修，带阶段号的会被当成进度；
+/// P5.8 收口后 55 个成员全部可用，本类不再有带阶段号的 throw。</para>
 /// <para><b>构造函数 <c>internal</c></b>（spec §7.3）：<c>public</c> 类不给 mod 开构造口——mod 只能经
 /// <see cref="ISessionHost"/> 拿实例。装配的九个入参（P5.5 第 9 个是 <see cref="ModelRuntime"/>）仍是内部形状，一公开就成了要记账的契约；
 /// 而 <c>internal</c> 构造函数配 <c>public</c> 类不触发 CS0051，正好是"外部看得见类型、看不见入口"。</para>
@@ -128,7 +131,7 @@ public sealed class AgentSession : IAgentSession
     /// </remarks>
     internal SessionFacts Facts => _facts;
 
-    /// <summary>事件分发器（<b>仅供测试与 P5.4–P5.7 的接线</b>；不进 55 个成员——它是 <c>internal</c>）。</summary>
+    /// <summary>事件分发器（<b>仅供测试与 P5.4–P5.8 的接线</b>；不进 55 个成员——它是 <c>internal</c>）。</summary>
     /// <remarks><b>为什么不给 mod</b>：<c>Drain</c> 的驱动权归 <c>Hosts.Unity.Update</c>（P5.9），<c>Publish</c> 只给框架自己。
     /// 但「<see cref="Subscribe"/> 真的把 <c>kinds</c> 交给了分发器」这件事只有拿到<b>同一个实例</b>才观测得到
     /// （测试要自己 <c>Drain</c>），所以开这个内部口——与 <see cref="Facts"/> 同一口径。</remarks>
@@ -210,8 +213,13 @@ public sealed class AgentSession : IAgentSession
     }
 
     /// <inheritdoc />
+    /// <remarks><b>纯转发</b>（spec §4.9.2）：只算当前分支、计数 / usage 聚合 / <c>LastActiveAt</c> 都在
+    /// <see cref="SessionStatsReader.Read"/>；本类只做 disposed 守卫（<see cref="AgentLoop.ThrowIfDisposed"/>）后交参数。</remarks>
     public Task<SessionStats> GetSessionStatsAsync(CancellationToken ct)
-        => throw new NotImplementedException("P5.8: GetSessionStatsAsync / 19 B.6.3");
+    {
+        _loop.ThrowIfDisposed();
+        return Task.FromResult(SessionStatsReader.Read(_facts, ct));
+    }
 
     /// <inheritdoc />
     public Task<ContextUsage> GetContextUsageAsync(CancellationToken ct) => _loop.GetContextUsageAsync(ct);
@@ -430,8 +438,14 @@ public sealed class AgentSession : IAgentSession
     }
 
     /// <inheritdoc />
+    /// <remarks><b>纯转发</b>（spec §4.9.1）：8 字段拼装、脱敏、崩溃 / 资源诊断 / 两计数 / 最近快照都在
+    /// <see cref="DiagnosticsBuilder.BuildAsync"/>；不要求空闲（只读快照），disposed → ODE、预取消 ct → OCE。</remarks>
     public Task<Diagnostics> BuildDiagnosticsAsync(CancellationToken ct)
-        => throw new NotImplementedException("P5.8: BuildDiagnosticsAsync / 19 A.5");
+    {
+        _loop.ThrowIfDisposed();
+        ct.ThrowIfCancellationRequested();
+        return DiagnosticsBuilder.BuildAsync(_facts, _loop.State, _context, _loop.CrashLog, ct);
+    }
 
     /// <inheritdoc />
     /// <remarks><b>纯转发</b>：空闲判定（<c>_gate.Wait(0)</c>）、持门、三裁决与 <c>SignalIdle</c> 都在
@@ -449,10 +463,12 @@ public sealed class AgentSession : IAgentSession
 
     // —— 销毁（23 附二）——
 
-    /// <summary>关闭第 ① 步（spec §4.9）：标 closing、拒收新触发；<b>幂等</b>、不持门。一句话转给 <see cref="AgentLoop.BeginClosing"/>。</summary>
+    /// <summary>关闭第 ① 步（spec §4.9 / §4.8.3）：标 closing、拒收新触发、首次调用发 <c>SessionClosing{reason}</c>；<b>幂等</b>、不持门。一句话转给 <see cref="AgentLoop.BeginClosing"/>。</summary>
+    /// <param name="reason">关闭原因（<see cref="DisposeAsync"/> 默认 <see cref="SessionCloseReason.ModRequested"/>；容器路径显式传）。</param>
     /// <remarks><b><c>internal</c> 是刻意的</b>（不进 55 个对外成员）：调用方是 <see cref="DisposeAsync"/> 与
-    /// <see cref="SessionHost"/> 的关闭路径（P5.4 Task 10）——mod 不自己关闸，关闸是销毁的前置。</remarks>
-    internal void BeginClosing() => _loop.BeginClosing();
+    /// <see cref="SessionHost"/> 的关闭路径（P5.4 Task 10）——mod 不自己关闸，关闸是销毁的前置。
+    /// 首个原因优先：容器先带原因调过之后，<see cref="DisposeAsync"/> 第 ① 步的默认调用不覆盖它、也不重复发事件。</remarks>
+    internal void BeginClosing(SessionCloseReason reason = SessionCloseReason.ModRequested) => _loop.BeginClosing(reason);
 
     /// <summary>关闭五步：① 标 closing → ② abort → ②′ 等门（带超时）→ ③ flush → ④ 作废订阅并倒序释放五个部件；<b>任何一步抛都不中断后续步骤</b>，走完再汇总上抛。</summary>
     /// <remarks>
@@ -490,10 +506,10 @@ public sealed class AgentSession : IAgentSession
         // 第一个失败的步骤原样留着（23 附二：全部走完再汇总异常）。只记第一个，后面的不覆盖。
         Exception? failure = null;
 
-        // 第 ① 步：标 closing、拒收新触发（幂等；SessionHost 的关闭路径可能已调过；不持门）。
+        // 第 ① 步：标 closing、拒收新触发（幂等；SessionHost 的关闭路径可能已带原因调过——首次原因优先，不重复发 SessionClosing；不持门）。
         try
         {
-            BeginClosing();
+            BeginClosing(SessionCloseReason.ModRequested);
         }
         catch (Exception ex)
         {
