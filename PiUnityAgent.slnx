@@ -2,6 +2,7 @@
   <Folder Name="/src/">
     <Project Path="src/PiUnityAgent.Ai/PiUnityAgent.Ai.csproj" />
     <Project Path="src/PiUnityAgent.Core/PiUnityAgent.Core.csproj" />
+    <Project Path="src/PiUnityAgent.Hosts/PiUnityAgent.Hosts.csproj" />
     <Project Path="src/PiUnityAgent.Hosts.Net8/PiUnityAgent.Hosts.Net8.csproj" />
     <Project Path="src/PiUnityAgent.Runtime/PiUnityAgent.Runtime.csproj" />
     <Project Path="src/PiUnityAgent.Runtime.Probe/PiUnityAgent.Runtime.Probe.csproj" />
@@ -18,6 +19,7 @@
     <Project Path="tests/PiUnityAgent.Ai.Tests/PiUnityAgent.Ai.Tests.csproj" />
     <Project Path="tests/PiUnityAgent.Core.Tests/PiUnityAgent.Core.Tests.csproj" />
     <Project Path="tests/PiUnityAgent.Hosts.Net8.Tests/PiUnityAgent.Hosts.Net8.Tests.csproj" />
+    <Project Path="tests/PiUnityAgent.Hosts.Tests/PiUnityAgent.Hosts.Tests.csproj" />
     <Project Path="tests/PiUnityAgent.Runtime.Probe.Tests/PiUnityAgent.Runtime.Probe.Tests.csproj" />
     <Project Path="tests/PiUnityAgent.Runtime.Tests/PiUnityAgent.Runtime.Tests.csproj" />
   </Folder>

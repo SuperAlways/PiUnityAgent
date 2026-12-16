@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <LangVersion>9.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\PiUnityAgent.Ai\PiUnityAgent.Ai.csproj" />
+    <ProjectReference Include="..\PiUnityAgent.Runtime\PiUnityAgent.Runtime.csproj" />
+    <ProjectReference Include="..\..\third_party\UnityLlmTransport\src\UnityLlmTransport.Abstractions\UnityLlmTransport.Abstractions.csproj" />
+  </ItemGroup>
+
+</Project>
