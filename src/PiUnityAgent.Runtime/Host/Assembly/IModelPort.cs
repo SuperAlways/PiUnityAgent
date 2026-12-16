@@ -28,3 +28,16 @@ internal interface IModelPort
     /// 本层的流必须来自同一个端口（spec §4.2 的末行）。</remarks>
     StreamFn Stream { get; }
 }
+
+/// <summary>虚拟模型端口：回答"这个 <see cref="ModelRef"/> 是不是已注册的虚拟模型、是哪份定义"（P5.9 spec §4.7）。</summary>
+/// <remarks>
+/// <para><b>与 <see cref="IModelPort"/> 分开</b>：<see cref="IModelPort.Resolve(ModelRef?)"/> 保持<b>物理 only</b>
+/// （既有断言不动）；虚拟模型的解析与路由归 P5.9 的 <see cref="VirtualModelRouter"/>。</para>
+/// <para><b>可选能力</b>：不是每个端口都认虚拟模型——<see cref="ModelRuntime"/> 实现本接口；
+/// 测试端口（如 <c>FauxModelPort</c>）不实现 → 调用方按 <c>as IVirtualModelPort</c> 判空，一律视为非虚拟。</para>
+/// </remarks>
+internal interface IVirtualModelPort
+{
+    /// <summary>按 <c>(Provider, ModelId)</c> Ordinal 精确查已注册的虚拟模型定义；没有 → <c>null</c>（不抛）。</summary>
+    VirtualModelDefinition? FindVirtualModel(ModelRef model);
+}

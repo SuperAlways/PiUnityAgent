@@ -62,6 +62,9 @@ internal static class Projector
     /// <summary>把一条分支（root→leaf）翻成模型消息 + 状态（<c>20</c> §6.3 / §6.4）。</summary>
     /// <param name="path">当前分支，root→leaf（<see cref="Facts.EntryIndex.Path"/> 给，已跳过 <c>session_info</c>）。</param>
     /// <param name="fallbackThinking">分支上没有任何 <c>thinking_level_change</c> 时用的档位（settings 的默认值）。</param>
+    /// <param name="isVirtualModel">可选谓词：这个 <see cref="ModelRef"/> 是不是已注册的虚拟模型（P5.9 spec §4.7）。
+    /// <c>null</c>（默认）= 现行规则（不认识虚拟，与 P5.4–P5.8 逐字等价）；调用方用
+    /// <c>r =&gt; VirtualModelRouter.IsRegisteredVirtual(models, r)</c> 构造。原样传给 <see cref="ScanState"/>。</param>
     /// <returns>消息快照 + 状态 + 仍刻意跳过的 kind（已去重）+ 是否带 compaction system 快照。</returns>
     /// <remarks>
     /// <para><b>先裁再转</b>（<c>20</c> §6.3）：找 <paramref name="path"/> 里<b>最后一条</b> <c>compaction</c>，
@@ -78,10 +81,15 @@ internal static class Projector
     /// 每条产出只换 content（role / 其余字段不动）。指向被裁掉 / 不存在 id 的编辑无效果、不抛；
     /// 替换体坏形状（非字符串 / 数组）视为空内容、不抛。</para>
     /// <para><b>顺序即语义</b>：消息按裁切后的顺序产出；thinking / model 是"最后一条生效"——assistant 记的物理模型
-    /// 也会参与赋值，所以后面一条 <c>model_change</c> 能覆盖它（<c>23</c> 附一之四的折叠规则）。</para>
+    /// 也会参与赋值，所以后面一条 <c>model_change</c> 能覆盖它（<c>23</c> 附一之四的折叠规则）。
+    /// P5.9 起虚拟 <c>model_change</c>（<paramref name="isVirtualModel"/> 为真）保持为分支模型、其后 assistant 不覆盖
+    /// （见 <see cref="ScanState"/>）。</para>
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="path"/> 为 <c>null</c>（"没有分支"是空列表，不是 null）。</exception>
-    internal static ProjectionResult Project(IReadOnlyList<SessionEntry> path, ThinkingLevel fallbackThinking)
+    internal static ProjectionResult Project(
+        IReadOnlyList<SessionEntry> path,
+        ThinkingLevel fallbackThinking,
+        Func<ModelRef, bool>? isVirtualModel = null)
     {
         if (path is null) throw new ArgumentNullException(nameof(path));
 
@@ -156,7 +164,7 @@ internal static class Projector
 
         // 状态旁路单独一遍，输入永远是完整 path（规则 ②）：与上面的"逐条转"分开写，
         // 是为了让裁切 contextEntries 时不可能顺手把它一起裁掉。
-        ScanState(path, fallbackThinking, out var thinkingLevel, out var model);
+        ScanState(path, fallbackThinking, out var thinkingLevel, out var model, isVirtualModel);
 
         return new ProjectionResult(
             messages.ToArray(),
@@ -314,6 +322,8 @@ internal static class Projector
     /// <param name="fallback">没有任何 <c>thinking_level_change</c> 时的档位。</param>
     /// <param name="thinking">最后一条可解析的 <c>thinking_level_change</c>，否则 <paramref name="fallback"/>。</param>
     /// <param name="model">最后一条 <c>model_change</c>，或最后一条 assistant 的物理模型；都没有 → <c>null</c>。</param>
+    /// <param name="isVirtualModel">可选谓词：这个 <see cref="ModelRef"/> 是不是已注册的虚拟模型（P5.9 spec §4.7）。
+    /// <c>null</c>（默认）= 现行规则（不认识虚拟，与旧行为逐字等价）。</param>
     /// <remarks>
     /// <para><b>为什么必须用完整 path</b>：压缩会吃掉早期的 <c>model_change</c>，而"现在用什么模型"要回溯到压缩之前
     /// （<c>20</c> §6.6 的原话，也是 §6.8 的第 3 条"不能写错的点"）。从裁过的数组上扫，压缩后的会话就会"忘了"自己的模型。</para>
@@ -322,15 +332,21 @@ internal static class Projector
     /// 这时既不能抛、也不能把档位打回默认——保留上一档最接近"玩家看到过的状态"。</para>
     /// <para><b>assistant 也参与赋值</b>：它记的是这次响应的物理模型（虚拟模型路由之后真正用上的那个）；
     /// 后面再出现 <c>model_change</c> 会覆盖它，所以"最后一条 <c>model_change</c> 优先"是并集的结果，不是特判。</para>
+    /// <para><b>P5.9 虚拟折叠谓词</b>：<c>model_change</c> 处记下 <c>modelIsVirtual = isVirtualModel?.Invoke(...) == true</c>；
+    /// assistant 处只在 <c>!modelIsVirtual</c> 时赋值（虚拟选择不被其后 assistant 的物理模型覆盖）；
+    /// 新的 <c>model_change</c>（物理或虚拟）一律覆盖并重算 <c>modelIsVirtual</c>（物理 <c>model_change</c> 重新开启覆盖）。
+    /// 默认 <c>null</c> → <c>modelIsVirtual</c> 恒 <c>false</c>，与现行行为逐字等价。</para>
     /// </remarks>
     internal static void ScanState(
         IReadOnlyList<SessionEntry> path,
         ThinkingLevel fallback,
         out ThinkingLevel thinking,
-        out ModelRef? model)
+        out ModelRef? model,
+        Func<ModelRef, bool>? isVirtualModel = null)
     {
         thinking = fallback;
         model = null;
+        var modelIsVirtual = false;
 
         foreach (var entry in path)
         {
@@ -342,11 +358,12 @@ internal static class Projector
 
                 case ModelChangeEntry change:
                     model = new ModelRef(change.Provider, change.ModelId);
+                    modelIsVirtual = isVirtualModel?.Invoke(model.Value) == true;
                     break;
 
                 // 属性模式顺带挡住 Message 为 null 的坏数据（模式不匹配，不抛）。
                 case MessageEntry { Message: AssistantMessage assistant }:
-                    model = new ModelRef(assistant.Provider, assistant.Model);
+                    if (!modelIsVirtual) model = new ModelRef(assistant.Provider, assistant.Model);
                     break;
             }
         }

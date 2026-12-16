@@ -25,7 +25,7 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 /// <para><b>锁纪律</b>：<see cref="_gate"/> 只护内存字典（自定义 provider / 模型表与探测记录），
 /// 不跨 <c>await</c>、不包 <c>Ai</c> 门面调用之外的 IO。</para>
 /// </remarks>
-internal sealed class ModelRuntime : IModelPort, IModelCatalog, ICredentialStore, IModelCatalogAdmin, ILlmGateway
+internal sealed class ModelRuntime : IModelPort, IVirtualModelPort, IModelCatalog, ICredentialStore, IModelCatalogAdmin, ILlmGateway
 {
     private readonly IPiUnityHost _host;
     private readonly CredentialStore _credentials;
@@ -207,6 +207,22 @@ internal sealed class ModelRuntime : IModelPort, IModelCatalog, ICredentialStore
         var list = available.Select(ModelMapping.ToModelInfo).ToList();
         foreach (var def in virtuals) list.Add(ToVirtualModelInfo(def));
         return list;
+    }
+
+    /// <inheritdoc />
+    /// <remarks>锁内按 <c>(Provider, ModelId)</c> Ordinal 精确查 <see cref="_virtualModels"/>；无 → <c>null</c>（不抛）。</remarks>
+    public VirtualModelDefinition? FindVirtualModel(ModelRef model)
+    {
+        lock (_gate)
+        {
+            foreach (var def in _virtualModels)
+            {
+                if (string.Equals(def.Provider, model.Provider, StringComparison.Ordinal)
+                    && string.Equals(def.Id, model.ModelId, StringComparison.Ordinal)) return def;
+            }
+
+            return null;
+        }
     }
 
     /// <summary>注册（或原位替换）一个虚拟模型定义。</summary>
