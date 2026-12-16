@@ -2104,37 +2104,50 @@ internal sealed class AgentLoop : IDisposable
         SignalIdle();
     }
 
-    /// <summary>中止当前 run 并等一次收口（spec §4.7 / <c>23</c> 附六）。<b>不接 ct、不持门</b>。</summary>
-    /// <param name="reason">为什么 abort（<c>23</c> §六）。P5.4 没有按 reason 分流的行为，只为签名完整与后续阶段留位。</param>
-    /// <returns>报告：有没有停到 run、等了多久；compaction / retry / 未决写在 P5.4 恒 <c>false</c> / <c>0</c> / <c>null</c>。</returns>
+    /// <summary>中止当前 run（及压缩 / 分支摘要 / 重试）并等一次收口（spec §4.7 / §4.10 / <c>23</c> 附六）。<b>不接 ct、不持门</b>。</summary>
+    /// <param name="reason">为什么 abort（<c>23</c> §六）。当前不按 reason 分流，只为签名完整与后续阶段留位。</param>
+    /// <returns>完整报告：有没有停到 run / 压缩（含等门中的）/ 重试、发起瞬间是否有在飞顶层 <c>Accumulative</c> 写（0 / 1）、
+    /// 等了多久、超时未收口时写入隔离的 <c>inputId</c>（否则 <c>null</c>）。全程不抛。</returns>
     /// <remarks>
     /// <para><b>不持门</b>：门在正在跑的 run 手里——在这里等门就是死锁（与 §4.9 ①② 必须在 ②′ 之前同一个道理）。</para>
     /// <para><b>不接 ct</b>：abort 是收口动作，不能让调用方取消收口（<c>23</c> 附六 / §4.7）。</para>
     /// <para><b>没有活跃 run 不抛</b>：<c>StoppedRun = false</c> 立即返回（§4.7 ①）——abort 一个已经收场的 run
-    /// 是合法竞态，不是错误。</para>
+    /// 是合法竞态，不是错误；但压缩 / 分支摘要 / 重试照样先中止并如实报告（压缩在跑时本来就没有活跃 run）。</para>
+    /// <para><b>无条件调压缩 / 分支摘要中止</b>（§4.10 / §7.2-26）：两者都会同时取消等门中的与在飞的；只在
+    /// <c>IsCompacting</c> 为真时调会漏掉还在等门的压缩——abort 之后它仍会开跑。<c>StoppedCompaction</c> 在调用前
+    /// 按 <c>IsCompacting || HasPendingRequests</c> 快照。</para>
+    /// <para><b>超时留隔离</b>：等 <c>AbortTimeout</c> 仍未收口且在飞的顶层 <c>Accumulative</c> 写还在同一个调用上
+    /// （<c>InFlightWrite</c> 仍是快照那一条）→ 写 <c>tool_quarantine</c> 并刷新计数；<c>QuarantineId</c> 非空。</para>
     /// </remarks>
     internal async Task<AbortResult> AbortAsync(AbortReason reason = AbortReason.Caller)
     {
-        _ = reason;   // P5.4 无按 reason 分流的行为（签名留给 23 §六 的四档）
+        _ = reason;   // 当前无按 reason 分流的行为（签名留给 23 §六 的四档）
 
-        // ① 快照当前 run；没有 → 立即返回（不抛）。
+        // ① 调用前快照（任何取消之前）：活跃 run / 压缩 / 重试 / 在飞顶层 Accumulative 写 / 起点。
+        //    字段在 Dispose 后置空 → 局部捕获判空，不抛。
         var active = Volatile.Read(ref _activeRun);
-        if (active is null)
-            return new AbortResult(false, false, false, 0, 0, null);
-
-        var started = Stopwatch.GetTimestamp();
+        var compactor = _compactor;
+        var branch = _branch;
+        var tools = _tools;
+        var facts = _facts;
         var retryAbort = Volatile.Read(ref _retryAbort);
-        var stoppedRetry = retryAbort is not null;
 
-        // ② 取消它的 CTS（一把抓：P5.4 只有 run，没有 compaction / retry）。
-        //    快照与 Cancel 之间 run 可能恰好收尾并 Dispose 了 CTS——ObjectDisposedException = 已经没什么可中止的，
-        //    吞掉（Core.Agent.Abort 捕的就是这一个）。
-        try
+        var stoppedCompaction = compactor is not null && (compactor.IsCompacting || compactor.HasPendingRequests);
+        var stoppedRetry = retryAbort is not null;
+        var inFlight = tools?.InFlightWrite;
+        var started = Stopwatch.GetTimestamp();
+
+        // ② 取消 run 的 CTS。快照与 Cancel 之间 run 可能恰好收尾并 Dispose 了 CTS——ObjectDisposedException =
+        //    已经没什么可中止的，吞掉（Core.Agent.Abort 捕的就是这一个）。
+        if (active is not null)
         {
-            active.Cancellation.Cancel();
-        }
-        catch (ObjectDisposedException)
-        {
+            try
+            {
+                active.Cancellation.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
 
         // ②′ 同一次取消也打在重试的取消源上（P5.8）：退避中 AbortAsync 不取消它，退避 sleep 要等满整段才醒；
@@ -2150,20 +2163,42 @@ internal sealed class AgentLoop : IDisposable
             }
         }
 
-        // ③ 等一次收口：run 完成或 AbortTimeout 先到，不无限等；超时也继续往下（§4.7 ③）。
+        // ②″ 无条件中止压缩与分支摘要（两者不抛；同时取消等门中的与在飞的）。不能只在 IsCompacting 时调：
+        //     等门中的压缩请求还没进压缩态，漏掉它就会在 abort 之后拿到门又开跑（spec §4.10 / §7.2-26）。
+        if (compactor is not null) await compactor.AbortAsync().ConfigureAwait(false);
+        if (branch is not null) await branch.AbortAsync().ConfigureAwait(false);
+
+        // ③ 没有活跃 run：压缩 / 分支摘要 / 重试已中止完，报告里 run 与等待都记 0（不抛）。
+        if (active is null)
+            return new AbortResult(false, stoppedCompaction, stoppedRetry, 0, 0, null);
+
+        // ④ 等一次收口：run 完成或 AbortTimeout 先到，不无限等；超时也继续往下（§4.7 ③）。
         //    AbortTimeout 取 PiSettings.HealthPolicy（P5.8 起由 SessionHost 下传；未传时是该类型的默认 5 秒）。
         var timeout = _healthPolicy.AbortTimeout;
+        var timedOut = false;
         using (var delayCts = new CancellationTokenSource())
         {
             var delay = Task.Delay(timeout, delayCts.Token);
             var winner = await Task.WhenAny(active.Completion.Task, delay).ConfigureAwait(false);
-            if (!ReferenceEquals(winner, delay)) delayCts.Cancel();   // run 先收口：把计时器撤了
+            if (ReferenceEquals(winner, delay)) timedOut = true;
+            else delayCts.Cancel();   // run 先收口：把计时器撤了
         }
 
         var waitedMs = (long)((Stopwatch.GetTimestamp() - started) * 1000.0 / Stopwatch.Frequency);
+        var waitedWriteCount = inFlight is null ? 0 : 1;
 
-        // ④ 报告：P5.4 没有 compaction / 写工具 → compaction / 写两样恒 false / 0 / null；StoppedRetry 如实报（§4.7）。
-        return new AbortResult(true, false, stoppedRetry, 0, waitedMs, null);
+        // ⑤ 超时未收口且那条顶层 Accumulative 写还在飞（InFlightWrite 仍是快照那一条）→ 写 tool_quarantine 留待裁决。
+        string? quarantineId = null;
+        if (timedOut && inFlight is not null && tools is not null && facts is not null
+            && ReferenceEquals(tools.InFlightWrite, inFlight))
+        {
+            await Quarantine.WriteQuarantineAsync(facts, inFlight, "Abort 超时：工具未在期限内收口").ConfigureAwait(false);
+            Quarantine.RefreshCounts(facts, State);
+            quarantineId = inFlight.InputId;
+        }
+
+        // ⑥ 报告：StoppedRun / StoppedCompaction / StoppedRetry / WaitedWriteCount / WaitedMs / QuarantineId（§4.10）。
+        return new AbortResult(true, stoppedCompaction, stoppedRetry, waitedWriteCount, waitedMs, quarantineId);
     }
 
     /// <summary>等会话真的空闲（五项，spec §4.8）；<paramref name="ct"/> 只取消等待，不碰 run（§4.11）。</summary>

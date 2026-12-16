@@ -113,6 +113,17 @@ internal sealed class Compactor
     /// <summary>是否正在压缩（<b>等于</b> <c>state.Status.IsCompacting</c>；不另存一份真相）。</summary>
     internal bool IsCompacting => _state.Status.IsCompacting;
 
+    /// <summary>是否有等门中的压缩请求（<see cref="BeginPending"/> 登记、<see cref="EndPending"/> 摘除、<see cref="AbortAsync"/> 取消）。</summary>
+    /// <remarks>锁内读 <see cref="_pending"/>；<see cref="AgentLoop.AbortAsync"/> 用它在调用前快照 <c>StoppedCompaction</c>——
+    /// 只在 <see cref="IsCompacting"/> 为真时调 <see cref="AbortAsync"/> 会漏掉还在等门的压缩（spec §4.10 / §7.2-26）。</remarks>
+    internal bool HasPendingRequests
+    {
+        get
+        {
+            lock (_lock) return _pending.Count > 0;
+        }
+    }
+
     /// <summary>换压缩策略（扩展注册面）。</summary>
     /// <param name="strategy">新策略；<c>null</c> 不合法。</param>
     /// <exception cref="ArgumentNullException"><paramref name="strategy"/> 为 <c>null</c>。</exception>
