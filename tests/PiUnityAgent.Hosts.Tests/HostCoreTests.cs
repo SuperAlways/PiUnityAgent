@@ -265,6 +265,102 @@ public class HostCoreTests
         AssertNoUnityEngineReference(typeof(Net8Host).Assembly);
     }
 
+    [Fact]
+    public void T58_unity_glue_is_source_only_and_not_in_solution()
+    {
+        var repoRoot = RepoRoot.Find();
+        var glueDir = Path.Combine(repoRoot, "src", "PiUnityAgent.Hosts.Unity");
+        var gluePath = Path.Combine(glueDir, "PiUnityHostBehaviour.cs");
+        var readmePath = Path.Combine(glueDir, "README.md");
+        Assert.True(File.Exists(gluePath), "缺少 Unity 胶水源文件：" + gluePath);
+        Assert.True(File.Exists(readmePath), "缺少 Unity 胶水说明：" + readmePath);
+
+        // 胶水不进 dotnet 构建：slnx 不含 Hosts.Unity，仓库内任何 .csproj 也不得 ProjectReference / Compile Include 它
+        var slnxPath = Path.Combine(repoRoot, "PiUnityAgent.slnx");
+        Assert.True(File.Exists(slnxPath), "缺少 " + slnxPath);
+        var slnx = File.ReadAllText(slnxPath);
+        Assert.DoesNotContain("Hosts.Unity", slnx, StringComparison.Ordinal);
+
+        var csprojFiles = EnumerateRepoCsprojFiles(repoRoot).ToArray();
+        Assert.NotEmpty(csprojFiles);
+        foreach (var csproj in csprojFiles)
+        {
+            var project = File.ReadAllText(csproj);
+            Assert.DoesNotContain("Hosts.Unity", project, StringComparison.Ordinal);
+        }
+
+        // 胶水源码形态：MonoBehaviour 生命周期、Host.Pump() 帧泵、persistentDataPath 根、默认根目录、OnDestroy 停泵
+        var glue = File.ReadAllText(gluePath);
+        Assert.Contains(": MonoBehaviour", glue, StringComparison.Ordinal);
+        Assert.Contains("DontDestroyOnLoad", glue, StringComparison.Ordinal);
+        Assert.True(
+            glue.Contains("Host.Pump()", StringComparison.Ordinal) || glue.Contains("Host?.Pump()", StringComparison.Ordinal),
+            "胶水 Update 必须驱动 Host.Pump()");
+        Assert.Contains("Application.persistentDataPath", glue, StringComparison.Ordinal);
+        Assert.Contains("_rootFolder = \"PiUnityAgent\"", glue, StringComparison.Ordinal);
+        Assert.Contains("OnDestroy", glue, StringComparison.Ordinal);
+        Assert.Contains("OnApplicationQuit", glue, StringComparison.Ordinal);
+        Assert.Contains("_alive = false", glue, StringComparison.Ordinal);
+        Assert.DoesNotContain("#if", glue, StringComparison.Ordinal);
+        Assert.DoesNotContain(".Join(", glue, StringComparison.Ordinal);
+
+        // C# 9（Unity 2022.3）语法扫描：块作用域命名空间、无 required 关键字
+        Assert.Contains("namespace PiUnityAgent.Hosts.Unity", glue, StringComparison.Ordinal);
+        Assert.DoesNotContain("required ", glue, StringComparison.Ordinal);
+        foreach (var line in glue.Split('\n'))
+        {
+            var trimmed = line.Trim();
+            Assert.False(
+                trimmed.StartsWith("namespace ", StringComparison.Ordinal) && trimmed.EndsWith(";", StringComparison.Ordinal),
+                "胶水不得使用文件作用域命名空间：" + trimmed);
+        }
+
+        // README：接入步骤所需的关键类型与程序集名
+        var readme = File.ReadAllText(readmePath);
+        Assert.Contains("UnityCoroutineHost", readme, StringComparison.Ordinal);
+        Assert.Contains("UnityWebRequestTransport", readme, StringComparison.Ordinal);
+        Assert.Contains("PiUnityAgent.Hosts.dll", readme, StringComparison.Ordinal);
+        Assert.Contains("SessionHost", readme, StringComparison.Ordinal);
+        Assert.Contains("MonoBehaviour", readme, StringComparison.Ordinal);
+
+        // 目录只放源文件与说明：不得出现 .csproj 等构建文件
+        var entries = Directory.EnumerateFileSystemEntries(glueDir, "*", SearchOption.AllDirectories).ToArray();
+        Assert.NotEmpty(entries);
+        foreach (var entry in entries)
+        {
+            var extension = Path.GetExtension(entry);
+            Assert.True(
+                string.Equals(extension, ".cs", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(extension, ".md", StringComparison.OrdinalIgnoreCase),
+                "Hosts.Unity 目录只允许 .cs / .md 文件，发现：" + entry);
+        }
+    }
+
+    private static IEnumerable<string> EnumerateRepoCsprojFiles(string repoRoot)
+    {
+        // 跳过 third_party（独立参考源码）、本地 git worktree（.worktrees，不跟踪的其它分支检出）与构建输出
+        var pending = new Stack<string>();
+        pending.Push(repoRoot);
+        while (pending.Count > 0)
+        {
+            var directory = pending.Pop();
+            foreach (var child in Directory.EnumerateDirectories(directory))
+            {
+                var name = Path.GetFileName(child);
+                if (name == ".git" || name == ".worktrees" || name == ".superpowers" || name == "third_party"
+                    || name == "bin" || name == "obj")
+                {
+                    continue;
+                }
+                pending.Push(child);
+            }
+            foreach (var file in Directory.EnumerateFiles(directory, "*.csproj"))
+            {
+                yield return file;
+            }
+        }
+    }
+
     private static void AssertNoUnityEngineReference(Assembly assembly)
     {
         var assemblyName = assembly.GetName().Name;
