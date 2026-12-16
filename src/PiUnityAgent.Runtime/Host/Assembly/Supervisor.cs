@@ -11,7 +11,7 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 /// <remarks>
 /// <para><b>判定由框架做</b>（D-100）：阈值来自 <see cref="HealthPolicy"/>（经 <c>PiSettings</c> 下传）；
 /// 消费者只读结论（<see cref="HealthReport"/>），不自己拿 <c>LastHeartbeatTicks</c> 猜。</para>
-/// <para><b>判定优先级</b>（高 → 低，spec §4.8.1）：连续失败满上限 → 心跳过期（<c>Phase != Idle</c>）→ 未裁决隔离 →
+/// <para><b>判定优先级</b>（高 → 低，spec §4.8.1；P5.9 起看门狗放弃态为优先级 0）：看门狗已放弃自动恢复 → 连续失败满上限 → 心跳过期（<c>Phase != Idle</c>）→ 未裁决隔离 →
 /// 会话打开时命中崩溃记录 → 事件丢弃 → 健康。</para>
 /// <para><b><c>HealthChanged</c> 只在 <c>(Verdict, Issue)</c> 变化时发</b>：最近一次已发布的基线初始视为
 /// <c>(Healthy, None)</c>（第一次就是 Healthy 不发事件）；<see cref="GetHealth"/> 无副作用除这条事件 + 刷新基线。</para>
@@ -44,17 +44,31 @@ internal sealed class Supervisor
     /// <param name="unresolvedQuarantineCount">当前分支上未裁决隔离数（> 0 即 <c>Degraded / UnresolvedQuarantine</c>）。</param>
     /// <param name="crashDetectedAtOpen">会话打开时命中了同 key 的未通知崩溃记录。</param>
     /// <param name="nowTicks"><see cref="Stopwatch.GetTimestamp"/> 口径的"现在"。</param>
+    /// <param name="watchdogAbandoned">看门狗已放弃自动恢复（P5.9 spec §4.6；优先级 0，压过其余所有判定）。</param>
     internal static HealthReport Evaluate(
         AgentStatus status,
         HealthPolicy policy,
         int unresolvedQuarantineCount,
         bool crashDetectedAtOpen,
-        long nowTicks)
+        long nowTicks,
+        bool watchdogAbandoned = false)
     {
         if (status is null) throw new ArgumentNullException(nameof(status));
         if (policy is null) throw new ArgumentNullException(nameof(policy));
 
         var sinceMs = SinceLastHeartbeatMs(status.LastHeartbeatTicks, nowTicks);
+
+        // 0. 看门狗已放弃自动恢复 → Faulted / RepeatedFailure（优先级 0：放弃态覆盖其它所有判定，spec §4.6）。
+        if (watchdogAbandoned)
+        {
+            return new HealthReport
+            {
+                Verdict = HealthVerdict.Faulted,
+                Issue = HealthIssue.RepeatedFailure,
+                SinceLastHeartbeatMs = sinceMs,
+                Detail = "看门狗已放弃自动恢复（重启次数超限）",
+            };
+        }
 
         // 1. 连续失败满上限 → Faulted / RepeatedFailure（最高优先：失败计数已经说明这条会话一直在坏）。
         if (status.ConsecutiveFailures >= policy.MaxConsecutiveFailures)
@@ -144,7 +158,8 @@ internal sealed class Supervisor
             _policy,
             unresolvedQuarantine,
             _crashDetectedAtOpen(),
-            Stopwatch.GetTimestamp());
+            Stopwatch.GetTimestamp(),
+            _state.IsWatchdogAbandoned);
 
         bool changed;
         lock (_gate)

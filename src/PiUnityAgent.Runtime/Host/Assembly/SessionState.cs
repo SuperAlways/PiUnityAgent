@@ -49,6 +49,10 @@ internal sealed class SessionState
     /// <remarks>受 <see cref="_gate"/> 护；两个 setter 都重算合成值（<c>AgentStatus.PendingMessageCount</c> 是派生快照，不单独存真相）。</remarks>
     private int _queuePending;
 
+    /// <summary>看门狗是否已放弃自动恢复（P5.9 spec §4.6）：只存私有 bool，<b>不进 <c>AgentStatus</c> 的 33 个字段</b>。</summary>
+    /// <remarks>受 <see cref="_gate"/> 护；读侧是 <see cref="Supervisor.GetHealth"/>（<c>GetHealthAsync</c>）。由 <c>AgentLoop.WatchdogTick</c> 置位、<c>Completed</c> 清除。</remarks>
+    private bool _watchdogAbandoned;
+
     /// <summary>建一个空状态；<see cref="Status"/> 的 <c>SessionKey</c> 在这里定下来，其余字段取默认值。</summary>
     /// <exception cref="ArgumentNullException"><paramref name="sessionKey"/> 或 <paramref name="events"/> 为 <c>null</c>。</exception>
     internal SessionState(string sessionKey, EventDispatcher events)
@@ -120,6 +124,31 @@ internal sealed class SessionState
             if (current.WorldGeneration == generation) return;      // 同值：不换引用（<c>19</c> §四）
 
             Volatile.Write(ref _status, current with { WorldGeneration = generation });
+        }
+    }
+
+    /// <summary>置看门狗放弃态（P5.9 spec §4.6）：锁内同值早退；<b>只存私有标志，不改 <see cref="Status"/></b>。</summary>
+    /// <param name="abandoned"><c>true</c> = 看门狗已放弃自动恢复；<c>false</c> = 清除（成功的 <c>Completed</c> run）。</param>
+    /// <remarks>
+    /// <para><b>不进 <see cref="AgentStatus"/></b>：33 个字段是冻结形状（spec §4.6）；放弃态只作为
+    /// <see cref="Supervisor"/> 的判定输入暴露为 <c>Faulted / RepeatedFailure</c> + 专门 <c>Detail</c>。</para>
+    /// <para><b>写点</b>：<c>AgentLoop.WatchdogTick</c> 的 <c>GiveUp</c> 分支置位；<c>RunCoreAsync</c> 的 <c>Completed</c> 分支清除。</para>
+    /// </remarks>
+    internal void SetWatchdogAbandoned(bool abandoned)
+    {
+        lock (_gate)
+        {
+            if (_watchdogAbandoned == abandoned) return;
+            _watchdogAbandoned = abandoned;
+        }
+    }
+
+    /// <summary>看门狗是否已放弃自动恢复（P5.9 spec §4.6）：锁内读私有标志；不属 <see cref="Status"/>。</summary>
+    internal bool IsWatchdogAbandoned
+    {
+        get
+        {
+            lock (_gate) return _watchdogAbandoned;
         }
     }
 

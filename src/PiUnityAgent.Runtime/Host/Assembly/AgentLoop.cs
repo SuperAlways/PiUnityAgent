@@ -136,6 +136,16 @@ internal sealed class AgentLoop : IDisposable
     /// <summary>销毁状态：<c>0</c> = 未拆，<c>1</c> = 已拆（<see cref="Interlocked.Exchange"/> 原子置位，终审 Finding D）。</summary>
     private int _disposed;
 
+    /// <summary>看门狗连续重启次数（P5.9 spec §4.6）：<see cref="Interlocked"/> 读写；run <c>Completed</c> 时归零。</summary>
+    /// <remarks>「连续」= 自上次 <c>Completed</c> 以来的自动中止次数；失败 / 中止的 run 不清零（spec §4.6）。</remarks>
+    private int _watchdogRestarts;
+
+    /// <summary>看门狗中止任务在飞标记（<c>0</c> / <c>1</c>）：<see cref="Interlocked.CompareExchange(ref int, int, int)"/> 防止同一时刻重复排 abort（spec §4.6）。</summary>
+    private int _watchdogAbortInFlight;
+
+    /// <summary>看门狗放弃态抢占标记（<c>0</c> / <c>1</c>）：保证 <c>GiveUp</c> 的 <c>FatalError</c> 写点只跑一次；<c>Completed</c> 时归零。</summary>
+    private int _watchdogGiveUpClaimed;
+
     /// <summary>当前活跃的 run（§4.7 ① 的快照对象）或 <c>null</c>。写：loop 线程（持门，并在放门之前清）；读：<see cref="AbortAsync"/>（任意线程）。</summary>
     private ActiveRun? _activeRun;
 
@@ -291,6 +301,91 @@ internal sealed class AgentLoop : IDisposable
         ThrowIfDisposed();
         ct.ThrowIfCancellationRequested();
         return _crashLog.ReadAsync(ct);
+    }
+
+    /// <summary>看门狗帧钩子（P5.9 spec §4.6）：由 <c>AgentSession.OnFrame</c> 每帧调；非阻塞，返回本次启动的后台工作完成 Task（无工作返回 <see cref="Task.CompletedTask"/>）。<b>从不抛</b>。</summary>
+    /// <param name="nowTicks"><see cref="Stopwatch.GetTimestamp"/> 口径的"现在"。</param>
+    /// <remarks>
+    /// <para><b>不持门、不阻塞主线程</b>：判定是纯函数 <see cref="Watchdog.Decide"/>；<c>Restart</c> 的 <c>AbortAsync(AbortReason.Supervisor)</c>
+    /// 与 <c>CrashLog.RecordAsync</c> 都在后台任务里做（在 Pump 线程同步等 <c>AbortAsync</c> 会等满 <c>AbortTimeout</c>）。</para>
+    /// <para><b><c>Restart</c></b>：<see cref="_watchdogAbortInFlight"/> 的 CAS 保证同一时刻只排一个 abort；每次排成功把 <see cref="_watchdogRestarts"/> +1 并记
+    /// <see cref="CrashKind.ThreadDeath"/>（消息含判死瞬间的 Phase 与未心跳 ms）。后台任务全 try/catch，不逃出未观测异常。</para>
+    /// <para><b><c>GiveUp</c></b>：<c>State.IsWatchdogAbandoned</c> 早退 + <see cref="_watchdogGiveUpClaimed"/> 抢占保证只置位 / 只写一条
+    /// <see cref="CrashKind.FatalError"/>（消息含超限时的重启次数）；之后 <c>Supervisor</c> 经 <c>GetHealth</c> 读放弃态给出 <c>Faulted / RepeatedFailure</c>。</para>
+    /// <para><b>no-op</b>：<c>_closing</c> 或已 Dispose（<see cref="_disposed"/>）直接返回；<c>Idle</c> / 心跳 0 / 未超时由 <see cref="Watchdog.Decide"/> 判 <c>None</c>。</para>
+    /// </remarks>
+    internal Task WatchdogTick(long nowTicks)
+    {
+        if (_closing || Volatile.Read(ref _disposed) != 0) return Task.CompletedTask;
+
+        var state = State;
+        var status = state.Status;
+        var restarts = Volatile.Read(ref _watchdogRestarts);
+        var action = Watchdog.Decide(status, _healthPolicy, restarts, nowTicks);
+
+        if (action == WatchdogAction.Restart)
+        {
+            if (Interlocked.CompareExchange(ref _watchdogAbortInFlight, 1, 0) != 0) return Task.CompletedTask;
+            Interlocked.Increment(ref _watchdogRestarts);
+
+            var elapsedMs = Watchdog.SinceLastHeartbeatMs(status.LastHeartbeatTicks, nowTicks);
+            var crashLog = _crashLog;
+            var sessionKey = _options?.SessionKey;
+            var phase = status.Phase;
+            return Task.Run(async () =>
+            {
+                try
+                {
+                    try { await AbortAsync(AbortReason.Supervisor).ConfigureAwait(false); } catch { }
+                    try
+                    {
+                        if (crashLog is not null)
+                        {
+                            await crashLog.RecordAsync(
+                                CrashKind.ThreadDeath,
+                                "看门狗判定卡死：Phase=" + phase + "，已 " + elapsedMs + "ms 未心跳",
+                                stack: null,
+                                sessionKey,
+                                CancellationToken.None).ConfigureAwait(false);
+                        }
+                    }
+                    catch { }
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _watchdogAbortInFlight, 0);
+                }
+            });
+        }
+
+        if (action == WatchdogAction.GiveUp)
+        {
+            if (state.IsWatchdogAbandoned) return Task.CompletedTask;
+            if (Interlocked.CompareExchange(ref _watchdogGiveUpClaimed, 1, 0) != 0) return Task.CompletedTask;
+
+            state.SetWatchdogAbandoned(true);
+            var crashLog = _crashLog;
+            var sessionKey = _options?.SessionKey;
+            var used = restarts;
+            return Task.Run(async () =>
+            {
+                try
+                {
+                    if (crashLog is not null)
+                    {
+                        await crashLog.RecordAsync(
+                            CrashKind.FatalError,
+                            "看门狗已放弃自动恢复：重启次数超限（" + used + "）",
+                            stack: null,
+                            sessionKey,
+                            CancellationToken.None).ConfigureAwait(false);
+                    }
+                }
+                catch { }
+            });
+        }
+
+        return Task.CompletedTask;
     }
 
     /// <summary>本会话的运行态：<c>Messages</c> / <c>Status</c> / <c>Partial</c>（spec §4.4）。</summary>
@@ -2314,8 +2409,15 @@ internal sealed class AgentLoop : IDisposable
                 if (status == RunStatus.Failed) State.SetError(lastAssistant?.ErrorMessage ?? failure?.Message);
 
                 // ConsecutiveFailures（spec §4.4.4）：Failed +1、Completed 归 0、Aborted 不变。
+                // 看门狗（P5.9 spec §4.6）：Completed 同时清零连续重启计数并解除放弃态（Failed / Aborted 不动）。
                 if (status == RunStatus.Failed) State.SetConsecutiveFailures(State.Status.ConsecutiveFailures + 1);
-                else if (status == RunStatus.Completed) State.SetConsecutiveFailures(0);
+                else if (status == RunStatus.Completed)
+                {
+                    State.SetConsecutiveFailures(0);
+                    Interlocked.Exchange(ref _watchdogRestarts, 0);
+                    State.SetWatchdogAbandoned(false);
+                    Interlocked.Exchange(ref _watchdogGiveUpClaimed, 0);
+                }
 
                 // 「本轮实际用的模型」：PrepareNextTurn 换了模型时 currentModel 已同步（§4.8-8）。
                 State.SetLastUsedModel(currentModel.Id);
