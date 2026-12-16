@@ -824,6 +824,60 @@ public class OpenAiResponsesTests
     }
 
     [Fact]
+    public async Task Same_Tool_Declaration_Can_Be_Converted_Across_Two_Requests()
+    {
+        // 同 OpenAiCompletionsTests：transcript 复用的 Tool 声明第二次进请求体时不得抛
+        // 「The node already has a parent.」——非 strict 路径也要克隆 Parameters。
+        var fetch = new MockFetch();
+        fetch.EnqueueText(Sse(CompletedEvent()), headers: SseHeaders());
+        fetch.EnqueueText(Sse(CompletedEvent()), headers: SseHeaders());
+
+        var tool = new Tool
+        {
+            Name = "get_weather",
+            Description = "Get weather",
+            Parameters = new JsonObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JsonObject { ["city"] = new JsonObject { ["type"] = "string" } },
+            },
+        };
+        var context = new TranscriptContext
+        {
+            Messages = new Message[]
+            {
+                new SystemMessage
+                {
+                    Timestamp = 0,
+                    Content = MessageContent.From("You are helpful."),
+                    ToolsAdded = new[] { tool },
+                },
+                new UserMessage { Timestamp = 1, Content = MessageContent.From("hi") },
+            },
+        };
+
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var events = await CollectAsync(OpenAiResponses.Stream(
+                CreateModel(), context, CreateOptions(fetch)));
+            Assert.IsType<AssistantMessageEvent.Done>(events[^1]);
+        }
+
+        Assert.Equal(2, fetch.Requests.Count);
+        foreach (var request in fetch.Requests)
+        {
+            var body = Assert.IsType<JsonObject>(
+                JsonNode.Parse(Encoding.UTF8.GetString(request.Body.Span)));
+            var tools = body["tools"]?.AsArray() ?? throw new Xunit.Sdk.XunitException("tools missing");
+            Assert.Equal("get_weather", tools[0]?["name"]?.GetValue<string>());
+            Assert.Equal("object", tools[0]?["parameters"]?["type"]?.GetValue<string>());
+            Assert.Equal(
+                "string",
+                tools[0]?["parameters"]?["properties"]?["city"]?["type"]?.GetValue<string>());
+        }
+    }
+
+    [Fact]
     public async Task Reasoning_Request_Params()
     {
         var fetch = new MockFetch();

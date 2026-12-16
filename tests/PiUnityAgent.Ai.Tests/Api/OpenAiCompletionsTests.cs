@@ -611,6 +611,61 @@ public class OpenAiCompletionsTests
     }
 
     [Fact]
+    public async Task Same_Tool_Declaration_Can_Be_Converted_Across_Two_Requests()
+    {
+        // transcript 里的 SystemMessage.ToolsAdded 会跨请求复用同一个 Tool / Parameters 节点：
+        // 非 strict 路径必须克隆，否则第二次请求把同一个 JsonObject 挂进新请求体会抛
+        // 「The node already has a parent.」（Hosts.Tests 的 L2 端到端测试先踩到）。
+        var fetch = new MockFetch();
+        fetch.EnqueueText(Sse(ChoiceChunk("{}", finishReason: "stop")), headers: SseHeaders());
+        fetch.EnqueueText(Sse(ChoiceChunk("{}", finishReason: "stop")), headers: SseHeaders());
+
+        var tool = new Tool
+        {
+            Name = "get_weather",
+            Description = "Get weather",
+            Parameters = new JsonObject
+            {
+                ["type"] = "object",
+                ["properties"] = new JsonObject { ["city"] = new JsonObject { ["type"] = "string" } },
+            },
+        };
+        var context = new TranscriptContext
+        {
+            Messages = new Message[]
+            {
+                new SystemMessage
+                {
+                    Timestamp = 0,
+                    Content = MessageContent.From("You are helpful."),
+                    ToolsAdded = new[] { tool },
+                },
+                new UserMessage { Timestamp = 1, Content = MessageContent.From("hi") },
+            },
+        };
+
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var events = await CollectAsync(OpenAiCompletions.Stream(
+                CreateModel(), context, CreateOptions(fetch)));
+            Assert.IsType<AssistantMessageEvent.Done>(events[^1]);
+        }
+
+        Assert.Equal(2, fetch.Requests.Count);
+        foreach (var request in fetch.Requests)
+        {
+            var body = Assert.IsType<JsonObject>(
+                JsonNode.Parse(Encoding.UTF8.GetString(request.Body.Span)));
+            var tools = body["tools"]?.AsArray() ?? throw new Xunit.Sdk.XunitException("tools missing");
+            Assert.Equal("get_weather", tools[0]?["function"]?["name"]?.GetValue<string>());
+            Assert.Equal("object", tools[0]?["function"]?["parameters"]?["type"]?.GetValue<string>());
+            Assert.Equal(
+                "string",
+                tools[0]?["function"]?["parameters"]?["properties"]?["city"]?["type"]?.GetValue<string>());
+        }
+    }
+
+    [Fact]
     public async Task Http_429_Is_Retried_Inside_ProviderRetry()
     {
         var fetch = new MockFetch();

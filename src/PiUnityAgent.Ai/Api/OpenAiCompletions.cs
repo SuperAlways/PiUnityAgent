@@ -2161,7 +2161,9 @@ public static class OpenAiCompletions
     }
 
     private static JsonObject GetJsonSchemaToolParameters(Tool tool, bool? strict)
-        => strict == true ? MakeStrictJsonSchema(tool.Parameters) : tool.Parameters;
+        // 非 strict：必须 DeepClone——tool.Parameters 可能是 transcript 里反复出现的同一个 JsonObject
+        // （SystemMessage.ToolsAdded），直接挂进请求体会在第二次请求时抛「The node already has a parent.」
+        => strict == true ? MakeStrictJsonSchema(tool.Parameters) : (JsonObject)tool.Parameters.DeepClone();
 
     private sealed class UnsupportedStrictJsonSchemaException : InvalidOperationException
     {
