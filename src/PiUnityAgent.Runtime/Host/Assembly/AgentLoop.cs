@@ -1835,6 +1835,15 @@ internal sealed class AgentLoop : IDisposable
                     retryCount++;   // 语义：本次要排定的第几次重试（进入判定前 = 已完成的重试次数）
                     var delayMs = _retry.DelayMs(retryCount);
                     lastRetryError = lastAssistant.ErrorMessage;
+
+                    // 退避开始：先换状态再发事件（spec §4.4 / 同 SessionState.SetPhase 的「先状态后发布」口径）——
+                    // 订阅者在 RetryScheduled 回调里读到的必须已是「重试中」：IsRetrying / RetryAttempt /
+                    // NextRetryAtTicks（Stopwatch 刻度，与 LastHeartbeatTicks 同基线）。
+                    State.SetRetryState(
+                        true,
+                        retryCount,
+                        Stopwatch.GetTimestamp() + (long)delayMs * Stopwatch.Frequency / 1000);
+
                     dispatcher.Publish(
                         AgentSessionEventKind.RetryScheduled,
                         new RetryScheduledPayload
@@ -1845,12 +1854,6 @@ internal sealed class AgentLoop : IDisposable
                             DelayMs = delayMs,
                             Cause = string.IsNullOrEmpty(lastAssistant.ErrorMessage) ? "Unknown error" : lastAssistant.ErrorMessage,
                         });
-
-                    // 退避开始：IsRetrying / RetryAttempt / NextRetryAtTicks（Stopwatch 刻度，与 LastHeartbeatTicks 同基线）。
-                    State.SetRetryState(
-                        true,
-                        retryCount,
-                        Stopwatch.GetTimestamp() + (long)delayMs * Stopwatch.Frequency / 1000);
 
                     var cts = new CancellationTokenSource();
                     var superseded = Interlocked.Exchange(ref _retryAbort, cts);
@@ -1939,24 +1942,10 @@ internal sealed class AgentLoop : IDisposable
                     failure = null;
                 }
 
-                // 注入排队落盘（P5.8 spec §4.6 / §7.2-24）：Core 循环返回（本轮所有 tool_result 都已落盘）之后、
-                // ⑧ 收尾 / RunEnded 之前，把忙时排队的 custom_message 按入队顺序写出——保序：绝不会出现
-                // assistant(toolCalls) → custom_message → tool_result 的非法序列。
-                await FlushPendingInjectedAsync().ConfigureAwait(false);
-
-                // ⑧ 收尾：清队列（23 附四：run 结束必须清空——要么消费、要么报告）→ 算 RunResult（§4.6.1 的三档）
-                //    → 发 RunEnded → Phase→Idle → 同步丢弃计数。
-                //    剩余项**必须**随 RunResult.PendingAtEnd 交出去：只清不报就是把排队的句子静默丢掉（"投进去了、消失了"），
-                //    报告按 EnqueuedAtUtcTicks 升序（§4.6.1 末行）。
-                //    刷新在发 RunEnded / 迁 Idle 之前：订阅者读到的 PendingMessageCount 已是 0（IsIdle 才成立）。
-                //    清 partial 放在这里兜底：正常路径在 MessageEnd 的 ④ 已清（SetPartial 幂等，重复清无害）；
-                //    assistant 落盘抛错时 ④ 走不到，不在这里清就会留下"Phase=Idle 但 Partial 非 null"（违反 T23）。
-                State.SetPartial(null);
-
-                var left = Queue.Clear();
-                RefreshQueueState();
-                RefreshWriteCounts();
-
+                // status 映射 + 重试终态收尾（spec §4.4.3）**先于** FlushPendingInjectedAsync：flush 会落盘忙时排队的
+                // 注入（facts.AppendAsync 可抛 IO 等异常）；若排在 flush 之后，异常会跳过收尾，把 IsRetrying=true /
+                // _retryAbort / 漏发 RetryEnded 留在终态之后。status 只读局部（runToken / stoppedByRetryAbort /
+                // lastAssistant / failure），不依赖 flush 与 ⑧ 的队列清理，提前算安全。
                 var status =
                     runToken.IsCancellationRequested ? RunStatus.Aborted
                     : stoppedByRetryAbort ? RunStatus.Failed
@@ -1986,6 +1975,24 @@ internal sealed class AgentLoop : IDisposable
                         EndRetry(false, finalError);
                     }
                 }
+
+                // 注入排队落盘（P5.8 spec §4.6 / §7.2-24）：Core 循环返回（本轮所有 tool_result 都已落盘）之后、
+                // ⑧ 收尾 / RunEnded 之前，把忙时排队的 custom_message 按入队顺序写出——保序：绝不会出现
+                // assistant(toolCalls) → custom_message → tool_result 的非法序列。
+                await FlushPendingInjectedAsync().ConfigureAwait(false);
+
+                // ⑧ 收尾：清队列（23 附四：run 结束必须清空——要么消费、要么报告）→ 算 RunResult（§4.6.1 的三档）
+                //    → 发 RunEnded → Phase→Idle → 同步丢弃计数。
+                //    剩余项**必须**随 RunResult.PendingAtEnd 交出去：只清不报就是把排队的句子静默丢掉（"投进去了、消失了"），
+                //    报告按 EnqueuedAtUtcTicks 升序（§4.6.1 末行）。
+                //    刷新在发 RunEnded / 迁 Idle 之前：订阅者读到的 PendingMessageCount 已是 0（IsIdle 才成立）。
+                //    清 partial 放在这里兜底：正常路径在 MessageEnd 的 ④ 已清（SetPartial 幂等，重复清无害）；
+                //    assistant 落盘抛错时 ④ 走不到，不在这里清就会留下"Phase=Idle 但 Partial 非 null"（违反 T23）。
+                State.SetPartial(null);
+
+                var left = Queue.Clear();
+                RefreshQueueState();
+                RefreshWriteCounts();
 
                 // Failed 取 assistant 的 ErrorMessage，没有就取异常消息；Aborted 不覆盖上一次的 LastError（abort 不是错误）。
                 if (status == RunStatus.Failed) State.SetError(lastAssistant?.ErrorMessage ?? failure?.Message);

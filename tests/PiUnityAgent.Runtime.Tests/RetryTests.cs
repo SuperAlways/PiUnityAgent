@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -548,10 +549,12 @@ public sealed class RetryLoopTests
     public async Task T30_backoff_heartbeats_and_next_retry_ticks_window()
     {
         var delays = new List<int>();
+        AgentStatus? statusAtScheduled = null;
         AgentStatus? statusInBackoff = null;
         AgentStatus? statusInRetryRequest = null;
         long hb1 = 0, hb2 = 0;
         AgentLoop? loopRef = null;
+        EventDispatcher? eventsRef = null;
         var (loop, faux, events, _, _) = NewLoop(
             settings: new PiSettings { RetryPolicy = new RetryPolicy { BaseDelayMs = 2500, MaxDelayMs = 2500 } },
             retryDelay: async (ts, ct) =>
@@ -559,6 +562,7 @@ public sealed class RetryLoopTests
                 delays.Add((int)ts.TotalMilliseconds);
                 if (delays.Count == 1)
                 {
+                    eventsRef!.Drain();                   // 在退避内把已入队的 RetryScheduled 送进订阅回调
                     statusInBackoff = loopRef!.State.Status;
                     hb1 = loopRef.State.Status.LastHeartbeatTicks;
                     await Task.Delay(15, ct).ConfigureAwait(false);
@@ -567,6 +571,7 @@ public sealed class RetryLoopTests
                 }
             });
         loopRef = loop;
+        eventsRef = events;
         faux.SetResponses(new[]
         {
             Error(RateLimited),
@@ -578,12 +583,21 @@ public sealed class RetryLoopTests
         });
         var seen = new List<AgentSessionEvent>();
         using var sub = events.Subscribe(seen.Add, kinds: null);
+        // RetryScheduled 的订阅回调里直接采样 Status（先换状态再发事件，spec §4.4 / SessionState.SetPhase 同口径）。
+        using var scheduledSub = events.Subscribe(
+            e => statusAtScheduled = loopRef!.State.Status,
+            kinds: new[] { AgentSessionEventKind.RetryScheduled });
 
         var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
         events.Drain();
 
         Assert.Equal(RunStatus.Completed, result.Status);
         Assert.Equal(new[] { 1000, 1000, 500 }, delays.ToArray());   // 2500ms 分三段
+
+        Assert.NotNull(statusAtScheduled);
+        Assert.True(statusAtScheduled!.IsRetrying);                 // 回调读到的是已换过的「重试中」状态
+        Assert.Equal(1, statusAtScheduled.RetryAttempt);
+        Assert.NotNull(statusAtScheduled.NextRetryAtTicks);
 
         Assert.NotNull(statusInBackoff);
         Assert.True(statusInBackoff!.IsRetrying);
@@ -680,6 +694,46 @@ public sealed class RetryLoopTests
         Assert.Equal(0, loop.State.Status.ConsecutiveFailures);
     }
 
+    [Fact]
+    public async Task Retry_terminal_cleanup_runs_before_flush_so_flush_failure_still_clears_state_and_ends_retry_once()
+    {
+        var store = new FailsOnCustomMessageStore();
+        var faux = new FauxProvider();
+        var recording = new RecordingModelPort(new FauxModelPort(faux));
+        AgentLoop? loopRef = null;
+        var (loop, _, events, facts) = TestLoop.Create(
+            store: store,
+            models: recording,
+            retryDelay: async (_, _) =>
+            {
+                // 退避中忙时注入：进内存队列，到 run 收尾的 FlushPendingInjectedAsync 才落盘——该次落盘由 store 注入 IOException。
+                await loopRef!.InjectMessageAsync(new InjectedMessage("退避期注入", "yaolao.retry-injected"), CancellationToken.None)
+                    .ConfigureAwait(false);
+            });
+        loopRef = loop;
+        faux.SetResponses(new[] { Error(RateLimited), Ok("ok") });
+        var seen = new List<AgentSessionEvent>();
+        using var sub = events.Subscribe(seen.Add, kinds: null);
+
+        await Assert.ThrowsAsync<IOException>(() => loop.RunAsync(new UserTrigger("hi"), CancellationToken.None));
+        events.Drain();
+
+        Assert.Equal(2, faux.State.CallCount);
+        Assert.True(store.Threw);
+        Assert.Single(facts.Index.Path.OfType<ContextEditEntry>());   // 重试本体已走完（摘除已落盘）
+
+        // flush 抛异常也不能把重试状态留在终态之后：IsRetrying / RetryAttempt / NextRetryAtTicks 已清
+        Assert.False(loop.State.Status.IsRetrying);
+        Assert.Equal(0, loop.State.Status.RetryAttempt);
+        Assert.Null(loop.State.Status.NextRetryAtTicks);
+
+        // RetryEnded 恰一次（重试响应已成功 → Success=true）
+        var ended = Assert.Single(Payloads<RetryEndedPayload>(seen, AgentSessionEventKind.RetryEnded));
+        Assert.Equal(RetryKind.ModelRequest, ended.Kind);
+        Assert.True(ended.Success);
+        Assert.Null(ended.FinalError);
+    }
+
     private static async Task<AgentSession> NewSessionAsync(FauxProvider faux, PiSettings? settings)
     {
         var runtime = TestModelRuntime.ForFaux(faux);
@@ -690,6 +744,34 @@ public sealed class RetryLoopTests
         return (AgentSession)await AgentSessionFactory.BuildAsync(
             "k", options, "w1", new TestHost(), trace: null, CancellationToken.None, runtime, settings).ConfigureAwait(false);
     }
+}
+
+/// <summary>对 <see cref="CustomMessageEntry"/> 的落盘抛 <see cref="IOException"/> 的 store：让 <c>FlushPendingInjectedAsync</c> 抛一次。</summary>
+file sealed class FailsOnCustomMessageStore : ISessionStore
+{
+    internal bool Threw { get; private set; }
+
+    public string? Location => "fails-on-custom-message.jsonl";
+
+    public bool Exists => false;
+
+    public Task AppendAsync(FileEntry entry, CancellationToken ct)
+    {
+        if (entry is CustomMessageEntry)
+        {
+            Threw = true;
+            throw new IOException("flush 落盘失败（测试注入）");
+        }
+
+        return Task.CompletedTask;
+    }
+
+    public Task<IReadOnlyList<FileEntry>> ReadAllAsync(CancellationToken ct)
+        => Task.FromResult<IReadOnlyList<FileEntry>>(Array.Empty<FileEntry>());
+
+    public Task FlushAsync(CancellationToken ct) => Task.CompletedTask;
+
+    public Task DeleteAsync(CancellationToken ct) => Task.CompletedTask;
 }
 
 /// <summary>最小工具：记录被调了几次（重试发生在 tool_result 之后的场景用）。</summary>
