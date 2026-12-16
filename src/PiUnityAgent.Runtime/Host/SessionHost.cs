@@ -143,8 +143,8 @@ public sealed class SessionHost : ISessionHost
     /// <see cref="AgentSessionOptions.Minimal"/>，本类不知道"最小"长什么样。归一化在<b>建条目时</b>做，所以同一个 key 的
     /// 后来者不管传什么 options 都拿到第一次那份（同 key 同对象的必然结果）。</para>
     /// <para><b>装配失败不留条目</b>：<see cref="Lazy{T}"/> 会把工厂抛的异常<b>永久缓存</b>，而
-    /// <see cref="AgentSessionFactory.BuildAsync"/> 的失败（<c>ct.ThrowIfCancellationRequested</c> / 非空
-    /// <see cref="AgentSessionOptions.Extensions"/> 的显式拒绝 / 恢复时 header 坏了）现在<b>经由返回的 Task 上抛</b>
+    /// <see cref="AgentSessionFactory.BuildAsync"/> 的失败（<c>ct.ThrowIfCancellationRequested</c> / 装配期的真实失败点
+    /// （store 读盘失败 / 扩展初始化抛 / header 坏））现在<b>经由返回的 Task 上抛</b>
     /// （P5.2 起它是 async 的：读盘那一步不可能同步抛）。Lazy 缓存的是一颗 faulted task，效果与同步抛一样。
     /// 条目留在 <c>_live</c> 里就等于这个 key 永久死了：
     /// 后来者不管传什么 options 都拿到第一次那个异常，<see cref="DeleteAsync"/>（先 <c>await entry.Value</c>）、

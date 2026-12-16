@@ -1012,3 +1012,264 @@ public sealed class ExtensionReloadAndCatalogTests
         Assert.Equal(2, third.Extensions.Count);
     }
 }
+
+public sealed class SessionExtensionWiringTests
+{
+    private static AgentSessionOptions Options(
+        IReadOnlyList<IExtension>? extensions = null,
+        IReadOnlyList<ITool>? tools = null,
+        IResourceSource? resources = null)
+        => new("k", "你是药老", tools ?? Array.Empty<ITool>())
+        {
+            Model = new ModelOptions { Default = new ModelRef(Faux.DefaultProvider, Faux.DefaultModelId) },
+            Extensions = extensions,
+            Resources = resources,
+        };
+
+    private static async Task<AgentSession> BuildAsync(
+        FauxProvider faux, AgentSessionOptions options, IPiUnityHost? host = null)
+        => (AgentSession)await AgentSessionFactory.BuildAsync(
+            "k", options, "w1", host ?? new TestHost(), trace: null, CancellationToken.None, TestModelRuntime.ForFaux(faux));
+
+    [Fact]
+    public async Task Options_Extensions_assembly_is_end_to_end_and_null_element_fails_without_poisoning_key()
+    {
+        var faux = new FauxProvider();
+        faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage(Faux.ToolCall("give", new JsonObject(), "c1"), StopReason.ToolUse)),
+            new FauxResponseStep.Response(Faux.AssistantMessage("done")),
+        });
+        var executed = 0;
+        var eventsSeen = new List<ToolEndedPayload>();
+        var ext = new RecordingExtension((host, _) =>
+        {
+            host.RegisterTool(new StubTool("give", execute: () => { executed++; return new AgentToolResult { Content = new ContentBlock[] { new TextContent { Text = "给了" } } }; }));
+            host.On(AgentSessionEventKind.ToolEnded, e => eventsSeen.Add((ToolEndedPayload)e.Payload!));
+            return Task.CompletedTask;
+        });
+
+        var session = await BuildAsync(faux, Options(new IExtension[] { ext }));
+        try
+        {
+            Assert.Contains(await session.GetToolCatalogAsync(CancellationToken.None), t => t.Name == "give" && t.IsActive);
+            var run = await session.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+            Assert.Equal(RunStatus.Completed, run.Status);
+            while (session.Dispatcher.Drain(64) > 0) { }
+            Assert.Equal(1, executed);
+            Assert.Contains(eventsSeen, p => p.ToolName == "give");
+        }
+        finally
+        {
+            await session.DisposeAsync();
+        }
+
+        // null 元素 → ANE；key 不毒化；同 key 合法 options 成功
+        await using var host2 = new SessionHost(new TestHost(), new PiSettings(), "w1", null, TestModelRuntime.ForFaux(faux));
+        await Assert.ThrowsAsync<ArgumentNullException>(() =>
+            host2.GetOrCreateSessionAsync("k", Options(new IExtension[] { null! }), default));
+        Assert.Equal(0, host2.LiveCount);
+        Assert.NotNull(await host2.GetOrCreateSessionAsync("k", Options(), default));
+        Assert.Equal(1, host2.LiveCount);
+
+        // Review Focus #2：装配期某扩展 InitializeAsync 抛 → 原样上抛、DisposeAsync 被调一次、同 key 可再建
+        await using var host3 = new SessionHost(new TestHost(), new PiSettings(), "w1", null, TestModelRuntime.ForFaux(faux));
+        var failing = new RecordingExtension((_, _) => throw new InvalidOperationException("init boom"));
+        var thrown = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            host3.GetOrCreateSessionAsync("k", Options(new IExtension[] { failing }), default));
+        Assert.Equal("init boom", thrown.Message);
+        Assert.Equal(1, failing.DisposeCalls);
+        Assert.Equal(0, host3.LiveCount);
+        Assert.NotNull(await host3.GetOrCreateSessionAsync("k", Options(), default));
+        Assert.Equal(1, host3.LiveCount);
+    }
+
+    [Fact]
+    public async Task RegisterExtensionAsync_runtime_waits_for_run_serializes_blocks_in_run_and_checks_cancel_and_closing()
+    {
+        // 空闲追加
+        var session = await BuildAsync(new FauxProvider(), Options());
+        try
+        {
+            var late = new RecordingExtension((host, _) => { host.RegisterTool(new StubTool("late")); return Task.CompletedTask; });
+            await session.RegisterExtensionAsync(late, CancellationToken.None);
+            Assert.Contains(await session.GetToolCatalogAsync(CancellationToken.None), t => t.Name == "late" && t.IsActive);
+
+            // 并发两个（不同扩展）→ 串行不丢
+            var a = new RecordingExtension((host, _) => { host.RegisterTool(new StubTool("conc-a")); return Task.CompletedTask; });
+            var b = new RecordingExtension((host, _) => { host.RegisterTool(new StubTool("conc-b")); return Task.CompletedTask; });
+            await Task.WhenAll(session.RegisterExtensionAsync(a, CancellationToken.None), session.RegisterExtensionAsync(b, CancellationToken.None));
+            var catalog = await session.GetToolCatalogAsync(CancellationToken.None);
+            Assert.Contains(catalog, t => t.Name == "conc-a");
+            Assert.Contains(catalog, t => t.Name == "conc-b");
+
+            // 预取消 ct → OCE
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                session.RegisterExtensionAsync(new RecordingExtension(), new CancellationToken(true)));
+        }
+        finally
+        {
+            await session.DisposeAsync();
+        }
+
+        // Disposed → ODE
+        await Assert.ThrowsAsync<ObjectDisposedException>(() =>
+            session.RegisterExtensionAsync(new RecordingExtension(), CancellationToken.None));
+
+        // 忙（run 进行中）→ 等；run 内调 → IOE
+        var gate = new LeaseBlockingTool();
+        var faux2 = new FauxProvider();
+        AgentSession? sessionRef = null;
+        var innerCaptured = new List<Exception>();
+        var probe = new LeaseProbeTool("probe", async ct =>
+        {
+            try { await sessionRef!.RegisterExtensionAsync(new RecordingExtension(), ct); }
+            catch (Exception ex) { innerCaptured.Add(ex); }
+            return new AgentToolResult { Content = new ContentBlock[] { new TextContent { Text = "ok" } } };
+        });
+        faux2.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Response(Faux.AssistantMessage(Faux.ToolCall("gate", new JsonObject(), "c1"), StopReason.ToolUse)),
+            new FauxResponseStep.Response(Faux.AssistantMessage("done")),
+        });
+        var busySession = await BuildAsync(faux2, Options(tools: new ITool[] { gate, probe }));
+        sessionRef = busySession;
+        try
+        {
+            var run = busySession.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+            await gate.Entered;
+            var extra = new RecordingExtension((host, _) => { host.RegisterTool(new StubTool("late2")); return Task.CompletedTask; });
+            var pending = busySession.RegisterExtensionAsync(extra, CancellationToken.None);
+            Assert.False(pending.IsCompleted);
+            gate.Release();
+            await run;
+            await pending;
+            Assert.Contains(await busySession.GetToolCatalogAsync(CancellationToken.None), t => t.Name == "late2");
+
+            // 第二轮：工具内（run 内）调 RegisterExtensionAsync → IOE
+            faux2.SetResponses(new FauxResponseStep[]
+            {
+                new FauxResponseStep.Response(Faux.AssistantMessage(Faux.ToolCall("probe", new JsonObject(), "c2"), StopReason.ToolUse)),
+                new FauxResponseStep.Response(Faux.AssistantMessage("done")),
+            });
+            await busySession.RunAsync(new UserTrigger("go"), CancellationToken.None);
+            var inside = Assert.IsType<InvalidOperationException>(Assert.Single(innerCaptured));
+            Assert.Contains("不能在 run 内注册扩展", inside.Message);
+        }
+        finally
+        {
+            await busySession.DisposeAsync();
+        }
+
+        // closing → IOE
+        var closingSession = await BuildAsync(new FauxProvider(), Options());
+        closingSession.BeginClosing();
+        try
+        {
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                closingSession.RegisterExtensionAsync(new RecordingExtension(), CancellationToken.None));
+            Assert.Contains("session is closing", ex.Message);
+        }
+        finally
+        {
+            await closingSession.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task ReloadAsync_and_catalog_through_the_session_swap_references_and_keep_contributions()
+    {
+        using var res = new TestResources();
+        var faux = new FauxProvider();
+        var session = await BuildAsync(faux, Options(resources: res.Source("skills")));
+        try
+        {
+            var cat1 = await session.GetResourceCatalogAsync(CancellationToken.None);
+            Assert.Empty(cat1.Skills);
+            res.Write("skills/b/SKILL.md", "---\nname: beta\ndescription: 乙\n---\n");
+            await session.ReloadAsync(ReloadScope.Resources, CancellationToken.None);
+            var cat2 = await session.GetResourceCatalogAsync(CancellationToken.None);
+            Assert.NotSame(cat1, cat2);
+            Assert.Contains(cat2.Skills, s => s.Name == "beta");
+            Assert.Empty(cat1.Skills);
+
+            // 目录三栏 + 同引用 + 注册后换引用 + 诊断合并
+            Assert.Same(cat2, await session.GetResourceCatalogAsync(CancellationToken.None));
+            var ext = new RecordingExtension((host, _) =>
+            {
+                host.RegisterCommand(new CommandDefinition { Name = "存档", Handler = (_, _, _) => Task.CompletedTask });
+                return Task.CompletedTask;
+            });
+            await session.RegisterExtensionAsync(ext, CancellationToken.None);
+            var cat3 = await session.GetResourceCatalogAsync(CancellationToken.None);
+            Assert.NotSame(cat2, cat3);
+            Assert.Same(cat3, await session.GetResourceCatalogAsync(CancellationToken.None));
+            Assert.Contains(cat3.Commands, c => c.Name == "存档" && !c.IsExpand);
+            Assert.Contains(cat3.Extensions, e => e.Name == nameof(RecordingExtension));
+
+            await session.RegisterExtensionAsync(new RecordingExtension((host, _) =>
+            {
+                host.RegisterCommand(new CommandDefinition { Name = "存档", Handler = (_, _, _) => Task.CompletedTask });
+                return Task.CompletedTask;
+            }), CancellationToken.None);
+            var cat4 = await session.GetResourceCatalogAsync(CancellationToken.None);
+            Assert.NotSame(cat3, cat4);
+            Assert.Contains(cat4.Diagnostics, d => d.Message == "命令重名已忽略：存档（先注册者胜）");
+        }
+        finally
+        {
+            await session.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task Three_members_are_wired_and_virtual_model_from_extension_is_visible_through_session_catalog()
+    {
+        var faux = new FauxProvider();
+        var ext = new RecordingExtension((host, _) =>
+        {
+            host.RegisterModelRouter(StubVirtualModel.Make());
+            return Task.CompletedTask;
+        });
+        var session = await BuildAsync(faux, Options(new IExtension[] { ext }));
+        try
+        {
+            Assert.NotNull(session);
+            Assert.True(typeof(IExtensionHost).IsAssignableFrom(typeof(ExtensionHost)));
+
+            var available = await session.ListAvailableModelsAsync(CancellationToken.None);
+            var info = Assert.Single(available, m => m.Ref == new ModelRef("faux", "auto"));
+            Assert.True(info.IsVirtual);
+            Assert.Equal("自动", info.DisplayName);
+            Assert.Equal(1000, info.ContextWindow);
+            Assert.Equal(200, info.MaxOutputTokens);
+            Assert.True(info.SupportsThinking);
+            Assert.True(info.SupportsTools);
+            Assert.Null(info.Pricing);
+            Assert.NotNull(session.ModelCatalog.Resolve(new ModelRef("faux", "auto")));
+            Assert.Contains(await session.ModelCatalog.GetModelsAsync("faux", CancellationToken.None), m => m.Ref == new ModelRef("faux", "auto"));
+
+            var outcome = session.SetModel(new ModelRef("faux", "auto"));
+            Assert.Equal(ModelChangeStatus.Rejected, outcome.Status);
+            Assert.NotEqual("auto", session.Status.ModelName);
+
+            Assert.False(session.HasExtensionHandlers(AgentSessionEventKind.ToolEnded));
+            Assert.False(session.HasExtensionHandlers(AgentSessionEventKind.RunStarted));
+            var probe = session.RegisterExtensionAsync(new RecordingExtension((host, _) =>
+            {
+                host.On(AgentSessionEventKind.ToolEnded, _ => { });
+                return Task.CompletedTask;
+            }), CancellationToken.None);
+            await probe;
+            Assert.True(session.HasExtensionHandlers(AgentSessionEventKind.ToolEnded));
+            await session.ReloadAsync(ReloadScope.Resources, CancellationToken.None);
+        }
+        finally
+        {
+            await session.DisposeAsync();
+        }
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => session.RegisterExtensionAsync(new RecordingExtension(), CancellationToken.None));
+        Assert.Throws<ObjectDisposedException>(() => session.HasExtensionHandlers(AgentSessionEventKind.ToolEnded));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => session.ReloadAsync(ReloadScope.Resources, CancellationToken.None));
+    }
+}

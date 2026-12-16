@@ -191,9 +191,9 @@ public sealed class SessionHostTests
         await h.DisposeAsync();
     }
 
-    // 装配失败不能毒化 key：Lazy 会把工厂同步抛的异常**永久缓存**，条目留在 _live 里就等于这个 key 永远死了
+    // 装配失败不能毒化 key：Lazy 会把工厂抛的异常**永久缓存**，条目留在 _live 里就等于这个 key 永远死了
     // （后来者不管传什么 options 都拿到第一次那个异常；Delete / CloseAll / Dispose 全跟着抛）。
-    // 用 P5.1 唯一可达的装配失败造第一次失败（非空 Extensions → NotSupportedException），第二次用 null options 必须成功。
+    // 用 store 读盘失败造第一次失败（装配期的真实失败点：步骤 ② 的 ReadAllAsync），第二次用 null options 必须成功。
     [Fact]
     public async Task Failed_assembly_does_not_poison_the_key()
     {
@@ -201,15 +201,36 @@ public sealed class SessionHostTests
 
         var bad = new AgentSessionOptions("k", string.Empty, Array.Empty<ITool>())
         {
-            Extensions = new[] { (IExtension)null! },   // 本阶段对非空 Extensions 显式拒绝（注册归 P5.7）
+            Store = new ThrowingReadStore(),   // 装配真实失败点：store 读盘抛 IOException
         };
-        // 异常原样抛：NotSupportedException 正好，不能是别的东西包了一层。
-        await Assert.ThrowsAsync<NotSupportedException>(() => h.GetOrCreateSessionAsync("k", bad, default));
-        Assert.Equal(0, h.LiveCount);                   // 失败即摘条：不摘，这个 key 就永久死了
+        var ex = await Assert.ThrowsAsync<IOException>(() => h.GetOrCreateSessionAsync("k", bad, default));
+        Assert.Equal("测试注入的读盘失败", ex.Message);
+        Assert.Equal(0, h.LiveCount);           // 失败即摘条：不摘，这个 key 就永久死了
 
         // 同一个 key、换成合法 options：重新装配，拿到非 null。
         Assert.NotNull(await h.GetOrCreateSessionAsync("k", null, default));
         Assert.Equal(1, h.LiveCount);
+    }
+
+    [Fact]
+    public async Task Non_empty_Extensions_assembles_and_registers_handlers()
+    {
+        await using var h = NewHost();
+        var ext = new RecordingExtension((host, _) =>
+        {
+            host.On(AgentSessionEventKind.ToolEnded, _ => { });
+            return Task.CompletedTask;
+        });
+        var options = new AgentSessionOptions("k", string.Empty, Array.Empty<ITool>())
+        {
+            Extensions = new IExtension[] { ext },
+        };
+
+        var session = await h.GetOrCreateSessionAsync("k", options, default);
+
+        Assert.NotNull(session);
+        Assert.Equal(1, h.LiveCount);
+        Assert.True(session.HasExtensionHandlers(AgentSessionEventKind.ToolEnded));
     }
 
     // —— P5.4 Task 9：AgentSession 的 13 个成员 + BeginClosing + IModelPort 注入 ——
@@ -790,5 +811,17 @@ public sealed class SessionHostTests
         }
 
         public Task DeleteAsync(CancellationToken ct) => _inner.DeleteAsync(ct);
+    }
+
+    /// <summary>读盘恒抛 IOException 的 store：模拟装配期的真实失败点（步骤 ② 的 <c>ReadAllAsync</c>）。</summary>
+    private sealed class ThrowingReadStore : ISessionStore
+    {
+        public string? Location => "World_w1/sessions/k.jsonl";
+        public bool Exists => true;
+        public Task AppendAsync(FileEntry entry, CancellationToken ct) => Task.CompletedTask;
+        public Task<IReadOnlyList<FileEntry>> ReadAllAsync(CancellationToken ct)
+            => throw new IOException("测试注入的读盘失败");
+        public Task FlushAsync(CancellationToken ct) => Task.CompletedTask;
+        public Task DeleteAsync(CancellationToken ct) => Task.CompletedTask;
     }
 }

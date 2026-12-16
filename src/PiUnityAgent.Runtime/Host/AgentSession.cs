@@ -23,8 +23,9 @@ namespace PiUnityAgent.Runtime.Host;
 // AgentLoop / ToolRegistry（GetAvailableThinkingLevels / SetModel / SetThinkingLevel / SetGenerationParams /
 // SetModelScope / GetToolCatalogAsync / SetActiveTools / RunToolAsync）；P5.6 把上下文与压缩面的 8 个成员接上
 // ContextAssembler / AgentLoop（GetResourceCatalogAsync / GetContextUsageAsync / BuildContextPreviewAsync /
-// CompactAsync / AbortCompactionAsync / AbortBranchSummaryAsync / SetAutoCompactionEnabled / NavigateTreeAsync）
-// ——剩下的 12 个仍是带阶段号的 throw（P5.7 3 / P5.8 9）。
+// CompactAsync / AbortCompactionAsync / AbortBranchSummaryAsync / SetAutoCompactionEnabled / NavigateTreeAsync）；
+// P5.7 把扩展面的 3 个成员接上 ExtensionRegistry（RegisterExtensionAsync / ReloadAsync / HasExtensionHandlers）
+// ——剩下的 9 个仍是带阶段号的 throw（P5.8 9）。
 // 每个 throw 的 message 形如 "P5.4: RunAsync / 19 A.4"——阶段号取自 39 的归属表（spec §4.3 明写"x 是该成员在 39 里的
 // 归属阶段"），斜杠后是文档坐标，给 P5.3–P5.8 的 implementer 当入口索引。
 // 每个未接线的成员体只有一句 throw：不留待办标记、不返回默认值、不写空实现（反目标 §2.3——"看起来能跑"比"明确没写"贵得多）。
@@ -51,7 +52,9 @@ namespace PiUnityAgent.Runtime.Host;
 /// <see cref="GetContextUsageAsync"/> / <see cref="BuildContextPreviewAsync"/> / <see cref="CompactAsync"/> /
 /// <see cref="AbortCompactionAsync"/> / <see cref="AbortBranchSummaryAsync"/> / <see cref="SetAutoCompactionEnabled"/> /
 /// <see cref="NavigateTreeAsync"/> 转发 <see cref="AgentLoop"/>。
-/// <b>其余 12 个仍 <c>throw</c></b>（P5.7 3 / P5.8 9）。</para>
+/// <b>P5.7 的接线面</b>：<see cref="RegisterExtensionAsync"/> / <see cref="ReloadAsync"/> /
+/// <see cref="HasExtensionHandlers"/> 转发 <see cref="ExtensionRegistry"/>。
+/// <b>其余 9 个仍 <c>throw</c></b>（P5.8 9）。</para>
 /// <para><b>message 里的阶段号是契约，不是注释</b>（spec §4.3）：P5.3–P5.8 的 implementer 靠它分清"这里还没轮到"
 /// 与"这里写错了"。裸的 <see cref="NotImplementedException"/> 会被当成 bug 修，带阶段号的会被当成进度。</para>
 /// <para><b>构造函数 <c>internal</c></b>（spec §7.3）：<c>public</c> 类不给 mod 开构造口——mod 只能经
@@ -382,15 +385,15 @@ public sealed class AgentSession : IAgentSession
 
     /// <inheritdoc />
     public Task RegisterExtensionAsync(IExtension ext, CancellationToken ct)
-        => throw new NotImplementedException("P5.7: RegisterExtensionAsync / 19 A.5");
+        => _extensions.RegisterAsync(ext, ct);
 
     /// <inheritdoc />
     public Task ReloadAsync(ReloadScope scope, CancellationToken ct)
-        => throw new NotImplementedException("P5.7: ReloadAsync / 19 A.5c");
+        => _extensions.ReloadAsync(scope, ct);
 
     /// <inheritdoc />
     public bool HasExtensionHandlers(AgentSessionEventKind kind)
-        => throw new NotImplementedException("P5.7: HasExtensionHandlers / 19 A.5");
+        => _extensions.HasHandlers(kind);
 
     // —— 导出、诊断、隔离（19 A.5 / 23 §七）——
 

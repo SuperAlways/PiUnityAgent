@@ -30,9 +30,8 @@ namespace PiUnityAgent.Runtime.Host;
 /// 与 <see cref="AgentSession.DisposeAsync"/> 的口径一致。成功后所有权移交给 <see cref="AgentSession"/>
 /// （由它的 <c>DisposeAsync</c> 负责这六件），工厂不再碰。<c>events</c> 也进 <c>created</c>：它虽然是
 /// <c>IDisposable</c> 且没有非托管资源，"造到一半失败就不还"仍是漏——失败路径上谁来还只该有一处判据（<c>created</c>）。</para>
-/// <para><b><c>extensions</c> 这一步造 <see cref="ExtensionRegistry"/> 并挂目录贡献</b>（P5.7）：<see cref="AgentSessionOptions.Extensions"/>
-/// 非空仍直接抛 <see cref="NotSupportedException"/>（<c>RegisterAsync</c> 循环与删除该 throw 归 Task 10）；空列表只挂目录贡献。
-/// 造一个假 <c>IExtensionHost</c> 必须持有 <c>IExtension</c> 列表，等于把扩展注册搬进框架（Ruling 4 / <c>F2</c> 的口径）。</para>
+/// <para><b>第 ⑧ 步造 <see cref="ExtensionRegistry"/>、接目录贡献、依序 <c>RegisterAsync(options.Extensions)</c></b>（P5.7）：
+/// 注册失败原样上抛；失败倒序 Dispose 时 registry 最先拆（已含 <see cref="IExtension.DisposeAsync"/>）。</para>
 /// </remarks>
 internal static class AgentSessionFactory
 {
@@ -134,10 +133,13 @@ internal static class AgentSessionFactory
             created.Add(extensions);
             context.AttachExtensionCatalog(extensions.BuildCatalogContribution);
 
-            // 扩展注册（RegisterAsync 循环）归 Task 10：本步仍对非空 Extensions 明确拒绝
-            // （造一个假 host 必须持有 IExtension 列表，等于把扩展注册搬进框架，Ruling 4）。
+            // 第 ⑧ 步：依序注册 options.Extensions（P5.7）。RegisterAsync 自己持注册门与循环的注册租约；
+            // 任一扩展初始化失败原样上抛，finally 按 created 倒序释放（registry 最先拆，已含 IExtension.DisposeAsync）。
             if (options.Extensions is { Count: > 0 })
-                throw new NotSupportedException("P5.7: 扩展注册在 P5.7 落地");
+            {
+                foreach (var ext in options.Extensions)
+                    await extensions.RegisterAsync(ext, ct).ConfigureAwait(false);
+            }
 
             // "agent" —— 18 §二 第 ⑥ 步：收口。mod 唯一能看到的对象。
             trace?.Step("agent");

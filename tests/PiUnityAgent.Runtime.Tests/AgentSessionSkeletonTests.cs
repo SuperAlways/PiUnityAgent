@@ -14,7 +14,8 @@ namespace PiUnityAgent.Runtime.Tests;
 // 对外收口对象（P5.1 Task 4）：这一阶段它只有形状——55 个成员里绝大多数 throw，真行为是 DisposeAsync（P5.1）
 // 与 7 个 facts 成员（P5.2 转发到 SessionFacts）+ Subscribe（P5.3 转发到 EventDispatcher）+ 运行面 13 个成员
 // （P5.4 转发到 AgentLoop / SessionState / TriggerQueue）+ 模型 / 工具面 13 个成员（P5.5 转发到 ModelRuntime /
-// AgentLoop / ToolRegistry）+ 上下文 / 压缩面 8 个成员（P5.6 转发到 ContextAssembler / AgentLoop）。
+// AgentLoop / ToolRegistry）+ 上下文 / 压缩面 8 个成员（P5.6 转发到 ContextAssembler / AgentLoop）+ 扩展面 3 个成员
+// （P5.7 转发到 ExtensionRegistry）。
 // 三件断言：① 四个面都实现了、且对外成员正好 55 个（23 + 23 + 9）；② 每个<b>还没接线</b>的 throw 都写明归属阶段——
 // 否则 P5.3–P5.8 会把"还没轮到"当成 bug 修；③ DisposeAsync 幂等、且真把五个部件释放了。
 public sealed class AgentSessionSkeletonTests
@@ -48,7 +49,7 @@ public sealed class AgentSessionSkeletonTests
     public void Every_member_throws_with_its_owning_stage()
     {
         // P5.2 接线的 7 个 + P5.3 的 Subscribe + P5.4 的 13 个运行面成员 + P5.5 的 13 个模型 / 工具成员
-        // + P5.6 的 8 个上下文 / 压缩成员 + 唯一有真行为的 DisposeAsync = 43 个不抛的成员。
+        // + P5.6 的 8 个上下文 / 压缩成员 + P5.7 的 3 个扩展面成员 + 唯一有真行为的 DisposeAsync = 46 个不抛的成员。
         var implemented = new[]
         {
             nameof(IAgentSessionRead.SessionFile),              // P5.2 → SessionFacts.SessionFile
@@ -94,25 +95,28 @@ public sealed class AgentSessionSkeletonTests
             nameof(IAgentSessionControl.AbortBranchSummaryAsync), // P5.6 → AgentLoop.AbortBranchSummaryAsync
             nameof(IAgentSessionControl.SetAutoCompactionEnabled), // P5.6 → AgentLoop.SetAutoCompactionEnabled
             nameof(IAgentSessionControl.NavigateTreeAsync),     // P5.6 → AgentLoop.NavigateTreeAsync
+            nameof(IAgentSessionAdmin.RegisterExtensionAsync),  // P5.7 → ExtensionRegistry.RegisterAsync
+            nameof(IAgentSessionAdmin.ReloadAsync),             // P5.7 → ExtensionRegistry.ReloadAsync
+            nameof(IAgentSessionAdmin.HasExtensionHandlers),    // P5.7 → ExtensionRegistry.HasHandlers
         };
 
         var members = PublicMembers(typeof(AgentSession))
             .Where(m => !implemented.Contains(MemberName(m), StringComparer.Ordinal))
             .ToArray();
 
-        // 55 减掉 43 个已接线 = 12 个 throw（P5.7 3 / P5.8 9）。这个数字变了只有两种可能：接了一个（该改台账）或漏了一个（该红）。
-        Assert.Equal(12, members.Length);
+        // 55 减掉 46 个已接线 = 9 个 throw（P5.8 9）。这个数字变了只有两种可能：接了一个（该改台账）或漏了一个（该红）。
+        Assert.Equal(9, members.Length);
         foreach (var m in members)
         {
             var ex = Assert.Throws<TargetInvocationException>(() => m.Invoke(NewSkeleton(), BuildArgs(m)));
             var inner = Assert.IsType<NotImplementedException>(ex.InnerException);
-            Assert.Matches(@"^P5\.[2-8]:", inner.Message);
+            Assert.Matches(@"^P5\.8:", inner.Message);
 
             // message 里点名的是成员自己（属性访问器去掉 get_ 前缀）——防"整段复制后忘改名字"。
             Assert.Contains(MemberName(m), inner.Message, StringComparison.Ordinal);
         }
 
-        // 反过来钉一次台账：43 个已接线的名字必须真的在 55 个成员里（否则除名写错一个字母，
+        // 反过来钉一次台账：46 个已接线的名字必须真的在 55 个成员里（否则除名写错一个字母，
         // 那一条就会被当成"已经接好"而永远不再被这条测试看到）。
         var all = PublicMembers(typeof(AgentSession)).Select(MemberName).ToArray();
         foreach (var name in implemented)
