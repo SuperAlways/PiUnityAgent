@@ -41,6 +41,9 @@ namespace PiUnityAgent.Runtime.Host.Assembly;
 /// Guard 链（<see cref="CheckGuardAsync"/>）、程序化调用（<see cref="RunToolAsync"/>）、嵌套调用
 /// （<see cref="ExecuteNestedAsync"/> / <see cref="TryTakeNestedCalls"/>）。嵌套调用走完整管线
 /// （<c>Core.Agent.ToolExecution.RunToolCallAsync</c>），事件由本类自己发（嵌套不经过 <c>AgentLoop</c> 的 emit）。</para>
+/// <para><b>写保护预写（P5.8）</b>：顶层 <c>Accumulative</c> 预写在适配器里（<see cref="ExecuteFromCoreAsync"/>）——
+/// 调工具之前先写 <c>tool_pending</c> → <c>tool_dispatched</c>，预写前有未裁决隔离则直接回 <c>IsError</c> 结果；
+/// 嵌套与程序化调用（<see cref="RunToolAsync"/> / <see cref="ExecuteNestedAsync"/>）由 <c>AsyncLocal</c> 标记抑制，不预写。</para>
 /// </remarks>
 internal sealed class ToolRegistry : IDisposable
 {
@@ -84,6 +87,12 @@ internal sealed class ToolRegistry : IDisposable
 
     /// <summary>当前正在执行的父递归器（<c>AsyncLocal</c>：流向异步子调用，嵌套调用靠它决定记到哪个递归器）。</summary>
     private readonly AsyncLocal<NestedCallRecorder?> _currentNested = new AsyncLocal<NestedCallRecorder?>();
+
+    /// <summary>抑制写保护预写（程序化 / 嵌套调用）：<c>true</c> = 不写 <c>tool_pending</c> / <c>tool_dispatched</c>（P5.8，spec §4.2.1）。</summary>
+    private readonly AsyncLocal<bool> _suppressJournal = new AsyncLocal<bool>();
+
+    /// <summary>正在执行的顶层 <c>Accumulative</c> 写（<see cref="InFlightWrite"/> 的后备字段；<see cref="Volatile"/> 读写）。</summary>
+    private ToolInvocation? _inFlightWrite;
 
     private bool _disposed;
 
@@ -159,6 +168,10 @@ internal sealed class ToolRegistry : IDisposable
     /// <summary>全注册表的适配器快照（注册序）：<see cref="RunToolAsync"/> 与嵌套调用的解析范围 = 全注册表。</summary>
     /// <remarks>只在构造 / <see cref="AddTool"/> / undo 时换引用（旧快照不变）；读侧用 <see cref="Volatile.Read{T}(ref T)"/>，不抛（已销毁也照常读）。</remarks>
     internal IReadOnlyList<AgentTool> AllAgentTools => Volatile.Read(ref _allAgentTools);
+
+    /// <summary>当前正在执行的顶层 <c>Accumulative</c> 调用（没有 → <c>null</c>）；<c>AbortAsync</c> 的「在飞写」判据（P5.8 Task 9）。</summary>
+    /// <remarks>写者只有 <see cref="ExecuteFromCoreAsync"/>（预写成功后置入、工具返回 / 异常后清空）；读侧任意线程，走 <see cref="Volatile.Read{T}(ref T)"/>。</remarks>
+    internal ToolInvocation? InFlightWrite => Volatile.Read(ref _inFlightWrite);
 
     /// <summary>这个工具是不是累加型副作用（<see cref="SideEffectKind.Accumulative"/>）：扫<b>全注册表</b>，不只看 active。</summary>
     /// <param name="toolName">工具名；<c>null</c> / 空串 / 未注册 → <c>false</c>。</param>
@@ -550,8 +563,18 @@ internal sealed class ToolRegistry : IDisposable
         var outcome = new AgentToolCallOutcome(toolCall, AgentToolResult.FromError("tool execution failed"), true);
         try
         {
-            outcome = await ToolExecution.RunToolCallAsync(
-                toolCall, AllAgentTools, syntheticAssistant, context, config, ct).ConfigureAwait(false);
+            // 程序化调用不预写（spec §4.2.1）：不进对话历史，没有 tool_result 能闭环 pending。
+            var previousSuppress = _suppressJournal.Value;
+            _suppressJournal.Value = true;
+            try
+            {
+                outcome = await ToolExecution.RunToolCallAsync(
+                    toolCall, AllAgentTools, syntheticAssistant, context, config, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _suppressJournal.Value = previousSuppress;
+            }
         }
         finally
         {
@@ -677,8 +700,18 @@ internal sealed class ToolRegistry : IDisposable
                 ParentCallId = parent.ToolCallId,
             });
 
-            outcome = await ToolExecution.RunToolCallAsync(
-                toolCall, AllAgentTools, syntheticAssistant, context, config, ct).ConfigureAwait(false);
+            // 嵌套调用不预写（spec §4.2.1）：子调用的结果不是 toolResult message，写 pending 会永远闭不了环。
+            var previousSuppress = _suppressJournal.Value;
+            _suppressJournal.Value = true;
+            try
+            {
+                outcome = await ToolExecution.RunToolCallAsync(
+                    toolCall, AllAgentTools, syntheticAssistant, context, config, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                _suppressJournal.Value = previousSuppress;
+            }
 
             _events.Publish(AgentSessionEventKind.ToolEnded, new ToolEndedPayload
             {
@@ -747,14 +780,20 @@ internal sealed class ToolRegistry : IDisposable
     }
 
     /// <summary>适配器 Execute 的落点（spec §4.10 / §4.12）：拿到 <see cref="ToolInvocation"/> 后按是否嵌套建上下文并调工具。</summary>
-    private Task<AgentToolResult> ExecuteFromCoreAsync(ITool tool, ToolInvocation invocation, CancellationToken ct)
+    /// <remarks>
+    /// <para><b>写保护预写（P5.8，spec §4.2.1）</b>：只有顶层 <c>Accumulative</c> 才预写——先查未裁决隔离（有则直接回
+    /// <c>IsError</c> 的结果，不写 pending、不调工具），再依次写 <c>tool_pending</c> → <c>tool_dispatched</c>，两条都落盘后
+    /// 才调 <see cref="ITool.ExecuteAsync"/>。预写抛异常照常上抛，由 <see cref="ToolAdapter"/> 的 catch 归一成
+    /// <c>tool_execution_failed</c>（工具不执行）。嵌套 / 程序化调用由 <c>_suppressJournal</c> 抑制，不走预写。</para>
+    /// </remarks>
+    private async Task<AgentToolResult> ExecuteFromCoreAsync(ITool tool, ToolInvocation invocation, CancellationToken ct)
     {
         var inherited = _currentNested.Value;
         if (inherited is not null)
         {
             // 嵌套子工具：ExecuteNestedAsync 已把局部递归器设进 AsyncLocal → 直接用它建上下文。
             var nestedCtx = new ToolContext(_facts, _state, _sessionKey, invocation, inherited, this);
-            return tool.ExecuteAsync(invocation, nestedCtx, ct);
+            return await tool.ExecuteAsync(invocation, nestedCtx, ct).ConfigureAwait(false);
         }
 
         // 顶层调用：复用 Guard 那一步登记的递归器（没有才新建并登记进暂存表）；调用期间设进 AsyncLocal，
@@ -764,7 +803,26 @@ internal sealed class ToolRegistry : IDisposable
         try
         {
             var ctx = new ToolContext(_facts, _state, _sessionKey, invocation, recorder, this);
-            return tool.ExecuteAsync(invocation, ctx, ct);
+
+            if (!_suppressJournal.Value && tool.SideEffect == SideEffectKind.Accumulative)
+            {
+                // 有未裁决隔离 → 暂停后续累加写（23 §七）：回 IsError 结果让模型知道，不写 pending、不调工具。
+                if (Quarantine.HasUnresolvedQuarantine(_facts))
+                    return AgentToolResult.FromError("存在未裁决的隔离写，后续 Accumulative 写已暂停；先调用 ResolveQuarantineAsync 裁决");
+
+                await Quarantine.AppendPendingAsync(_facts, tool, invocation).ConfigureAwait(false);
+                await Quarantine.AppendDispatchedAsync(_facts, invocation).ConfigureAwait(false);
+                Volatile.Write(ref _inFlightWrite, invocation);
+            }
+
+            try
+            {
+                return await tool.ExecuteAsync(invocation, ctx, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                Volatile.Write(ref _inFlightWrite, null);
+            }
         }
         finally
         {

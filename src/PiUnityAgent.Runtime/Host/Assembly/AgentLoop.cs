@@ -642,6 +642,7 @@ internal sealed class AgentLoop : IDisposable
             State.SetThinkingLevel(projection.ThinkingLevel);
             State.SetContextTokens(null);
             State.PublishMessages(BuildPublished(projection, options, context, State, path));
+            RefreshWriteCounts();   // 新分支上的 pending / quarantine 计数（P5.8 写保护）
 
             // ⑨ 最后发 Navigated（ToLeafId 取当前 leaf：label 之后是 label 的 id）
             dispatcher.Publish(
@@ -932,6 +933,17 @@ internal sealed class AgentLoop : IDisposable
         }
 
         SignalIdle();
+    }
+
+    /// <summary>刷新写保护计数（<c>Status.PendingWriteCount</c> / <c>UnresolvedQuarantineCount</c>）：扫当前分支现算，幂等（P5.8，spec §4.2.1）。</summary>
+    /// <remarks>
+    /// <para><b>调用点都是离散点</b>：<c>EmitAsync</c> 的 <c>MessageEnd</c> 落盘 <see cref="ToolResultMessage"/> 之后、
+    /// <c>NavigateTreeAsync</c> 重投影之后、<c>RunCoreAsync</c> ⑧ 收尾与 <c>finally</c>（<c>SignalIdle</c> 之前）。</para>
+    /// <para><b>已 <c>Dispose</c> 的 loop 跳过</b>：字段已置空，而关闭超时后仍在飞的 run 收尾还会走到这里——不能抛。</para>
+    /// </remarks>
+    private void RefreshWriteCounts()
+    {
+        if (_facts is { } facts) Quarantine.RefreshCounts(facts, State);
     }
 
     /// <summary>跑一次 run：投影 → <c>Core.AgentLoop.RunAsync</c> → <c>RunResult</c>（spec §4.2 的九步）。</summary>
@@ -1278,6 +1290,9 @@ internal sealed class AgentLoop : IDisposable
                                     TimestampUtcTicks = entry.TimestampUtcTicks,
                                 });
 
+                            // tool_result 落盘闭环 tool_pending：刷新写保护计数（P5.8，spec §4.2.1）。
+                            if (message is ToolResultMessage) RefreshWriteCounts();
+
                             // ④ 定稿之后半成品清空（§4.6 的 MessageEnd 四步）。放在发事件之后：订阅者读 partial 时它还是这条。
                             State.SetPartial(null);
 
@@ -1402,6 +1417,7 @@ internal sealed class AgentLoop : IDisposable
 
                 var left = Queue.Clear();
                 RefreshQueueState();
+                RefreshWriteCounts();
 
                 var status =
                     runToken.IsCancellationRequested || lastAssistant?.StopReason == StopReason.Aborted ? RunStatus.Aborted
@@ -1437,6 +1453,9 @@ internal sealed class AgentLoop : IDisposable
             }
             finally
             {
+                // 收尾兜底刷新写保护计数（幂等）：即使 ④–⑧ 中途抛，计数也不停在旧值（在 SignalIdle 之前，等者醒来看到新值）。
+                RefreshWriteCounts();
+
                 // ③ 的收尾：摘 _activeRun → Dispose CTS → 完成收口信号 → 叫醒空闲等待者。
                 // 放在放门之前：AbortAsync 的"等一次收口"等到这里为止，此时 run 的状态与事件都已收完。
                 FinishActiveRun(active);

@@ -426,6 +426,33 @@ public sealed class SessionStateTests
         Assert.Equal(3, state.Status.ResourceErrorCount);
     }
 
+    [Fact]
+    public void Pending_write_and_unresolved_quarantine_setters_replace_snapshot_and_skip_same_value()
+    {
+        var (state, _) = NewState();
+        Assert.True(state.Status.IsIdle);
+
+        state.SetPendingWriteCount(2);
+        Assert.Equal(2, state.Status.PendingWriteCount);
+        Assert.True(state.Status.IsIdle);                    // PendingWriteCount 不参与 IsIdle（只有未裁决隔离才影响）
+        var afterPending = state.Status;
+        state.SetPendingWriteCount(2);                       // 同值早退：不换引用
+        Assert.Same(afterPending, state.Status);
+
+        state.SetUnresolvedQuarantineCount(1);
+        Assert.Equal(1, state.Status.UnresolvedQuarantineCount);
+        Assert.True(state.Status.HasUnresolvedQuarantine);
+        Assert.False(state.Status.IsIdle);                   // 有未裁决隔离 → 不算空闲（23 §七）
+        var afterQuarantine = state.Status;
+        state.SetUnresolvedQuarantineCount(1);               // 同值早退：不换引用
+        Assert.Same(afterQuarantine, state.Status);
+
+        state.SetUnresolvedQuarantineCount(0);
+        Assert.False(state.Status.HasUnresolvedQuarantine);
+        Assert.True(state.Status.IsIdle);
+        Assert.Equal(2, state.Status.PendingWriteCount);     // 只动自己的字段
+    }
+
     private static (SessionState State, EventDispatcher Events) NewState()
     {
         var events = new EventDispatcher(Key);

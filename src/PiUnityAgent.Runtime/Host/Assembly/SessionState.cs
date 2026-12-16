@@ -240,6 +240,32 @@ internal sealed class SessionState
         }
     }
 
+    /// <summary>换"未决的 Accumulative 写数"（<c>Status.PendingWriteCount</c>；P5.8 写保护，spec §4.2.1）。</summary>
+    /// <remarks>同值早退不换引用（<c>19</c> §四）。不进 <c>IsIdle</c>（只有未裁决隔离让它为 false，<c>23</c> §七）。</remarks>
+    internal void SetPendingWriteCount(int count)
+    {
+        lock (_gate)
+        {
+            var current = Volatile.Read(ref _status);
+            if (current.PendingWriteCount == count) return;
+
+            Volatile.Write(ref _status, current with { PendingWriteCount = count });
+        }
+    }
+
+    /// <summary>换"未裁决的隔离数"（<c>Status.UnresolvedQuarantineCount</c>；P5.8 写保护，spec §4.2.1）。</summary>
+    /// <remarks>同值早退不换引用（<c>19</c> §四）。<c>IsIdle</c> 派生读 <c>HasUnresolvedQuarantine</c>，故 &gt; 0 时不算空闲。</remarks>
+    internal void SetUnresolvedQuarantineCount(int count)
+    {
+        lock (_gate)
+        {
+            var current = Volatile.Read(ref _status);
+            if (current.UnresolvedQuarantineCount == count) return;
+
+            Volatile.Write(ref _status, current with { UnresolvedQuarantineCount = count });
+        }
+    }
+
     /// <summary>换思考档位（spec §4.4 #14）。</summary>
     internal void SetThinkingLevel(ThinkingLevel level)
     {
