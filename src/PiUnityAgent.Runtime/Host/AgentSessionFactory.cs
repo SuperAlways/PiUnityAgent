@@ -106,6 +106,10 @@ internal static class AgentSessionFactory
             // ToolRegistry 要写 Status.ActiveToolNames、第 ⑤ 步的 loop 要拿同一份 Status / Messages。与 events 同源用业务键 key。
             var state = new SessionState(key, events);
 
+            // 存档世代（P5.9 spec §4.5 / G6）：宿主可选实现 IWorldGenerationSource；不实现 → 0（D-288 的默认值不变）。
+            // 每次 run 起点由 AgentLoop.RunCoreAsync 再读一次（换档 / 过月后的世代反映到 Status）。
+            state.SetWorldGeneration((host as IWorldGenerationSource)?.WorldGeneration ?? 0);
+
             // 恢复：文件在就先整份读出来（ReadAllAsync 的第 0 个元素是 header，LoadFrom 自己取它的 Id）。
             // Exists 只在这里问一次（裁决 9 只禁 SessionFacts 内部调它）——懒创建之后"文件在不在"由
             // SessionFacts 的 _headerWritten 自己记，不再问盘。

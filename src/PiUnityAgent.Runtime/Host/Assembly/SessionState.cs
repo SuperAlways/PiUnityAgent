@@ -105,6 +105,24 @@ internal sealed class SessionState
             new PhaseChangedPayload { From = from, To = phase });
     }
 
+    /// <summary>换存档世代（<c>Status.WorldGeneration</c>；P5.9 spec §4.5 / D-288 的 P5.9 侧）：锁内同值早退，不碰心跳、不发事件。</summary>
+    /// <remarks>
+    /// <para><b>与 <see cref="SetPhase"/> 分开</b>：世代变化不是阶段迁移——不写 <c>LastHeartbeatTicks</c>，
+    /// 也不发 <c>PhaseChanged</c>；读 <see cref="Status"/> 的下一次快照自然看见新值（<c>19</c> §四：离散点换引用）。</para>
+    /// <para><b>写点</b>：<c>AgentSessionFactory.BuildAsync</c> 建 <see cref="SessionState"/> 后读一次宿主源，
+    /// <c>AgentLoop.RunCoreAsync</c> 每次 run 起点再读一次——源是宿主可选的 <c>IWorldGenerationSource</c>；不实现的宿主写 0。</para>
+    /// </remarks>
+    internal void SetWorldGeneration(long generation)
+    {
+        lock (_gate)
+        {
+            var current = Volatile.Read(ref _status);
+            if (current.WorldGeneration == generation) return;      // 同值：不换引用（<c>19</c> §四）
+
+            Volatile.Write(ref _status, current with { WorldGeneration = generation });
+        }
+    }
+
     /// <summary>整份替换消息列表（run 开始投影完 / 压缩后重投影）。</summary>
     /// <remarks>
     /// <para><b>接管引用，不复制</b>：调用方是 <c>Projector</c>，每次都给一份新数组；

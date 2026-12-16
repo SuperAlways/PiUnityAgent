@@ -1605,6 +1605,12 @@ internal sealed class AgentLoop : IDisposable
             var repeatGuard = _repeat!;
             var snapshots = _snapshots!;
 
+            // 存档世代（P5.9 spec §4.5 / §7.2-8）：每次 run 起点从宿主源再读一次，换档 / 过月后的世代反映到 Status。
+            // 局部捕获 _host（Dispose 会把它置 null）：null 或宿主不实现 IWorldGenerationSource 时保持当前快照值（工厂已写过 0）。
+            var generationHost = _host;
+            if (generationHost is IWorldGenerationSource generationSource)
+                State.SetWorldGeneration(generationSource.WorldGeneration);
+
             // R16 每 run 清零（36 §3.3）：上一轮的重复计数不跨 run 继承；策略不清（mod 声明、框架执行）。
             repeatGuard.Reset();
 

@@ -471,20 +471,43 @@ public sealed class SessionHostTests
         Assert.Equal(snapshot.Id, entries[1].ParentId);
     }
 
-    /// <summary>spec §4.4 第 11 行 / §8-1：<c>WorldGeneration</c> 在 P5.4 <b>恒 0</b>（无生产者，P5.9 才写）——不许顺手写脏。</summary>
+    /// <summary>T11（到期改写，spec §4.5 / §4.10，D-279）：<c>WorldGeneration</c> 来自可选的宿主源
+    /// <see cref="IWorldGenerationSource"/>——默认 <see cref="TestHost"/> 不实现 → 0；实现的宿主：新建会话读一次、每次 run 起点再读一次。</summary>
     [Fact]
-    public async Task Status_WorldGeneration_is_zero_and_documented()
+    public async Task Status_WorldGeneration_comes_from_the_optional_host_source()
     {
+        // ① 默认 TestHost（不实现 IWorldGenerationSource）建会话 + 跑一轮 → 仍是 0。
+        var defaultPort = new FauxModelPort();
+        await using (var h = NewModelHost(defaultPort))
+        {
+            var session = await h.GetOrCreateSessionAsync("k", FauxOptions("k"), default);
+
+            Assert.Equal(0, session.Status.WorldGeneration);           // 跑之前
+
+            defaultPort.Faux.SetResponses(Reply("ok"));
+            await session.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+
+            Assert.Equal(0, session.Status.WorldGeneration);           // 跑完一轮仍是 0
+        }
+
+        // ② 宿主实现 IWorldGenerationSource（值 7）→ 新建会话即读到 7；
+        // ③ 宿主改 8 → 下一次 run 起点刷新为 8（不跑就不变）。
         var port = new FauxModelPort();
-        await using var h = NewModelHost(port);
-        var session = await h.GetOrCreateSessionAsync("k", FauxOptions("k"), default);
+        var worldHost = new WorldHost(new TestHost());
+        await using (var h = new SessionHost(worldHost, new PiSettings(), "w1", null, TestModelRuntime.ForFaux(port.Faux, worldHost)))
+        {
+            var session = await h.GetOrCreateSessionAsync("k", FauxOptions("k"), default);
 
-        Assert.Equal(0, session.Status.WorldGeneration);           // 跑之前
+            Assert.Equal(7, session.Status.WorldGeneration);
 
-        port.Faux.SetResponses(Reply("ok"));
-        await session.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+            worldHost.WorldGeneration = 8;
+            Assert.Equal(7, session.Status.WorldGeneration);           // 工厂只读一次；run 起点才再读
 
-        Assert.Equal(0, session.Status.WorldGeneration);           // 跑完一轮仍是 0
+            port.Faux.SetResponses(Reply("ok"));
+            await session.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+
+            Assert.Equal(8, session.Status.WorldGeneration);
+        }
     }
 
     /// <summary>T23：<c>GetCurrentPartialAsync</c> 转发 <c>State.Partial</c>——慢流中非 null，run 之后 null。</summary>
@@ -770,6 +793,21 @@ public sealed class SessionHostTests
             MinTokenSize = 1,
             MaxTokenSize = 1,
         }));
+
+    /// <summary>测试内可设世代的假宿主：四样能力转发给内部 <see cref="TestHost"/>，并实现 <see cref="IWorldGenerationSource"/>（默认 7）。</summary>
+    private sealed class WorldHost : IPiUnityHost, IWorldGenerationSource
+    {
+        private readonly TestHost _inner;
+
+        internal WorldHost(TestHost inner) => _inner = inner;
+
+        public IFileStore Files => _inner.Files;
+        public ILlmTransport Transport => _inner.Transport;
+        public IMainThread MainThread => _inner.MainThread;
+        public ISnapshotSource Snapshot => _inner.Snapshot;
+
+        public long WorldGeneration { get; set; } = 7;
+    }
 
     /// <summary>记录 store 调用顺序（"append" / "flush"），并可探测 flush 那一刻的会话 Phase（测"③ 在等门之后"）。</summary>
     private sealed class RecordingStore : ISessionStore

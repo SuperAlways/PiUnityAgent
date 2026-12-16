@@ -143,7 +143,7 @@ public sealed class SessionStateTests
         Assert.Equal(AgentPhase.Thinking, status.Phase);
         Assert.False(status.IsStreaming);
 
-        Assert.Equal(0, status.WorldGeneration);              // P5.9
+        Assert.Equal(0, status.WorldGeneration);              // 默认 0，宿主可写
         Assert.False(status.IsCompacting);                    // P5.6
         Assert.False(status.IsRetrying);                      // P5.8
         Assert.Equal(0, status.RetryAttempt);                 // P5.8
@@ -576,6 +576,28 @@ public sealed class SessionStateTests
 
         state.SetCacheWarmingStatus(null);
         Assert.Null(state.Status.CacheWarming);
+    }
+
+    [Fact]
+    public void SetWorldGeneration_same_value_keeps_status_reference_and_heartbeat()
+    {
+        var (s, events) = NewState();
+        var got = new List<AgentSessionEvent>();
+        using var _ = events.Subscribe(got.Add, kinds: null);
+
+        s.SetWorldGeneration(7);
+        Assert.Equal(7, s.Status.WorldGeneration);
+        var status = s.Status;
+        var hb = status.LastHeartbeatTicks;
+        s.SetWorldGeneration(7);
+        Assert.Same(status, s.Status);
+        Assert.Equal(hb, s.Status.LastHeartbeatTicks);
+        s.SetWorldGeneration(8);
+        Assert.NotSame(status, s.Status);
+        Assert.Equal(8, s.Status.WorldGeneration);
+        Assert.Equal(hb, s.Status.LastHeartbeatTicks);      // 换值也不碰心跳（与 SetPhase 分开）
+        Assert.Equal(0, events.Count);                     // 不发事件
+        Assert.Empty(got);
     }
 
     [Fact]
