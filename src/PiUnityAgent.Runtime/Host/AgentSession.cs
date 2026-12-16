@@ -470,6 +470,18 @@ public sealed class AgentSession : IAgentSession
     /// 首个原因优先：容器先带原因调过之后，<see cref="DisposeAsync"/> 第 ① 步的默认调用不覆盖它、也不重复发事件。</remarks>
     internal void BeginClosing(SessionCloseReason reason = SessionCloseReason.ModRequested) => _loop.BeginClosing(reason);
 
+    /// <summary>帧泵入口（<c>internal</c>，P5.9 spec §4.3）：宿主每帧经 <see cref="SessionHost.OnFrame"/> 调一次，本帧最多送 64 条事件。</summary>
+    /// <param name="nowTicks"><c>Stopwatch.GetTimestamp()</c> 口径；本阶段只透传（Task 5 的看门狗在此行之后消费）。</param>
+    /// <remarks>
+    /// <b>每帧上限 64 是 <c>21</c> §7.5 的契约</b>：<see cref="EventDispatcher.Drain"/> 在<b>调用线程</b>上回调订阅者
+    /// （Unity 主线程 / Net8 主循环），多的留在队列里下一帧继续；分发器已作废时 <c>Drain</c> 返回 0、不抛。
+    /// </remarks>
+    internal void OnFrame(long nowTicks)
+    {
+        _ = nowTicks;                      // 留给 Task 5 的看门狗（_loop.WatchdogTick(nowTicks)）
+        _dispatcher.Drain(64);
+    }
+
     /// <summary>关闭五步：① 标 closing → ② abort → ②′ 等门（带超时）→ ③ flush → ④ 作废订阅并倒序释放五个部件；<b>任何一步抛都不中断后续步骤</b>，走完再汇总上抛。</summary>
     /// <remarks>
     /// <para><b>①②②′ 在最前</b>（spec §4.9 / <c>23</c> 附二）：<see cref="BeginClosing"/> 拒收新触发（幂等，<c>SessionHost</c>

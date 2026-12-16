@@ -16,6 +16,8 @@ namespace PiUnityAgent.Runtime.Host;
 // 容器关闭路径按场景给 SessionClosing 原因（SetWorld → WorldChanged；CloseAll / DisposeAsync → Shutdown；Delete 走 DisposeAsync 默认 ModRequested）。
 // 唯一有并发语义的地方：五步换档与 GetOrCreate 必须串行，否则换档窗口里来的 GetOrCreate 会拿到旧档的会话
 // （新会话带着旧档的 store 进新档：串档且不报错，17 §二之三 10 / ledger Ruling 1）。
+// P5.9：实现 IFramePump（不是 ISessionHost 成员，5 成员不动）——构造时若宿主实现 IFramePumpHost 就注册自己；
+// DisposeAsync 注销一次（含异常路径；Interlocked 标记）；OnFrame 对每个已完成装配的 live 会话调 AgentSession.OnFrame（Drain(64)）。
 
 /// <summary>会话容器与入口（<c>18</c> §<c>ISessionHost</c>，<b>5 个成员 + 销毁</b>，spec §4.1）。</summary>
 /// <remarks>
@@ -36,9 +38,17 @@ namespace PiUnityAgent.Runtime.Host;
 /// <see cref="WorldId"/>，后者不动它（"读另一个存档" vs "退回主菜单"）。五步顺序不可拆，所以必须是方法而不是"改一个属性"
 /// （<c>17</c> §二之三 10 / <c>20</c> §10.3）。</para>
 /// </remarks>
-public sealed class SessionHost : ISessionHost
+public sealed class SessionHost : ISessionHost, IFramePump
 {
     private readonly IPiUnityHost _host;
+
+    // 帧泵的宿主注册面（P5.9 spec §4.3）：宿主实现 IFramePumpHost 时在 ctor 末位注册、DisposeAsync 注销一次；
+    // 不实现（如 TestHost）时为 null，行为与 P5.8 相同（测试手动 Drain 仍可）。
+    private readonly IFramePumpHost? _pumpHost;
+
+    // 注销只做一次（Interlocked.Exchange 置位）：首次 DisposeAsync 即便 CloseLiveAsync 抛也已注销；
+    // 重复 DisposeAsync / 并发 DisposeAsync 不再重复调 UnregisterFramePump。
+    private int _framePumpUnregistered;
 
     // 每 mod root 一份的 Host 级配置（18 §PiSettings）。P5.8 起经 GetOrCreateSessionAsync → AgentSessionFactory.BuildAsync
     // → AgentLoop 下传（HealthPolicy / RetryPolicy 已在 loop 上生效）；MaxConcurrentRuns / ColdAfter / IdleThreadTimeout 仍归后续阶段。
@@ -97,6 +107,14 @@ public sealed class SessionHost : ISessionHost
         _crashLog = new CrashLog(_host.Files);
         // 顺序：先判空赋值 _host，再拿它建运行时（new ModelRuntime(null) 的 ArgumentNullException 会指向 models 而不是 host）。
         _models = models ?? new ModelRuntime(_host);
+
+        // 帧泵注册（P5.9 spec §4.3）：所有 ctor 都汇聚到这里；宿主可选实现 IFramePumpHost，
+        // 不支持就只是不注册（不抛、不改任何既有行为）。
+        if (_host is IFramePumpHost p)
+        {
+            _pumpHost = p;
+            p.RegisterFramePump(this);
+        }
     }
 
     /// <inheritdoc />
@@ -307,20 +325,71 @@ public sealed class SessionHost : ISessionHost
     /// </remarks>
     public async ValueTask DisposeAsync()
     {
+        // 只有首次进入关闭路径的调用才注销帧泵（含 CloseLiveAsync 抛的异常路径）；重复调用的 unregister 保持 false。
+        var unregister = false;
         await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (_disposed) return;
-
-            // 销毁 = 关闭 + 标记，与 SetWorldAsync 同一套五步。这里没有 ct 可用（IAsyncDisposable 的无参形状），
-            // 所以给 None：销毁不设取消窗口，半截的关闭与没关闭一样糟。原因 = Shutdown（spec §4.8.3）。
-            await CloseLiveAsync(CancellationToken.None, SessionCloseReason.Shutdown).ConfigureAwait(false);
-            _disposed = true;
+            if (!_disposed)
+            {
+                try
+                {
+                    // 销毁 = 关闭 + 标记，与 SetWorldAsync 同一套五步。这里没有 ct 可用（IAsyncDisposable 的无参形状），
+                    // 所以给 None：销毁不设取消窗口，半截的关闭与没关闭一样糟。原因 = Shutdown（spec §4.8.3）。
+                    await CloseLiveAsync(CancellationToken.None, SessionCloseReason.Shutdown).ConfigureAwait(false);
+                    _disposed = true;
+                }
+                finally
+                {
+                    unregister = true;   // 首次尝试无论成败都要摘掉帧泵：已销毁的容器不该再被宿主每帧推
+                }
+            }
         }
         finally
         {
             _gate.Release();
+            if (unregister) UnregisterOnce();
         }
+    }
+
+    /// <summary>帧泵入口（<see cref="IFramePump"/>，P5.9 spec §4.3）：宿主每帧对每个装配完成的 live 会话调一次 <see cref="AgentSession.OnFrame"/>。</summary>
+    /// <param name="nowTicks"><c>Stopwatch.GetTimestamp()</c> 口径（本阶段只透传，Task 5 的看门狗消费）。</param>
+    /// <remarks>
+    /// <para><b>只碰已完成装配的条目</b>：<see cref="Lazy{T}.IsValueCreated"/> 为 false（装配中）或 Task 未成功完成（失败 / 取消）的条目
+    /// 一律跳过——<c>OnFrame</c> 不阻塞、不触发 Lazy 工厂、不抛（帧泵在宿主帧循环里，不能被一个坏会话拖死）。</para>
+    /// <para><b><c>_live</c> 不持门</b>：先 <see cref="ConcurrentDictionary{TKey, TValue}.ToArray"/> 拍快照再遍历，
+    /// 与换档 / 全关并发时也不会枚举到一半被改；单个会话的异常吞掉，不影响同帧其余会话。</para>
+    /// </remarks>
+    public void OnFrame(long nowTicks)
+    {
+        var entries = _live.ToArray();
+        foreach (var entry in entries)
+        {
+            var lazy = entry.Value;
+            if (!lazy.IsValueCreated) continue;          // 装配中的条目：不触发 Lazy 工厂、不阻塞
+            var task = lazy.Value;
+            if (!task.IsCompletedSuccessfully) continue; // 装配失败 / 取消的条目：不读 Result（会抛）
+
+            if (task.Result is AgentSession s)
+            {
+                try
+                {
+                    s.OnFrame(nowTicks);
+                }
+                catch
+                {
+                    // 帧泵不因一个会话坏掉（spec §4.3）：其余会话与宿主帧循环继续。
+                }
+            }
+        }
+    }
+
+    /// <summary>注销帧泵：只调一次（<see cref="Interlocked.Exchange(ref int, int)"/> 置位），宿主不支持 <see cref="IFramePumpHost"/> 时是 no-op。</summary>
+    /// <remarks>注销不存在的泵是 no-op、不抛由宿主保证（<see cref="IFramePumpHost.UnregisterFramePump"/> 的契约）。</remarks>
+    private void UnregisterOnce()
+    {
+        if (_pumpHost is not null && Interlocked.Exchange(ref _framePumpUnregistered, 1) == 0)
+            _pumpHost.UnregisterFramePump(this);
     }
 
     /// <summary>换档五步的 ①–⑤（spec §4.1 / §4.9）：<b>调用方必须已持门</b>，本方法不改 <see cref="WorldId"/>。</summary>
