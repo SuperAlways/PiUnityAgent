@@ -528,7 +528,8 @@ internal sealed class AgentLoop : IDisposable
         if (_context is null) throw new ObjectDisposedException(nameof(AgentLoop));
         var tools = _tools ?? throw new ObjectDisposedException(nameof(AgentLoop));
 
-        var projection = Projector.Project(facts.Index.Path, options.ThinkingLevel);
+        var projection = Projector.Project(facts.Index.Path, options.ThinkingLevel,
+            r => VirtualModelRouter.IsRegisteredVirtual(_models, r));
         var catalog = await tools.GetCatalogAsync(ct).ConfigureAwait(false);
         var active = catalog.Where(t => t.IsActive).ToArray();
 
@@ -558,7 +559,8 @@ internal sealed class AgentLoop : IDisposable
         if (_context is null) throw new ObjectDisposedException(nameof(AgentLoop));
         var tools = _tools ?? throw new ObjectDisposedException(nameof(AgentLoop));
 
-        var projection = Projector.Project(facts.Index.Path, options.ThinkingLevel);
+        var projection = Projector.Project(facts.Index.Path, options.ThinkingLevel,
+            r => VirtualModelRouter.IsRegisteredVirtual(_models, r));
         var catalog = await tools.GetCatalogAsync(ct).ConfigureAwait(false);
         var active = catalog.Where(t => t.IsActive).ToArray();
 
@@ -1455,7 +1457,8 @@ internal sealed class AgentLoop : IDisposable
     private SystemMessage SnapshotSystemMessage()
     {
         var path = _facts!.Index.Path;
-        var projection = Projector.Project(path, _options!.ThinkingLevel);
+        var projection = Projector.Project(path, _options!.ThinkingLevel,
+            r => VirtualModelRouter.IsRegisteredVirtual(_models, r));
         var recent = projection.HasCompactionSystemSnapshot
             ? projection.Messages.Skip(1).ToArray()
             : projection.Messages;
@@ -1484,7 +1487,8 @@ internal sealed class AgentLoop : IDisposable
         if (_facts is null || _options is null || _context is null) return;
 
         var path = _facts.Index.Path;
-        var projection = Projector.Project(path, _options.ThinkingLevel);
+        var projection = Projector.Project(path, _options.ThinkingLevel,
+            r => VirtualModelRouter.IsRegisteredVirtual(_models, r));
         State.PublishMessages(BuildPublished(projection, _options, _context, State, path));
     }
 
@@ -1730,7 +1734,28 @@ internal sealed class AgentLoop : IDisposable
 
                 // ④ 解析链（§7.5 的 fail-closed + §4.8-1）：分支模型 → options.Model.Default → 按 RestorePolicy 回退。
                 //    异常从这里直接出 RunAsync（不变成 RunResult.Failed）；「没有模型」不编内置默认——那会让"没配模型"看起来能跑。
-                var model = ResolveStartupModel(models, projection.Model, options);
+                //    P5.9 起若首选（分支模型 / options.Model.Default）命中已注册虚拟模型 → 选虚拟（不调 IModelPort.Resolve）；
+                //    物理 model 留 null，本轮实际跑的物理由首轮路由决定（§4.7）。
+                Model? model;
+                if (TryResolveVirtualStartup(models, projection.Model, options, out var startupSelection, out var startupDef))
+                {
+                    model = null;
+                    var clampedStartup = VirtualModelRouter.ClampSelectionThinking(
+                        modelController.EffectiveThinking, startupDef);
+                    modelController.SyncBranch(clampedStartup, startupSelection);
+                    State.SetModel(startupSelection.ModelId, startupSelection.Provider, startupDef.ContextWindow ?? 0);
+                    State.SetThinkingLevel(clampedStartup);
+                }
+                else
+                {
+                    // Status 的模型三件套 + 档位（§4.4 #12 / #13 / #21 / #14）。档位取控制器的有效值（§4.8-2：与分支同步，
+                    // 初值 = 投影旁路；模型切换会按新模型 clamp 它）。SyncResolved 回写控制器的 _current（§4.6：不记账、不发事件）。
+                    // ★ P5.6 起先于四段 system 拼装（spec §4.13-1）：BuildSystemPrompt 的窗口配额读的是 Status.ContextWindow。
+                    model = ResolveStartupModel(models, projection.Model, options);
+                    State.SetModel(model.Id, model.Provider, model.ContextWindow);
+                    modelController.SyncResolved(model);
+                    State.SetThinkingLevel(modelController.EffectiveThinking);
+                }
 
                 foreach (var kind in projection.SkippedKinds)
                 {
@@ -1738,13 +1763,6 @@ internal sealed class AgentLoop : IDisposable
                     // P5.8 起 context_edit 已参与投影、不再进 SkippedKinds，这里只剩理论上未知 kind 的兜底。
                     facts.ReportDiagnostic("投影跳过 " + kind + "：本阶段没有该 kind 的正文");
                 }
-
-                // Status 的模型三件套 + 档位（§4.4 #12 / #13 / #21 / #14）。档位取控制器的有效值（§4.8-2：与分支同步，
-                // 初值 = 投影旁路；模型切换会按新模型 clamp 它）。SyncResolved 回写控制器的 _current（§4.6：不记账、不发事件）。
-                // ★ P5.6 起先于四段 system 拼装（spec §4.13-1）：BuildSystemPrompt 的窗口配额读的是 Status.ContextWindow。
-                State.SetModel(model.Id, model.Provider, model.ContextWindow);
-                modelController.SyncResolved(model);
-                State.SetThinkingLevel(modelController.EffectiveThinking);
 
                 // 资源目录诊断（spec §4.13-1）：只数非 Info（Warning / Error）进 Status.ResourceErrorCount；扫描走装配件的懒缓存。
                 var catalog = await contextAssembler.GetCatalogAsync(CancellationToken.None).ConfigureAwait(false);
@@ -1787,6 +1805,8 @@ internal sealed class AgentLoop : IDisposable
                 State.SetPhase(AgentPhase.Thinking);
 
                 // ⑦ 调 Core 的循环。prompts 只调一次 ToMessages()（D-275）：调两次会让一条 prompt 变成两条消息。
+                // 移到 ⑥ 之后：首轮虚拟路由（spec §4.7）在 RunStarted / Phase=Thinking 之后、首次 Core 调用之前，
+                // 它要看到 published（含 system）+ 本次 prompts 的完整上下文。
                 var prompts = trigger.ToMessages();
 
                 // 工具集在运行期变更后的更新点（spec §4.14）：只有下一个 turn 顶部的 PrepareNextTurn 会刷新
@@ -1795,7 +1815,47 @@ internal sealed class AgentLoop : IDisposable
 
                 // 「本轮实际用的模型」（§4.8-8）：TurnStartedPayload.Model 与 ⑧ 的 SetLastUsedModel 都取它；
                 // PrepareNextTurn 应用了排队的模型切换就同步更新（应用点在 TurnStart 之前，首轮与后续轮都对得上）。
+                // 物理选择 = ④ 解析出的 model；虚拟选择首轮路由成功前是 null（路由失败时 Core 根本不跑）。
                 var currentModel = model;
+                Exception? failure = null;
+                var requestThinking = modelController.EffectiveThinking;
+
+                // 首轮虚拟路由（spec §4.7）：在 RunStarted / Phase=Thinking 之后、首次 Core 调用之前。
+                // 物理选择不调 router；虚拟选择无论成败都在这里决定本轮 config 的 Model / Reasoning。
+                if (modelController.TryGetVirtualSelection(out var firstSelection, out var firstDef))
+                {
+                    var routeMessages = new List<Message>(published);
+                    routeMessages.AddRange(prompts);
+                    var reason = VirtualModelRouter.ClassifyReason(routeMessages);
+                    var previous = VirtualModelRouter.FindPrevious(routeMessages);
+                    var state = VirtualModelRouter.ReadState(facts, firstSelection);
+                    try
+                    {
+                        var routed = await VirtualModelRouter.RouteAsync(
+                            firstDef,
+                            firstSelection,
+                            modelController.EffectiveThinking,
+                            reason,
+                            routeMessages,
+                            previous,
+                            state,
+                            failed: null,
+                            models!,
+                            facts,
+                            runToken).ConfigureAwait(false);
+                        currentModel = routed.Physical;
+                        modelController.SetRoutedContextWindow(firstSelection, routed.Physical.ContextWindow);
+                        requestThinking = routed.Thinking;
+                    }
+                    catch (VirtualModelRouteException ex)
+                    {
+                        failure = ex;
+                    }
+                    catch (OperationCanceledException) when (runToken.IsCancellationRequested)
+                    {
+                        // 调用方取消：不是路由失败；跳过 Core，⑧ 按 runToken 取消给 Aborted。
+                    }
+                }
 
                 // 轮次边界（spec §4.7 / §4.8-4）：每轮新 turn 顶部（steering 轮询与 TurnStart 之前）应用控制槽
                 // （model → thinking → params），并把工具集快照刷新带进上下文。无变化返回 null（Core 保留原 config）。
@@ -1806,16 +1866,46 @@ internal sealed class AgentLoop : IDisposable
                     var outcome = await modelController.ApplyPendingAsync().ConfigureAwait(false);
                     if (outcome.Model is not null) currentModel = outcome.Model;
 
-                    var snapshot = tools.ActiveAgentTools;
-                    var toolsChanged = !ReferenceEquals(snapshot, lastTools);
-                    if (!outcome.Changed && !toolsChanged) return null;
+                    // 后续轮虚拟路由（spec §4.7）：每次虚拟选择都路由（即使选择未变——路由器可能因上下文改派物理）。
+                    // 路由失败抛 VirtualModelRouteException → 从 Core 逃出到下面的 catch（不记 CrashLog、不进重试）。
+                    if (modelController.TryGetVirtualSelection(out var nextSelection, out var nextDef))
+                    {
+                        var messages = turn.Context.Messages;
+                        var routed = await VirtualModelRouter.RouteAsync(
+                            nextDef,
+                            nextSelection,
+                            modelController.EffectiveThinking,
+                            VirtualModelRouter.ClassifyReason(messages),
+                            messages,
+                            VirtualModelRouter.FindPrevious(messages),
+                            VirtualModelRouter.ReadState(facts, nextSelection),
+                            failed: null,
+                            models!,
+                            facts,
+                            runToken).ConfigureAwait(false);
+                        currentModel = routed.Physical;
+                        modelController.SetRoutedContextWindow(nextSelection, routed.Physical.ContextWindow);
+                        var snapshot = tools.ActiveAgentTools;
+                        var toolsChanged = !ReferenceEquals(snapshot, lastTools);
+                        lastTools = snapshot;
+                        return new CoreAgent.AgentLoopTurnUpdate
+                        {
+                            Model = routed.Physical,
+                            ThinkingLevel = ModelMapping.ToModelThinkingLevel(routed.Thinking),
+                            Context = toolsChanged ? turn.Context with { Tools = snapshot } : turn.Context,
+                        };
+                    }
 
-                    lastTools = snapshot;
+                    var physicalSnapshot = tools.ActiveAgentTools;
+                    var physicalToolsChanged = !ReferenceEquals(physicalSnapshot, lastTools);
+                    if (!outcome.Changed && !physicalToolsChanged) return null;
+
+                    lastTools = physicalSnapshot;
                     return new CoreAgent.AgentLoopTurnUpdate
                     {
                         Model = outcome.Model,   // null = 没换模型（Core 保留 config.Model；只改参数时 model / thinking 不被清掉）
                         ThinkingLevel = ModelMapping.ToModelThinkingLevel(modelController.EffectiveThinking),
-                        Context = turn.Context with { Tools = snapshot },
+                        Context = turn.Context with { Tools = physicalSnapshot },
                     };
                 }
 
@@ -1885,39 +1975,43 @@ internal sealed class AgentLoop : IDisposable
                     return new CoreAgent.AgentRequestUpdate { Context = updatedContext, ThinkingLevel = thinking };
                 }
 
-                var config = new CoreAgent.AgentLoopConfig
+                // 首轮路由失败 / 已取消 → 不构造 config、不调 Core（跳过下面的重试外环），直接走 ⑧ 的失败 / 中止收口。
+                CoreAgent.AgentLoopConfig? config = null;
+                if (failure is null && !runToken.IsCancellationRequested)
                 {
-                    Model = model,
-                    // 我们的投影已经是 LLM 形（20 §6.7：custom_message 直接出 UserMessage），不需要再转一层。
-                    ConvertToLlm = messages => Task.FromResult(messages),
-                    // 队列消费（23 附五；spec §4.2 的表）：两个钩子只供数据——steer 先于 followUp、"补收只补一次"
-                    // 由 Core 的循环决定（AgentLoop.Run.cs:48-51 / :133 / :139）。模式从 Queue.Policy 现读，SetQueuePolicy 即时生效。
-                    GetSteeringMessages = () => Task.FromResult(
-                        TakeQueuedMessages(QueueSlot.Steer, Queue.Policy.Steering)),
-                    GetFollowUpMessages = () => Task.FromResult(
-                        TakeQueuedMessages(QueueSlot.FollowUp, Queue.Policy.FollowUp)),
-                    ToolExecution = ToolExecutionMode.Sequential,   // 17 §二之四：先定死（并发批归后续阶段）
-                    // 写保护链（spec §4.11 / §4.8-4）：R16 → Guard → 扩展 OnBeforeToolCall（上面那个局部函数）；
-                    // tools / repeatGuard / extensionRegistry 是顶部捕获的局部引用，不是字段。
-                    BeforeToolCall = BeforeToolCallAsync,
-                    // 工具结果闸门（spec §4.11）：唯一 AfterToolCall delegate——OnAfterToolCall 扩展链接力在前，
-                    // 超 16 KB 截断 + 落 artifact 的 ToolResultGate 在后；resultGate / extensionRegistry 是顶部捕获的局部引用，不是字段。
-                    AfterToolCall = (c, signal) => resultGate.RunAsync(c, extensionRegistry, signal),
-                    // 请求前更新（spec §4.11）：R16 劝告注入 + OnThinkingLevelSelect 思考档位（上面那个局部函数）。
-                    PrepareRequest = PrepareRequestAsync,
-                    // 轮次边界：控制槽应用 + 工具集快照刷新（上面那个局部函数）。
-                    PrepareNextTurn = PrepareNextTurnAsync,
-                    StreamOptions = new SimpleStreamOptions
+                    config = new CoreAgent.AgentLoopConfig
                     {
-                        SessionId = facts.SessionId,                      // Ai 的服务端续接要它
-                        Reasoning = modelController.EffectiveThinking,    // 映射后的有效档位（§4.2 的表 / §4.8-2）
-                    },
-                };
+                        Model = currentModel!,
+                        // 我们的投影已经是 LLM 形（20 §6.7：custom_message 直接出 UserMessage），不需要再转一层。
+                        ConvertToLlm = messages => Task.FromResult(messages),
+                        // 队列消费（23 附五；spec §4.2 的表）：两个钩子只供数据——steer 先于 followUp、"补收只补一次"
+                        // 由 Core 的循环决定（AgentLoop.Run.cs:48-51 / :133 / :139）。模式从 Queue.Policy 现读，SetQueuePolicy 即时生效。
+                        GetSteeringMessages = () => Task.FromResult(
+                            TakeQueuedMessages(QueueSlot.Steer, Queue.Policy.Steering)),
+                        GetFollowUpMessages = () => Task.FromResult(
+                            TakeQueuedMessages(QueueSlot.FollowUp, Queue.Policy.FollowUp)),
+                        ToolExecution = ToolExecutionMode.Sequential,   // 17 §二之四：先定死（并发批归后续阶段）
+                        // 写保护链（spec §4.11 / §4.8-4）：R16 → Guard → 扩展 OnBeforeToolCall（上面那个局部函数）；
+                        // tools / repeatGuard / extensionRegistry 是顶部捕获的局部引用，不是字段。
+                        BeforeToolCall = BeforeToolCallAsync,
+                        // 工具结果闸门（spec §4.11）：唯一 AfterToolCall delegate——OnAfterToolCall 扩展链接力在前，
+                        // 超 16 KB 截断 + 落 artifact 的 ToolResultGate 在后；resultGate / extensionRegistry 是顶部捕获的局部引用，不是字段。
+                        AfterToolCall = (c, signal) => resultGate.RunAsync(c, extensionRegistry, signal),
+                        // 请求前更新（spec §4.11）：R16 劝告注入 + OnThinkingLevelSelect 思考档位（上面那个局部函数）。
+                        PrepareRequest = PrepareRequestAsync,
+                        // 轮次边界：控制槽应用 + 工具集快照刷新（上面那个局部函数）。
+                        PrepareNextTurn = PrepareNextTurnAsync,
+                        StreamOptions = new SimpleStreamOptions
+                        {
+                            SessionId = facts.SessionId,                      // Ai 的服务端续接要它
+                            Reasoning = requestThinking,                      // 路由物理档位 / 物理选择的有效档位（§4.2 / §4.7）
+                        },
+                    };
+                }
 
                 AssistantMessage? lastAssistant = null;
                 string? lastAssistantEntryId = null;   // 失败 assistant 落盘后的 entry id（重试要写 context_edit 指它；spec §4.4.3）
                 var usage = new Usage();
-                Exception? failure = null;
 
                 // 最近一次真实请求的快照（P5.8 缓存预热 spec §4.5）：StreamFn 每次被调时更新；MessageEnd 里交给 warmer。
                 // 消息列表在 streamFn 里另拷一份（Core 的 transcript 是活列表，会被后续轮次追加）。
@@ -1946,7 +2040,8 @@ internal sealed class AgentLoop : IDisposable
                                     TurnIndex = State.Status.TurnIndex,
                                     // ModelRef 是 (Provider, ModelId) 的值记录，不是 Model 对象本身（§4.6）。
                                     // currentModel = 本轮实际用的模型（PrepareNextTurn 在 TurnStart 之前同步更新，§4.8-8）。
-                                    Model = new ModelRef(currentModel.Provider, currentModel.Id),
+                                    // Core 只在物理选择 / 路由成功后运行，故非 null（首轮路由失败不调 Core）。
+                                    Model = new ModelRef(currentModel!.Provider, currentModel.Id),
                                 });
                             break;
 
@@ -2160,14 +2255,16 @@ internal sealed class AgentLoop : IDisposable
 
                 var first = true;
                 CancellationTokenSource? attemptLink = null;
-                while (true)
+                var runConfig = config;
+                // 首轮路由失败 / 已取消时 config 为 null：不进循环（不调 Core、不排重试），直接走 ⑧ 的失败 / 中止收口。
+                while (runConfig is not null)
                 {
                     try
                     {
                         if (first)
                         {
                             await CoreAgent.AgentLoop
-                                .RunAsync(prompts, context, config, EmitAsync, runToken, streamFn)
+                                .RunAsync(prompts, context, runConfig, EmitAsync, runToken, streamFn)
                                 .ConfigureAwait(false);
                         }
                         else
@@ -2175,7 +2272,7 @@ internal sealed class AgentLoop : IDisposable
                             // Core 的续跑入口是 RunContinueAsync（带 emit 的 awaitable 形态；公开的 Continue 只给
                             // EventStream、不带 sink）：与 RunAsync 同一套 emit 接上，事件表照常走（spec §4.4.3）。
                             await CoreAgent.AgentLoop
-                                .RunContinueAsync(context, config, EmitAsync, attemptLink!.Token, streamFn)
+                                .RunContinueAsync(context, runConfig, EmitAsync, attemptLink!.Token, streamFn)
                                 .ConfigureAwait(false);
                         }
                     }
@@ -2184,8 +2281,13 @@ internal sealed class AgentLoop : IDisposable
                         // 不吞、也不重新抛（§4.6）：RunResult 就是"这次 run 怎么了"的报告载体；重新抛会让调用方
                         // 拿不到已经累出来的 Usage 与终态。真正的异常文本进 LastError。
                         // 逃逸异常记一条崩溃记录（spec §4.8.2；只此一路，模型 StopReason.Error 是正常失败不记）。
+                        // 例外（P5.9）：虚拟路由失败（VirtualModelRouteException）与已取消 runToken 的 OCE 不是逃逸崩溃，不记。
                         failure = error;
-                        await RecordCrashAsync(error, options.SessionKey).ConfigureAwait(false);
+                        if (error is not VirtualModelRouteException
+                            && !(error is OperationCanceledException && runToken.IsCancellationRequested))
+                        {
+                            await RecordCrashAsync(error, options.SessionKey).ConfigureAwait(false);
+                        }
                     }
                     finally
                     {
@@ -2339,6 +2441,76 @@ internal sealed class AgentLoop : IDisposable
                     // 重试请求的取消令牌 = runToken + 本次重试的 abort 令牌（AbortRetryAsync 也能停掉在飞的请求）。
                     attemptLink = CancellationTokenSource.CreateLinkedTokenSource(runToken, cts.Token);
 
+                    // 重试虚拟路由（spec §4.7）：RetryStarted / context_edit / 移除失败 assistant / 硬前提之后，Continue 之前。
+                    // 物理选择不调 router；虚拟选择按 Retry 重新路由，成功后本次 Continue 的 config（Model / Reasoning）随之更新。
+                    if (modelController.TryGetVirtualSelection(out var retrySelection, out var retryDef))
+                    {
+                        var failedThinking = lastAssistant.ThinkingLevel is ModelThinkingLevel failedLevel
+                            && failedLevel != ModelThinkingLevel.Off
+                            ? ModelMapping.ToRuntimeLevel(failedLevel)
+                            : modelController.EffectiveThinking;
+                        var failed = new FailedRequestInfo(
+                            new ModelRef(lastAssistant.Provider, lastAssistant.Model),
+                            failedThinking,
+                            lastAssistant);
+                        try
+                        {
+                            var routed = await VirtualModelRouter.RouteAsync(
+                                retryDef,
+                                retrySelection,
+                                modelController.EffectiveThinking,
+                                ModelRouteReason.Retry,
+                                messages,
+                                VirtualModelRouter.FindPrevious(messages),
+                                VirtualModelRouter.ReadState(facts, retrySelection),
+                                failed,
+                                models!,
+                                facts,
+                                attemptLink.Token).ConfigureAwait(false);
+                            currentModel = routed.Physical;
+                            modelController.SetRoutedContextWindow(retrySelection, routed.Physical.ContextWindow);
+                            runConfig = runConfig with
+                            {
+                                Model = routed.Physical,
+                                StreamOptions = runConfig.StreamOptions is null
+                                    ? null
+                                    : runConfig.StreamOptions with { Reasoning = routed.Thinking },
+                            };
+                        }
+                        catch (VirtualModelRouteException ex)
+                        {
+                            // 重试路由失败：走 Failed、不记 CrashLog、不再排重试（EndRetry 发唯一一条 RetryEnded）；
+                            // lastAssistant 清空让 ⑧ 的 LastError 取路由失败文本（不是上一次请求的失败文本）。
+                            failure = ex;
+                            EndRetry(false, ex.Message);
+                            attemptLink.Dispose();
+                            attemptLink = null;
+                            lastAssistant = null;
+                            lastAssistantEntryId = null;
+                            break;
+                        }
+                        catch (OperationCanceledException ex)
+                        {
+                            attemptLink.Dispose();
+                            attemptLink = null;
+                            lastAssistant = null;
+                            lastAssistantEntryId = null;
+                            if (runToken.IsCancellationRequested)
+                            {
+                                EndRetry(false, null);
+                            }
+                            else
+                            {
+                                // AbortRetryAsync：与既有「中止重试 → run Failed」同口径。
+                                stoppedByRetryAbort = true;
+                                failure = ex;
+                                EndRetry(false, lastRetryError ?? ex.Message);
+                            }
+
+                            break;
+                        }
+                    }
+
                     // 下一轮：EmitAsync 会给 lastAssistant / lastAssistantEntryId 重新赋值，failure 清零。
                     lastAssistant = null;
                     lastAssistantEntryId = null;
@@ -2422,7 +2594,8 @@ internal sealed class AgentLoop : IDisposable
                 }
 
                 // 「本轮实际用的模型」：PrepareNextTurn 换了模型时 currentModel 已同步（§4.8-8）。
-                State.SetLastUsedModel(currentModel.Id);
+                // 首轮虚拟路由失败 / 取消时 currentModel 仍是 null：不改写上次的 LastUsedModel。
+                if (currentModel is not null) State.SetLastUsedModel(currentModel.Id);
 
                 var result = new RunResult(status, FinalText(lastAssistant), usage, InEnqueueOrder(left));
                 dispatcher.Publish(AgentSessionEventKind.RunEnded, result);
@@ -2547,6 +2720,35 @@ internal sealed class AgentLoop : IDisposable
         {
             // 崩溃记录是排障副本：写失败不能把 run 从 Failed 变成抛异常。
         }
+    }
+
+    /// <summary>④ 的首选是否命中已注册虚拟模型（spec §4.7 的启动虚拟选择）：命中则本 run 走虚拟选择，不调物理解析。</summary>
+    /// <param name="models">模型端口；<c>null</c> → 恒 <c>false</c>（仍走现行 fail-closed 抛）。</param>
+    /// <param name="branchModel">投影给出的分支模型（<c>null</c> = 分支上没有模型线索）。</param>
+    /// <param name="options">会话装配选项（<c>Model.Default</c>）。</param>
+    /// <param name="selection">命中的虚拟 ref（仅返回 <c>true</c> 时有效）。</param>
+    /// <param name="definition">命中的虚拟定义（仅返回 <c>true</c> 时有效）。</param>
+    /// <returns><c>true</c> = 首选是已注册虚拟；否则 <c>false</c>（分支模型不可用的回退仍归 <see cref="ResolveStartupModel"/>）。</returns>
+    private static bool TryResolveVirtualStartup(
+        IModelPort? models,
+        ModelRef? branchModel,
+        AgentSessionOptions options,
+        out ModelRef selection,
+        out VirtualModelDefinition definition)
+    {
+        var preferred = branchModel ?? options.Model?.Default;
+        if (models is not null
+            && preferred is ModelRef candidate
+            && (models as IVirtualModelPort)?.FindVirtualModel(candidate) is { } def)
+        {
+            selection = candidate;
+            definition = def;
+            return true;
+        }
+
+        selection = default;
+        definition = null!;
+        return false;
     }
 
     /// <summary>④ 的解析链（spec §4.8-1）：分支模型 → <c>options.Model.Default</c> → 按 <see cref="RestorePolicy"/> 回退。</summary>

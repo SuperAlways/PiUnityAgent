@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text.Json.Nodes;
@@ -557,6 +558,62 @@ public sealed class VirtualModelRoutingTests
         while (events.Drain(64) > 0) { }
     }
 
+    private static (AgentLoop Loop, EventDispatcher Events, SessionFacts Facts, ModelRuntime Runtime) NewVirtualLoop(
+        FauxProvider faux,
+        VirtualModelDefinition def,
+        ModelOptions? model = null,
+        IReadOnlyList<ITool>? tools = null,
+        PiSettings? settings = null,
+        ISessionStore? store = null,
+        Func<TimeSpan, CancellationToken, Task>? retryDelay = null,
+        string systemPrompt = "sys",
+        Func<TimeSpan, CancellationToken, Task>? cacheWarmDelay = null)
+    {
+        var runtime = TestModelRuntime.ForFaux(faux);
+        Assert.True(runtime.AddVirtualModel(def));
+        var (loop, _, events, facts) = TestLoop.Create(
+            systemPrompt: systemPrompt,
+            store: store,
+            models: runtime,
+            tools: tools,
+            model: model,
+            settings: settings,
+            retryDelay: retryDelay,
+            cacheWarmDelay: cacheWarmDelay);
+        return (loop, events, facts, runtime);
+    }
+
+    private static async Task<AgentSession> NewVirtualSessionAsync(
+        FauxProvider faux,
+        VirtualModelDefinition def,
+        ModelOptions model,
+        ISessionStore? store = null,
+        IPiUnityHost? host = null,
+        PiSettings? settings = null)
+    {
+        var runtime = TestModelRuntime.ForFaux(faux);
+        Assert.True(runtime.AddVirtualModel(def));
+        var options = new AgentSessionOptions("k", "sys", Array.Empty<ITool>())
+        {
+            Model = model,
+            Store = store,
+        };
+        return (AgentSession)await AgentSessionFactory.BuildAsync(
+            "k", options, "w1", host ?? new TestHost(), trace: null, CancellationToken.None, runtime, settings)
+            .ConfigureAwait(false);
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition, string what, int timeoutMs = 5000)
+    {
+        var started = Stopwatch.GetTimestamp();
+        while (!condition())
+        {
+            if ((Stopwatch.GetTimestamp() - started) * 1000 / Stopwatch.Frequency > timeoutMs)
+                throw new TimeoutException("等待超时：" + what);
+            await Task.Delay(5).ConfigureAwait(false);
+        }
+    }
+
     [Fact]
     public async Task T20_SetModel_virtual_selection_accepts_queues_and_rejects_by_scope_and_policy()
     {
@@ -638,10 +695,13 @@ public sealed class VirtualModelRoutingTests
             Assert.Equal(RunStatus.Completed, result.Status);
             DrainAll(events);
 
+            // 排队的虚拟选择在下一轮边界应用；后续轮（PrepareNextTurn）每次虚拟选择都路由：
+            // 上下文窗口由路由物理窗口覆盖，路由不改变 Status 的选择字段 / 不发 ModelChanged。
             Assert.Equal("auto", loop.State.Status.ModelName);
             Assert.Equal("faux", loop.State.Status.ProviderName);
-            Assert.Equal(1000, loop.State.Status.ContextWindow);
+            Assert.Equal(faux.GetModel(Faux.DefaultModelId).ContextWindow, loop.State.Status.ContextWindow);
             Assert.Equal(ThinkingLevel.High, loop.State.Status.ThinkingLevel);
+            Assert.Equal(Faux.DefaultModelId, loop.State.Status.LastUsedModel);
             var modelEntry = Assert.Single(facts.Index.Path.OfType<ModelChangeEntry>());
             Assert.Equal("faux", modelEntry.Provider);
             Assert.Equal("auto", modelEntry.ModelId);
@@ -649,7 +709,7 @@ public sealed class VirtualModelRoutingTests
             var payload = Assert.IsType<ModelChangedPayload>(changed.Payload);
             Assert.Equal(virtualRef, payload.To);
             Assert.Equal(ThinkingLevel.High, payload.EffectiveThinking);
-            Assert.Equal(0, routeCalls);
+            Assert.Equal(1, routeCalls);   // 后续轮路由发生（虚拟选择每轮都路由），不是被 SetModel 触发的
         }
 
         // (3) scope / ModelPolicy.Required 仍拒；未注册且非物理 → 原 RejectNotResolved 文案。
@@ -981,6 +1041,1181 @@ public sealed class VirtualModelRoutingTests
         Assert.Equal(Faux.DefaultModelId, physicalLoop.Model.LastPhysicalModelId);
     }
 
+    // ═══════════════════════════════════════════════════════════════════
+    // Task 8：AgentLoop 四类路由接点 + 失败映射 + 启动虚拟选择
+    // （T21 / T22 / T23 / T24 / T26 / T28 / T30b / T31 / T32）
+    // ═══════════════════════════════════════════════════════════════════
+
+    [Fact]
+    public async Task T21_First_turn_routes_with_reason_user_and_physical_request_model()
+    {
+        var faux = new FauxProvider();
+        var virtualRef = new ModelRef("faux", "auto");
+        var physicalRef = new ModelRef(Faux.DefaultProvider, Faux.DefaultModelId);
+        var routes = new List<ModelRouteRequest>();
+        var def = Def(provider: "faux", id: "auto", route: (req, _) =>
+        {
+            routes.Add(req);
+            return Task.FromResult(new ModelRoute(physicalRef, ThinkingLevel.High));
+        }) with { ThinkingLevels = null };
+        var sent = new List<(Model Model, SimpleStreamOptions? Options, TranscriptContext Context)>();
+        faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Factory((context, options, _, model) =>
+            {
+                sent.Add((model, options, context));
+                return Task.FromResult(Faux.AssistantMessage("hello"));
+            }),
+        });
+
+        var (loop, events, _, _) = NewVirtualLoop(faux, def);
+        try
+        {
+            Assert.Equal(ModelChangeStatus.AppliedNow, loop.SetModel(virtualRef).Status);
+            DrainAll(events);   // 丢弃 SetModel 自己发的 ModelChanged / EntryAppended，下面只看 run 期间的事件
+            var seen = new List<AgentSessionEvent>();
+            using var sub = events.Subscribe(seen.Add, kinds: null);
+
+            var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+            DrainAll(events);
+
+            Assert.Equal(RunStatus.Completed, result.Status);
+            Assert.Equal("hello", result.FinalText);
+
+            var route = Assert.Single(routes);
+            Assert.Equal(virtualRef, route.Selected);
+            Assert.Equal(ThinkingLevel.Medium, route.ThinkingLevel);   // 选择档位（def.ThinkingLevels = null 不约束）
+            Assert.Equal(ModelRouteReason.User, route.Reason);
+            Assert.Null(route.Previous);
+            Assert.Null(route.State);
+            Assert.Null(route.Failed);
+            Assert.Equal(2, route.Messages.Count);
+            var systemMessage = Assert.IsType<SystemMessage>(route.Messages[0]);
+            Assert.Contains("sys", EntrySerializer.ExtractText(systemMessage.Content));
+            var userMessage = Assert.IsType<UserMessage>(route.Messages[1]);
+            Assert.Equal("hi", EntrySerializer.ExtractText(userMessage.Content));
+
+            var sentRequest = Assert.Single(sent);
+            Assert.Equal(Faux.DefaultModelId, sentRequest.Model.Id);
+            Assert.Equal(Faux.DefaultProvider, sentRequest.Model.Provider);
+            Assert.NotNull(sentRequest.Options);
+            Assert.Equal(ThinkingLevel.High, sentRequest.Options!.Reasoning);   // 路由物理档位
+
+            Assert.Equal("auto", loop.State.Status.ModelName);
+            Assert.Equal("faux", loop.State.Status.ProviderName);
+            Assert.Equal(Faux.DefaultModelId, loop.State.Status.LastUsedModel);
+            Assert.Equal(faux.GetModel(Faux.DefaultModelId).ContextWindow, loop.State.Status.ContextWindow);
+            Assert.Equal(ThinkingLevel.Medium, loop.State.Status.ThinkingLevel);
+
+            var turn = Assert.Single(seen, e => e.Kind == AgentSessionEventKind.TurnStarted);
+            Assert.Equal(physicalRef, Assert.IsType<TurnStartedPayload>(turn.Payload).Model);
+            Assert.DoesNotContain(seen, e => e.Kind == AgentSessionEventKind.ModelChanged);
+            Assert.Single(seen, e => e.Kind == AgentSessionEventKind.RunStarted);
+            Assert.Single(seen, e => e.Kind == AgentSessionEventKind.RunEnded);
+        }
+        finally
+        {
+            loop.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task T22_Next_turn_routes_every_turn_with_reason_continuation()
+    {
+        var faux = new FauxProvider(new FauxProviderOptions
+        {
+            Models = new[]
+            {
+                new FauxModelDefinition { Id = "faux-1", ContextWindow = 128000 },
+                new FauxModelDefinition { Id = "faux-2", ContextWindow = 64000 },
+            },
+        });
+        var physicalA = new ModelRef(Faux.DefaultProvider, "faux-1");
+        var physicalB = new ModelRef(Faux.DefaultProvider, "faux-2");
+        var routes = new List<ModelRouteRequest>();
+        var def = Def(provider: "faux", id: "auto", route: (req, _) =>
+        {
+            routes.Add(req);
+            return req.Reason == ModelRouteReason.User
+                ? Task.FromResult(new ModelRoute(physicalA, ThinkingLevel.Low))
+                : Task.FromResult(new ModelRoute(physicalB, ThinkingLevel.Medium));
+        });
+        var sent = new List<(Model Model, SimpleStreamOptions? Options, TranscriptContext Context)>();
+        faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Factory((context, options, _, model) =>
+            {
+                sent.Add((model, options, context));
+                return Task.FromResult(Faux.AssistantMessage(
+                    Faux.ToolCall("echo", new JsonObject { ["text"] = "ping" }, "call-1"), StopReason.ToolUse));
+            }),
+            new FauxResponseStep.Factory((context, options, _, model) =>
+            {
+                sent.Add((model, options, context));
+                return Task.FromResult(Faux.AssistantMessage("done"));
+            }),
+        });
+        var tool = new SimpleTool("echo");
+
+        var (loop, events, _, _) = NewVirtualLoop(faux, def, tools: new ITool[] { tool });
+        try
+        {
+            Assert.Equal(ModelChangeStatus.AppliedNow, loop.SetModel(new ModelRef("faux", "auto")).Status);
+            var seen = new List<AgentSessionEvent>();
+            using var sub = events.Subscribe(seen.Add, kinds: null);
+
+            var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+            DrainAll(events);
+
+            Assert.Equal(RunStatus.Completed, result.Status);
+            Assert.Equal("done", result.FinalText);
+            Assert.Equal(1, tool.Calls);   // 第一轮 assistant 的 toolResult 不重跑
+
+            var virtualRef = new ModelRef("faux", "auto");
+            Assert.Equal(2, routes.Count);
+            Assert.Equal(ModelRouteReason.User, routes[0].Reason);
+            Assert.Equal(virtualRef, routes[0].Selected);
+            Assert.Null(routes[0].Previous);
+            Assert.Equal(ModelRouteReason.Continuation, routes[1].Reason);
+            Assert.Equal(virtualRef, routes[1].Selected);
+            Assert.Equal(physicalA, routes[1].Previous);   // 第一轮物理模型
+            Assert.Contains(routes[1].Messages, m => m is ToolResultMessage);
+            Assert.Contains(routes[1].Messages, m => m is AssistantMessage a && a.Content.OfType<ToolCall>().Any());
+
+            Assert.Equal(2, sent.Count);
+            Assert.Equal("faux-1", sent[0].Model.Id);
+            Assert.Equal("faux-2", sent[1].Model.Id);
+            Assert.Equal(ThinkingLevel.Low, sent[0].Options!.Reasoning);
+            Assert.Equal(ThinkingLevel.Medium, sent[1].Options!.Reasoning);
+
+            var turnModels = seen
+                .Where(e => e.Kind == AgentSessionEventKind.TurnStarted)
+                .Select(e => Assert.IsType<TurnStartedPayload>(e.Payload).Model)
+                .ToArray();
+            Assert.Equal(new[] { physicalA, physicalB }, turnModels);
+
+            Assert.Equal("auto", loop.State.Status.ModelName);
+            Assert.Equal("faux-2", loop.State.Status.LastUsedModel);
+            Assert.Equal(64000, loop.State.Status.ContextWindow);
+        }
+        finally
+        {
+            loop.Dispose();
+        }
+
+        // InjectedTrigger 空 prompt 首轮 Reason = Continuation
+        {
+            var injectedFaux = new FauxProvider();
+            var injectedRoutes = new List<ModelRouteRequest>();
+            var injectedDef = Def(provider: "faux", id: "auto", route: (req, _) =>
+            {
+                injectedRoutes.Add(req);
+                return Task.FromResult(new ModelRoute(physicalA, ThinkingLevel.Low));
+            });
+            injectedFaux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("empty-ok")) });
+            var (injectedLoop, _, _, _) = NewVirtualLoop(injectedFaux, injectedDef);
+            try
+            {
+                Assert.Equal(ModelChangeStatus.AppliedNow, injectedLoop.SetModel(new ModelRef("faux", "auto")).Status);
+                var result = await injectedLoop.RunAsync(new InjectedTrigger("empty"), CancellationToken.None);
+                Assert.Equal(RunStatus.Completed, result.Status);
+                var route = Assert.Single(injectedRoutes);
+                Assert.Equal(ModelRouteReason.Continuation, route.Reason);
+                Assert.Null(route.Previous);
+                var only = Assert.Single(route.Messages);
+                Assert.IsType<SystemMessage>(only);
+            }
+            finally
+            {
+                injectedLoop.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task T23_State_custom_is_written_without_EntryAppended_and_read_back()
+    {
+        var faux = new FauxProvider();
+        var physicalRef = new ModelRef(Faux.DefaultProvider, Faux.DefaultModelId);
+        var virtualRef = new ModelRef("faux", "auto");
+        var routes = new List<ModelRouteRequest>();
+        var def = Def(provider: "faux", id: "auto", route: (req, _) =>
+        {
+            routes.Add(req);
+            switch (routes.Count)
+            {
+                case 1:
+                    return Task.FromResult(new ModelRoute(physicalRef, ThinkingLevel.Low, new JsonObject { ["turn"] = 1 }));
+                case 2:
+                    return Task.FromResult(new ModelRoute(physicalRef, ThinkingLevel.Low, req.State));   // 同引用 → 不写新条
+                case 3:
+                    return Task.FromResult(new ModelRoute(physicalRef, ThinkingLevel.Low, null));       // null → 不写新条
+                case 4:
+                    return Task.FromResult(new ModelRoute(physicalRef, ThinkingLevel.Low, new JsonObject { ["turn"] = 4 }));
+                default:
+                    return Task.FromResult(new ModelRoute(physicalRef, ThinkingLevel.Low, req.State));
+            }
+        });
+
+        var session = await NewVirtualSessionAsync(faux, def, new ModelOptions { Default = virtualRef });
+        try
+        {
+            var seen = new List<AgentSessionEvent>();
+            using var sub = session.Subscribe(seen.Add, kinds: null);
+
+            // run 1：新 state → 写一条 custom；不发 EntryAppended；GetRecentEntries 默认不含 Custom
+            faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("hello")) });
+            var result1 = await session.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+            Assert.Equal(RunStatus.Completed, result1.Status);
+            DrainAll(session.Dispatcher);
+
+            var stateEntries = session.Facts.Index.Path.OfType<CustomEntry>()
+                .Where(e => e.CustomType == VirtualModelRouter.StateCustomType).ToArray();
+            var written = Assert.Single(stateEntries);
+            Assert.Equal("{\"provider\":\"faux\",\"modelId\":\"auto\",\"state\":{\"turn\":1}}", written.Data!.ToJsonString());
+            Assert.Null(routes[0].State);
+            Assert.DoesNotContain(seen, e => e.Kind == AgentSessionEventKind.EntryAppended
+                && e.Payload is EntrySummary summary && summary.EntryId == written.Id);
+            Assert.DoesNotContain(seen, e => e.Kind == AgentSessionEventKind.EntryAppended
+                && e.Payload is EntrySummary summary && summary.Kind == EntryKind.Custom);
+            Assert.DoesNotContain(session.GetRecentEntries(50), e => e.Id == written.Id);
+            Assert.Contains(session.GetRecentEntries(50, new[] { EntryKind.Custom }), e => e.Id == written.Id);
+
+            // run 2：router 收到上次写入的 state；原样返回 request.State 同引用 → 不新增
+            faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("second")) });
+            var result2 = await session.RunAsync(new UserTrigger("again"), CancellationToken.None);
+            Assert.Equal(RunStatus.Completed, result2.Status);
+            Assert.Equal(2, routes.Count);
+            Assert.NotNull(routes[1].State);
+            Assert.Equal("{\"turn\":1}", routes[1].State!.ToJsonString());
+            Assert.Single(session.Facts.Index.Path.OfType<CustomEntry>(), e => e.CustomType == VirtualModelRouter.StateCustomType);
+
+            // run 3：router 返回 null → 不新增
+            faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("third")) });
+            var result3 = await session.RunAsync(new UserTrigger("third"), CancellationToken.None);
+            Assert.Equal(RunStatus.Completed, result3.Status);
+            Assert.Equal(3, routes.Count);
+            Assert.Equal("{\"turn\":1}", routes[2].State!.ToJsonString());
+            Assert.Single(session.Facts.Index.Path.OfType<CustomEntry>(), e => e.CustomType == VirtualModelRouter.StateCustomType);
+
+            // run 4：router 返回新 state 后请求失败（Error，不可重试）→ state 条目仍保留
+            faux.SetResponses(new[]
+            {
+                new FauxResponseStep.Response(Faux.AssistantMessage("", StopReason.Error, "401 unauthorized")),
+            });
+            var result4 = await session.RunAsync(new UserTrigger("fourth"), CancellationToken.None);
+            Assert.Equal(RunStatus.Failed, result4.Status);
+            Assert.Equal(2, session.Facts.Index.Path.OfType<CustomEntry>().Count(e => e.CustomType == VirtualModelRouter.StateCustomType));
+
+            // run 5：错误 assistant 之后的 run 仍读到最近的 state（{turn:4}）
+            faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("fifth")) });
+            var result5 = await session.RunAsync(new UserTrigger("fifth"), CancellationToken.None);
+            Assert.Equal(RunStatus.Completed, result5.Status);
+            Assert.Equal(5, routes.Count);
+            Assert.Equal("{\"turn\":4}", routes[4].State!.ToJsonString());
+            Assert.Equal(2, session.Facts.Index.Path.OfType<CustomEntry>().Count(e => e.CustomType == VirtualModelRouter.StateCustomType));
+        }
+        finally
+        {
+            await ((IAsyncDisposable)session).DisposeAsync();
+        }
+
+        // 不同 (provider, modelId) 的旧 state 不串用
+        {
+            var otherFaux = new FauxProvider();
+            var otherRoutes = new List<ModelRouteRequest>();
+            var otherDef = Def(provider: "faux", id: "auto", route: (req, _) =>
+            {
+                otherRoutes.Add(req);
+                return Task.FromResult(new ModelRoute(physicalRef, ThinkingLevel.Low));
+            });
+            var (loop, _, facts, _) = NewVirtualLoop(otherFaux, otherDef);
+            try
+            {
+                Assert.Equal(ModelChangeStatus.AppliedNow, loop.SetModel(virtualRef).Status);
+                await facts.AppendAsync(StateEntry(new ModelRef("other", "auto"), new JsonObject { ["turn"] = 9 }), CancellationToken.None);
+                await facts.AppendAsync(StateEntry(new ModelRef("faux", "other"), new JsonObject { ["turn"] = 8 }), CancellationToken.None);
+                otherFaux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("ok")) });
+                var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+                Assert.Equal(RunStatus.Completed, result.Status);
+                var route = Assert.Single(otherRoutes);
+                Assert.Null(route.State);
+                Assert.Null(VirtualModelRouter.ReadState(facts, virtualRef));
+                Assert.Equal("{\"turn\":9}", VirtualModelRouter.ReadState(facts, new ModelRef("other", "auto"))!.ToJsonString());
+                Assert.Equal("{\"turn\":8}", VirtualModelRouter.ReadState(facts, new ModelRef("faux", "other"))!.ToJsonString());
+            }
+            finally
+            {
+                loop.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task T24_Previous_and_retry_route_fields()
+    {
+        var physicalA = new ModelRef(Faux.DefaultProvider, "faux-1");
+        var physicalB = new ModelRef(Faux.DefaultProvider, "faux-2");
+        var virtualRef = new ModelRef("faux", "auto");
+
+        // Previous：连续成功（A）→ Error assistant（B）不成为 Previous → 第三次 run 的 Previous 仍是 A
+        {
+            var faux = new FauxProvider(new FauxProviderOptions
+            {
+                Models = new[]
+                {
+                    new FauxModelDefinition { Id = "faux-1", ContextWindow = 128000 },
+                    new FauxModelDefinition { Id = "faux-2", ContextWindow = 64000 },
+                },
+            });
+            var routes = new List<ModelRouteRequest>();
+            var def = Def(provider: "faux", id: "auto", route: (req, _) =>
+            {
+                routes.Add(req);
+                return Task.FromResult(routes.Count == 2
+                    ? new ModelRoute(physicalB, ThinkingLevel.Low)
+                    : new ModelRoute(physicalA, ThinkingLevel.Low));
+            });
+            faux.SetResponses(new FauxResponseStep[]
+            {
+                new FauxResponseStep.Response(Faux.AssistantMessage("answer1")),
+                new FauxResponseStep.Response(Faux.AssistantMessage("", StopReason.Error, "401 unauthorized")),
+                new FauxResponseStep.Response(Faux.AssistantMessage("answer3")),
+            });
+            var (loop, _, _, _) = NewVirtualLoop(faux, def);
+            try
+            {
+                Assert.Equal(ModelChangeStatus.AppliedNow, loop.SetModel(virtualRef).Status);
+                var run1 = await loop.RunAsync(new UserTrigger("one"), CancellationToken.None);
+                Assert.Equal(RunStatus.Completed, run1.Status);
+                Assert.Null(routes[0].Previous);
+
+                var run2 = await loop.RunAsync(new UserTrigger("two"), CancellationToken.None);
+                Assert.Equal(RunStatus.Failed, run2.Status);
+                Assert.Equal(2, routes.Count);
+                Assert.Equal(ModelRouteReason.User, routes[1].Reason);
+                Assert.Equal(physicalA, routes[1].Previous);
+
+                var run3 = await loop.RunAsync(new UserTrigger("three"), CancellationToken.None);
+                Assert.Equal(RunStatus.Completed, run3.Status);
+                Assert.Equal(3, routes.Count);
+                Assert.Equal(physicalA, routes[2].Previous);      // 跳过 Error assistant（faux-2）
+                Assert.NotEqual(physicalB, routes[2].Previous);
+                Assert.Equal(3, faux.State.CallCount);
+            }
+            finally
+            {
+                loop.Dispose();
+            }
+        }
+
+        // 重试路由：Reason=Retry、Failed.Model/Message/ThinkingLevel、Messages 不含失败 assistant、RetryStarted 先于路由、成功后新物理
+        {
+            var faux = new FauxProvider(new FauxProviderOptions
+            {
+                Models = new[]
+                {
+                    new FauxModelDefinition { Id = "faux-1", ContextWindow = 128000 },
+                    new FauxModelDefinition { Id = "faux-2", ContextWindow = 64000 },
+                },
+            });
+            var routes = new List<ModelRouteRequest>();
+            AgentLoop? loopRef = null;
+            var retryingAtRetryRoute = false;
+            var retryAttemptAtRetryRoute = 0;
+            var def = Def(provider: "faux", id: "auto", route: (req, _) =>
+            {
+                routes.Add(req);
+                if (req.Reason == ModelRouteReason.Retry)
+                {
+                    retryingAtRetryRoute = loopRef!.State.Status.IsRetrying;
+                    retryAttemptAtRetryRoute = loopRef.State.Status.RetryAttempt;
+                }
+                return Task.FromResult(routes.Count == 1
+                    ? new ModelRoute(physicalA, ThinkingLevel.Low)
+                    : new ModelRoute(physicalB, ThinkingLevel.Medium));
+            });
+            const string rateLimited = "429 rate limit exceeded";
+            var errorStep = Faux.AssistantMessage("", StopReason.Error, rateLimited) with
+            {
+                ThinkingLevel = ModelThinkingLevel.High,
+            };
+            var sent = new List<(Model Model, SimpleStreamOptions? Options)>();
+            faux.SetResponses(new FauxResponseStep[]
+            {
+                new FauxResponseStep.Response(errorStep),
+                new FauxResponseStep.Factory((_, options, _, model) =>
+                {
+                    sent.Add((model, options));
+                    return Task.FromResult(Faux.AssistantMessage("recovered"));
+                }),
+            });
+            var settings = new PiSettings
+            {
+                RetryPolicy = new RetryPolicy { MaxAttempts = 2, BaseDelayMs = 1, MaxDelayMs = 1 },
+            };
+            var (loop, events, facts, _) = NewVirtualLoop(faux, def, settings: settings, retryDelay: (_, _) => Task.CompletedTask);
+            loopRef = loop;
+            try
+            {
+                Assert.Equal(ModelChangeStatus.AppliedNow, loop.SetModel(virtualRef).Status);
+                var seen = new List<AgentSessionEvent>();
+                using var sub = events.Subscribe(seen.Add, kinds: null);
+
+                var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+                DrainAll(events);
+
+                Assert.Equal(RunStatus.Completed, result.Status);
+                Assert.Equal("recovered", result.FinalText);
+                Assert.Equal(2, faux.State.CallCount);
+                Assert.Equal(2, routes.Count);
+
+                Assert.Equal(ModelRouteReason.User, routes[0].Reason);
+                Assert.Equal(ModelRouteReason.Retry, routes[1].Reason);
+                Assert.Equal(virtualRef, routes[1].Selected);
+                Assert.Null(routes[1].Previous);
+
+                var failed = routes[1].Failed;
+                Assert.NotNull(failed);
+                Assert.Equal(physicalA, failed!.Model);
+                // 失败 assistant 的 ThinkingLevel = 首轮请求实际档位（route 1 返回 Low；不是选择 clamp 档位 High）
+                Assert.Equal(ThinkingLevel.Low, failed.ThinkingLevel);
+                var failedAssistant = Assert.IsType<AssistantMessage>(failed.Message);
+                Assert.Equal(StopReason.Error, failedAssistant.StopReason);
+                Assert.Equal(rateLimited, failedAssistant.ErrorMessage);
+                var failedEntry = Assert.Single(facts.Index.Path.OfType<MessageEntry>(),
+                    e => e.Message is AssistantMessage { StopReason: StopReason.Error });
+                Assert.Same(failedEntry.Message, failed.Message);
+                Assert.DoesNotContain(routes[1].Messages, m => ReferenceEquals(m, failed.Message));
+                Assert.DoesNotContain(routes[1].Messages.OfType<AssistantMessage>(), a => a.StopReason == StopReason.Error);
+
+                Assert.True(retryingAtRetryRoute);
+                Assert.Equal(1, retryAttemptAtRetryRoute);
+
+                var scheduled = Assert.Single(seen, e => e.Kind == AgentSessionEventKind.RetryScheduled);
+                Assert.Equal(1, Assert.IsType<RetryScheduledPayload>(scheduled.Payload).Attempt);
+                Assert.Single(seen, e => e.Kind == AgentSessionEventKind.RetryStarted);
+                var ended = Assert.Single(seen, e => e.Kind == AgentSessionEventKind.RetryEnded);
+                var endedPayload = Assert.IsType<RetryEndedPayload>(ended.Payload);
+                Assert.True(endedPayload.Success);
+                Assert.Null(endedPayload.FinalError);
+
+                var sentRequest = Assert.Single(sent);
+                Assert.Equal("faux-2", sentRequest.Model.Id);
+                Assert.Equal(ThinkingLevel.Medium, sentRequest.Options!.Reasoning);
+                var turnModels = seen
+                    .Where(e => e.Kind == AgentSessionEventKind.TurnStarted)
+                    .Select(e => Assert.IsType<TurnStartedPayload>(e.Payload).Model)
+                    .ToArray();
+                Assert.Equal(new[] { physicalA, physicalB }, turnModels);
+                Assert.Equal("auto", loop.State.Status.ModelName);
+                Assert.Equal("faux-2", loop.State.Status.LastUsedModel);
+                Assert.Equal(64000, loop.State.Status.ContextWindow);
+            }
+            finally
+            {
+                loop.Dispose();
+            }
+        }
+
+        // 失败 assistant 的档位映射不取选择档位：选择 clamp 成 High（def [Low, High]），失败 assistant 是请求档位 Low
+        {
+            var faux = new FauxProvider();
+            var routes = new List<ModelRouteRequest>();
+            var def = Def(provider: "faux", id: "auto", route: (req, _) =>
+            {
+                routes.Add(req);
+                return Task.FromResult(new ModelRoute(physicalA, ThinkingLevel.Low));
+            });
+            faux.SetResponses(new FauxResponseStep[]
+            {
+                new FauxResponseStep.Response(Faux.AssistantMessage("", StopReason.Error, "429 rate limit exceeded")),
+                new FauxResponseStep.Response(Faux.AssistantMessage("recovered")),
+            });
+            var settings = new PiSettings
+            {
+                RetryPolicy = new RetryPolicy { MaxAttempts = 2, BaseDelayMs = 1, MaxDelayMs = 1 },
+            };
+            var (loop, _, _, _) = NewVirtualLoop(faux, def, settings: settings, retryDelay: (_, _) => Task.CompletedTask);
+            try
+            {
+                Assert.Equal(ModelChangeStatus.AppliedNow, loop.SetModel(virtualRef).Status);
+                Assert.Equal(ThinkingLevel.High, loop.State.Status.ThinkingLevel);   // 选择 clamp 档位
+                var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+                Assert.Equal(RunStatus.Completed, result.Status);
+                Assert.Equal(2, routes.Count);
+                Assert.NotNull(routes[1].Failed);
+                var failedAssistant = Assert.IsType<AssistantMessage>(routes[1].Failed!.Message);
+                Assert.Equal(ModelThinkingLevel.Low, failedAssistant.ThinkingLevel);
+                Assert.Equal(ThinkingLevel.Low, routes[1].Failed!.ThinkingLevel);
+            }
+            finally
+            {
+                loop.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task T26_Route_failure_fails_run_without_crash_entry_or_retry()
+    {
+        var virtualRef = new ModelRef("faux", "auto");
+        var physicalA = new ModelRef(Faux.DefaultProvider, Faux.DefaultModelId);
+
+        async Task AssertFirstTurnFailure(Func<ModelRouteRequest, CancellationToken, Task<ModelRoute>> route)
+        {
+            var faux = new FauxProvider();
+            faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("never")) });
+            var def = Def(provider: "faux", id: "auto", route: route);
+            var (loop, events, facts, _) = NewVirtualLoop(faux, def);
+            try
+            {
+                Assert.Equal(ModelChangeStatus.AppliedNow, loop.SetModel(virtualRef).Status);
+                var seen = new List<AgentSessionEvent>();
+                using var sub = events.Subscribe(seen.Add, kinds: null);
+                var entriesBefore = facts.Index.Path.Count;
+
+                var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+                DrainAll(events);
+
+                Assert.Equal(RunStatus.Failed, result.Status);
+                Assert.Null(result.FinalText);
+                Assert.Contains("虚拟模型路由失败", loop.State.Status.LastError);
+                Assert.Equal(1, loop.State.Status.ConsecutiveFailures);
+                Assert.Equal(AgentPhase.Idle, loop.State.Status.Phase);
+                Assert.Equal(entriesBefore, facts.Index.Path.Count);
+                Assert.Empty(facts.Index.Path.OfType<MessageEntry>());
+                Assert.Equal(0, faux.State.CallCount);
+                Assert.Empty(await loop.GetCrashesAsync(CancellationToken.None));
+                Assert.Single(seen, e => e.Kind == AgentSessionEventKind.RunStarted);
+                Assert.Single(seen, e => e.Kind == AgentSessionEventKind.RunEnded);
+                Assert.DoesNotContain(seen, e => e.Kind == AgentSessionEventKind.MessageEnded);
+                Assert.DoesNotContain(seen, e => e.Kind == AgentSessionEventKind.RetryScheduled);
+            }
+            finally
+            {
+                loop.Dispose();
+            }
+        }
+
+        // 变体 1–4：router 抛异常 / 返回 null / 返回已注册虚拟 / 返回未注册物理
+        await AssertFirstTurnFailure((_, _) => throw new InvalidOperationException("router down"));
+        await AssertFirstTurnFailure((_, _) => Task.FromResult<ModelRoute>(null!));
+        await AssertFirstTurnFailure((_, _) => Task.FromResult(new ModelRoute(virtualRef, ThinkingLevel.Low)));
+        await AssertFirstTurnFailure((_, _) => Task.FromResult(new ModelRoute(new ModelRef("faux", "missing"), ThinkingLevel.Low)));
+
+        // 后续轮（tool_call 后 PrepareNextTurn 抛）
+        {
+            var faux = new FauxProvider();
+            var routes = new List<ModelRouteRequest>();
+            var def = Def(provider: "faux", id: "auto", route: (req, _) =>
+            {
+                routes.Add(req);
+                if (routes.Count == 1) return Task.FromResult(new ModelRoute(physicalA, ThinkingLevel.Low));
+                throw new InvalidOperationException("router down on continuation");
+            });
+            faux.SetResponses(new FauxResponseStep[]
+            {
+                new FauxResponseStep.Factory((_, _, _, _) => Task.FromResult(Faux.AssistantMessage(
+                    Faux.ToolCall("echo", new JsonObject { ["text"] = "x" }, "call-1"), StopReason.ToolUse))),
+                new FauxResponseStep.Response(Faux.AssistantMessage("never")),
+            });
+            var tool = new SimpleTool("echo");
+            var (loop, events, facts, _) = NewVirtualLoop(faux, def, tools: new ITool[] { tool });
+            try
+            {
+                Assert.Equal(ModelChangeStatus.AppliedNow, loop.SetModel(virtualRef).Status);
+                var seen = new List<AgentSessionEvent>();
+                using var sub = events.Subscribe(seen.Add, kinds: null);
+
+                var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+                DrainAll(events);
+
+                Assert.Equal(RunStatus.Failed, result.Status);
+                Assert.Contains("虚拟模型路由失败", loop.State.Status.LastError);
+                Assert.Equal(2, routes.Count);
+                Assert.Equal(ModelRouteReason.Continuation, routes[1].Reason);
+                Assert.Equal(1, tool.Calls);
+                Assert.Equal(1, faux.State.CallCount);
+                Assert.Equal(1, loop.State.Status.ConsecutiveFailures);
+                Assert.Equal(AgentPhase.Idle, loop.State.Status.Phase);
+                Assert.Empty(await loop.GetCrashesAsync(CancellationToken.None));
+                Assert.Single(seen, e => e.Kind == AgentSessionEventKind.RunStarted);
+                Assert.Single(seen, e => e.Kind == AgentSessionEventKind.RunEnded);
+                Assert.DoesNotContain(seen, e => e.Kind == AgentSessionEventKind.RetryScheduled);
+                Assert.Single(facts.Index.Path.OfType<MessageEntry>(), e => e.Message is AssistantMessage);
+                Assert.DoesNotContain(facts.Index.Path.OfType<MessageEntry>(),
+                    e => e.Message is AssistantMessage { StopReason: StopReason.Error });
+                Assert.Equal(3, seen.Count(e => e.Kind == AgentSessionEventKind.MessageEnded));   // prompt + tool_call + tool_result
+            }
+            finally
+            {
+                loop.Dispose();
+            }
+        }
+
+        // 重试路径（首轮成功 → Error 触发重试 → 重试时 router 抛）
+        {
+            var faux = new FauxProvider();
+            var routes = new List<ModelRouteRequest>();
+            var def = Def(provider: "faux", id: "auto", route: (req, _) =>
+            {
+                routes.Add(req);
+                if (routes.Count == 1) return Task.FromResult(new ModelRoute(physicalA, ThinkingLevel.Low));
+                throw new InvalidOperationException("router down on retry");
+            });
+            faux.SetResponses(new FauxResponseStep[]
+            {
+                new FauxResponseStep.Response(Faux.AssistantMessage("", StopReason.Error, "429 rate limit exceeded")),
+                new FauxResponseStep.Response(Faux.AssistantMessage("never")),
+            });
+            var settings = new PiSettings
+            {
+                RetryPolicy = new RetryPolicy { MaxAttempts = 2, BaseDelayMs = 1, MaxDelayMs = 1 },
+            };
+            var (loop, events, facts, _) = NewVirtualLoop(faux, def, settings: settings, retryDelay: (_, _) => Task.CompletedTask);
+            try
+            {
+                Assert.Equal(ModelChangeStatus.AppliedNow, loop.SetModel(virtualRef).Status);
+                var seen = new List<AgentSessionEvent>();
+                using var sub = events.Subscribe(seen.Add, kinds: null);
+
+                var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+                DrainAll(events);
+
+                Assert.Equal(RunStatus.Failed, result.Status);
+                Assert.Null(result.FinalText);
+                Assert.Contains("虚拟模型路由失败", loop.State.Status.LastError);
+                Assert.Equal(2, routes.Count);
+                Assert.Equal(ModelRouteReason.Retry, routes[1].Reason);
+                Assert.Equal(1, faux.State.CallCount);   // 重试请求未发出
+                Assert.Equal(1, loop.State.Status.ConsecutiveFailures);
+                Assert.Equal(AgentPhase.Idle, loop.State.Status.Phase);
+                Assert.False(loop.State.Status.IsRetrying);
+                Assert.Empty(await loop.GetCrashesAsync(CancellationToken.None));
+                Assert.Single(seen, e => e.Kind == AgentSessionEventKind.RunStarted);
+                Assert.Single(seen, e => e.Kind == AgentSessionEventKind.RunEnded);
+                Assert.Single(seen, e => e.Kind == AgentSessionEventKind.RetryScheduled);
+                Assert.Single(seen, e => e.Kind == AgentSessionEventKind.RetryStarted);
+                var ended = Assert.Single(seen, e => e.Kind == AgentSessionEventKind.RetryEnded);
+                var payload = Assert.IsType<RetryEndedPayload>(ended.Payload);
+                Assert.False(payload.Success);
+                Assert.Contains("虚拟模型路由失败", payload.FinalError!);
+                Assert.Single(facts.Index.Path.OfType<MessageEntry>(), e => e.Message is AssistantMessage);
+                Assert.Equal(2, facts.Index.Path.OfType<MessageEntry>().Count());   // prompt + 失败 assistant
+            }
+            finally
+            {
+                loop.Dispose();
+            }
+        }
+
+        // OCE 变体：runToken 已取消时 router 抛 OperationCanceledException → Aborted（不是 Failed）
+        {
+            AgentLoop? loopRef = null;
+            Task<AbortResult>? abortTask = null;
+            var faux = new FauxProvider();
+            var def = Def(provider: "faux", id: "auto", route: (_, ct) =>
+            {
+                abortTask = loopRef!.AbortAsync();
+                throw new OperationCanceledException(ct);
+            });
+            var (loop, events, facts, _) = NewVirtualLoop(faux, def);
+            loopRef = loop;
+            try
+            {
+                Assert.Equal(ModelChangeStatus.AppliedNow, loop.SetModel(virtualRef).Status);
+                var seen = new List<AgentSessionEvent>();
+                using var sub = events.Subscribe(seen.Add, kinds: null);
+
+                var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+                DrainAll(events);
+
+                Assert.Equal(RunStatus.Aborted, result.Status);
+                Assert.Null(loop.State.Status.LastError);
+                Assert.Equal(0, loop.State.Status.ConsecutiveFailures);
+                Assert.Equal(0, faux.State.CallCount);
+                Assert.Empty(await loop.GetCrashesAsync(CancellationToken.None));
+                Assert.Single(seen, e => e.Kind == AgentSessionEventKind.RunStarted);
+                Assert.Single(seen, e => e.Kind == AgentSessionEventKind.RunEnded);
+                Assert.DoesNotContain(seen, e => e.Kind == AgentSessionEventKind.MessageEnded);
+                Assert.DoesNotContain(seen, e => e.Kind == AgentSessionEventKind.RetryScheduled);
+                if (abortTask is not null) await abortTask.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            finally
+            {
+                loop.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task T28_Route_failure_no_state_and_reopen_routes_from_restored_selection()
+    {
+        var virtualRef = new ModelRef("faux", "auto");
+        var physicalRef = new ModelRef(Faux.DefaultProvider, Faux.DefaultModelId);
+        var faux = new FauxProvider();
+        var routes = new List<ModelRouteRequest>();
+        var def = Def(provider: "faux", id: "auto", route: (req, _) =>
+        {
+            routes.Add(req);
+            return routes.Count == 1
+                ? Task.FromResult(new ModelRoute(physicalRef, ThinkingLevel.High, new JsonObject { ["turn"] = 7 }))
+                : Task.FromResult(new ModelRoute(physicalRef, ThinkingLevel.High, req.State));
+        });
+        var runtime = TestModelRuntime.ForFaux(faux);
+        Assert.True(runtime.AddVirtualModel(def));
+        var files = new MemoryFileStore();
+        const string storePath = "World_w1/sessions/k.jsonl";
+        var host = new TestHost(files: files);
+
+        // 首次运行：SetModel(虚拟) 不运行也落 model_change；run 写 state；第二次 run 读回 state
+        var options1 = new AgentSessionOptions("k", "sys", Array.Empty<ITool>())
+        {
+            Model = new ModelOptions { Default = physicalRef },
+            Store = new JsonlSessionStore(files, storePath),
+        };
+        var session1 = (AgentSession)await AgentSessionFactory.BuildAsync(
+            "k", options1, "w1", host, trace: null, CancellationToken.None, runtime);
+        try
+        {
+            Assert.Equal(ModelChangeStatus.AppliedNow, session1.SetModel(virtualRef).Status);
+            Assert.Contains(session1.Facts.Index.Path.OfType<ModelChangeEntry>(),
+                e => e.Provider == "faux" && e.ModelId == "auto");
+
+            faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("first")) });
+            var result1 = await session1.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+            Assert.Equal(RunStatus.Completed, result1.Status);
+            Assert.Single(routes);
+            Assert.Null(routes[0].State);
+            var written = Assert.Single(session1.Facts.Index.Path.OfType<CustomEntry>(),
+                e => e.CustomType == VirtualModelRouter.StateCustomType);
+            Assert.Equal("{\"provider\":\"faux\",\"modelId\":\"auto\",\"state\":{\"turn\":7}}", written.Data!.ToJsonString());
+            Assert.Equal("auto", session1.Status.ModelName);
+            Assert.Equal(faux.GetModel(Faux.DefaultModelId).ContextWindow, session1.Status.ContextWindow);
+
+            faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("second")) });
+            var result2 = await session1.RunAsync(new UserTrigger("again"), CancellationToken.None);
+            Assert.Equal(RunStatus.Completed, result2.Status);
+            Assert.Equal(2, routes.Count);
+            Assert.NotNull(routes[1].State);
+            Assert.Equal("{\"turn\":7}", routes[1].State!.ToJsonString());
+            Assert.Single(session1.Facts.Index.Path.OfType<CustomEntry>(),
+                e => e.CustomType == VirtualModelRouter.StateCustomType);
+        }
+        finally
+        {
+            await ((IAsyncDisposable)session1).DisposeAsync();
+        }
+
+        // 重开同一 store 的新会话：默认故意指向物理 → 从 entries 恢复虚拟选择并路由，读到旧 state
+        var options2 = new AgentSessionOptions("k", "sys", Array.Empty<ITool>())
+        {
+            Model = new ModelOptions { Default = physicalRef },
+            Store = new JsonlSessionStore(files, storePath),
+        };
+        var session2 = (AgentSession)await AgentSessionFactory.BuildAsync(
+            "k", options2, "w1", host, trace: null, CancellationToken.None, runtime);
+        try
+        {
+            Assert.Contains(session2.Facts.Index.Path.OfType<ModelChangeEntry>(),
+                e => e.Provider == "faux" && e.ModelId == "auto");
+            faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("third")) });
+            var result3 = await session2.RunAsync(new UserTrigger("third"), CancellationToken.None);
+            Assert.Equal(RunStatus.Completed, result3.Status);
+            Assert.Equal(3, routes.Count);
+            Assert.Equal(virtualRef, routes[2].Selected);
+            Assert.Equal(ModelRouteReason.User, routes[2].Reason);
+            Assert.NotNull(routes[2].State);
+            Assert.Equal("{\"turn\":7}", routes[2].State!.ToJsonString());
+            Assert.Equal("auto", session2.Status.ModelName);
+            Assert.Equal("faux", session2.Status.ProviderName);
+            Assert.Equal(Faux.DefaultModelId, session2.Status.LastUsedModel);
+            Assert.Equal(faux.GetModel(Faux.DefaultModelId).ContextWindow, session2.Status.ContextWindow);
+            Assert.True(session2.Status.ContextWindow > 1000);   // 虚拟 def 窗口 1000 已被路由物理窗口覆盖
+        }
+        finally
+        {
+            await ((IAsyncDisposable)session2).DisposeAsync();
+        }
+
+        // state 写入 IO 失败 → 路由失败（Failed、不写 CrashLog、不重试、无新 assistant entry）
+        {
+            var failFaux = new FauxProvider();
+            var failRoutes = new List<ModelRouteRequest>();
+            var failDef = Def(provider: "faux", id: "auto", route: (req, _) =>
+            {
+                failRoutes.Add(req);
+                return Task.FromResult(new ModelRoute(physicalRef, ThinkingLevel.Low, new JsonObject { ["turn"] = 1 }));
+            });
+            var failFiles = new MemoryFileStore();
+            var failStore = new FailOnStateStore(new JsonlSessionStore(failFiles, storePath));
+            var (loop, events, facts, _) = NewVirtualLoop(failFaux, failDef, store: failStore);
+            try
+            {
+                Assert.Equal(ModelChangeStatus.AppliedNow, loop.SetModel(virtualRef).Status);
+                await facts.AppendAsync(new MessageEntry { Message = User("seed") }, CancellationToken.None);   // header 已写，state 写会走 store
+                failFaux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("never")) });
+                var seen = new List<AgentSessionEvent>();
+                using var sub = events.Subscribe(seen.Add, kinds: null);
+
+                var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+                DrainAll(events);
+
+                Assert.Equal(RunStatus.Failed, result.Status);
+                Assert.Null(result.FinalText);
+                Assert.Contains("虚拟模型路由状态写入失败", loop.State.Status.LastError);
+                Assert.Equal(1, loop.State.Status.ConsecutiveFailures);
+                Assert.Equal(0, failFaux.State.CallCount);
+                Assert.Empty(await loop.GetCrashesAsync(CancellationToken.None));
+                Assert.Single(seen, e => e.Kind == AgentSessionEventKind.RunStarted);
+                Assert.Single(seen, e => e.Kind == AgentSessionEventKind.RunEnded);
+                Assert.DoesNotContain(seen, e => e.Kind == AgentSessionEventKind.RetryScheduled);
+                Assert.DoesNotContain(seen, e => e.Kind == AgentSessionEventKind.MessageEnded);
+                Assert.DoesNotContain(facts.Index.Path.OfType<CustomEntry>(),
+                    e => e.CustomType == VirtualModelRouter.StateCustomType);
+                Assert.Single(facts.Index.Path.OfType<MessageEntry>(), e => e.Message is UserMessage);
+            }
+            finally
+            {
+                loop.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task T30b_ThinkingLevel_select_hook_overrides_request_reasoning_without_rerouting()
+    {
+        using var rig = new ExtensionTestRig(withRuntime: true, loopUsesRuntime: true);
+        var routes = new List<ModelRouteRequest>();
+        var def = Def(provider: "faux", id: "auto", route: (req, _) =>
+        {
+            routes.Add(req);
+            return Task.FromResult(new ModelRoute(new ModelRef(Faux.DefaultProvider, Faux.DefaultModelId), ThinkingLevel.Low));
+        });
+        var selectCalls = 0;
+        ModelThinkingLevel? hookInput = null;
+        rig.Register(new RecordingExtension((host, _) =>
+        {
+            host.RegisterModelRouter(def);
+            host.OnThinkingLevelSelect((req, _) =>
+            {
+                selectCalls++;
+                hookInput = req.ThinkingLevel;
+                return new ValueTask<ModelThinkingLevel?>(ModelThinkingLevel.High);
+            });
+            return Task.CompletedTask;
+        }));
+
+        SimpleStreamOptions? capturedOptions = null;
+        rig.Faux.SetResponses(new FauxResponseStep[]
+        {
+            new FauxResponseStep.Factory((_, options, _, _) =>
+            {
+                capturedOptions = options;
+                return Task.FromResult(Faux.AssistantMessage("ok"));
+            }),
+        });
+        var virtualRef = new ModelRef("faux", "auto");
+        Assert.Equal(ModelChangeStatus.AppliedNow, rig.Loop.SetModel(virtualRef).Status);
+
+        var result = await rig.Loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+
+        Assert.Equal(RunStatus.Completed, result.Status);
+        Assert.Single(routes);   // OnThinkingLevelSelect 不触发第二次路由
+        Assert.Equal(ModelRouteReason.User, routes[0].Reason);
+        Assert.Equal(1, selectCalls);
+        Assert.Equal(ModelThinkingLevel.Low, hookInput);                  // 钩子看到的是路由物理档位
+        Assert.NotNull(capturedOptions);
+        Assert.Equal(ThinkingLevel.High, capturedOptions!.Reasoning);     // 扩展返回的档位覆盖本次请求 reasoning
+        Assert.Equal(ThinkingLevel.High, rig.Loop.State.Status.ThinkingLevel);   // 选择档位（clamp 后）未变
+    }
+
+    [Fact]
+    public async Task T31_Startup_resolution_virtual_branch_and_restore_policy()
+    {
+        var virtualRef = new ModelRef("faux", "auto");
+        var physicalRef = new ModelRef(Faux.DefaultProvider, Faux.DefaultModelId);
+
+        // options.Model.Default 为已注册虚拟 → 首轮路由，不抛
+        {
+            var faux = new FauxProvider();
+            var routes = new List<ModelRouteRequest>();
+            var def = Def(provider: "faux", id: "auto", route: (req, _) =>
+            {
+                routes.Add(req);
+                return Task.FromResult(new ModelRoute(physicalRef, ThinkingLevel.Low));
+            });
+            faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("ok-default")) });
+            var (loop, _, _, _) = NewVirtualLoop(faux, def, model: new ModelOptions { Default = virtualRef });
+            try
+            {
+                var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+                Assert.Equal(RunStatus.Completed, result.Status);
+                Assert.Equal("ok-default", result.FinalText);
+                var route = Assert.Single(routes);
+                Assert.Equal(virtualRef, route.Selected);
+                Assert.Equal(ModelRouteReason.User, route.Reason);
+                Assert.Equal("auto", loop.State.Status.ModelName);
+                Assert.Equal(Faux.DefaultModelId, loop.State.Status.LastUsedModel);
+            }
+            finally
+            {
+                loop.Dispose();
+            }
+        }
+
+        // 分支最新 model_change 为已注册虚拟 → 以虚拟为选择（覆盖物理默认）
+        {
+            var faux = new FauxProvider();
+            var routes = new List<ModelRouteRequest>();
+            var def = Def(provider: "faux", id: "auto", route: (req, _) =>
+            {
+                routes.Add(req);
+                return Task.FromResult(new ModelRoute(physicalRef, ThinkingLevel.Low));
+            });
+            faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("ok-branch")) });
+            var (loop, _, _, _) = NewVirtualLoop(faux, def, model: new ModelOptions { Default = physicalRef });
+            try
+            {
+                Assert.Equal(ModelChangeStatus.AppliedNow, loop.SetModel(virtualRef).Status);
+                var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+                Assert.Equal(RunStatus.Completed, result.Status);
+                Assert.Equal(virtualRef, Assert.Single(routes).Selected);
+                Assert.Equal("auto", loop.State.Status.ModelName);
+                Assert.Equal(Faux.DefaultModelId, loop.State.Status.LastUsedModel);
+            }
+            finally
+            {
+                loop.Dispose();
+            }
+        }
+
+        // 分支 model_change 为未注册虚拟 + Strict → 原模型不可用（RestorePolicy.Strict）
+        {
+            var faux = new FauxProvider();
+            var routes = new List<ModelRouteRequest>();
+            var def = Def(provider: "faux", id: "auto", route: (req, _) =>
+            {
+                routes.Add(req);
+                return Task.FromResult(new ModelRoute(physicalRef, ThinkingLevel.Low));
+            });
+            var (loop, _, facts, _) = NewVirtualLoop(faux, def,
+                model: new ModelOptions { Restore = RestorePolicy.Strict, Default = physicalRef });
+            try
+            {
+                await facts.AppendAsync(new ModelChangeEntry { Provider = "v", ModelId = "gone" }, CancellationToken.None);
+                var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+                    () => loop.RunAsync(new UserTrigger("hi"), CancellationToken.None));
+                Assert.Equal("原模型不可用（RestorePolicy.Strict）", ex.Message);
+                Assert.Empty(routes);
+                Assert.Equal(0, faux.State.CallCount);
+            }
+            finally
+            {
+                loop.Dispose();
+            }
+        }
+
+        // 分支 model_change 为未注册虚拟 + Fallback + 注册物理默认 → 用默认物理跑，Route 不被调
+        {
+            var faux = new FauxProvider();
+            var routes = new List<ModelRouteRequest>();
+            var def = Def(provider: "faux", id: "auto", route: (req, _) =>
+            {
+                routes.Add(req);
+                return Task.FromResult(new ModelRoute(physicalRef, ThinkingLevel.Low));
+            });
+            var sent = new List<Model>();
+            faux.SetResponses(new FauxResponseStep[]
+            {
+                new FauxResponseStep.Factory((_, _, _, model) =>
+                {
+                    sent.Add(model);
+                    return Task.FromResult(Faux.AssistantMessage("fallback-ok"));
+                }),
+            });
+            var (loop, _, facts, _) = NewVirtualLoop(faux, def,
+                model: new ModelOptions { Restore = RestorePolicy.Fallback, Default = physicalRef });
+            try
+            {
+                await facts.AppendAsync(new ModelChangeEntry { Provider = "v", ModelId = "gone" }, CancellationToken.None);
+                var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+                Assert.Equal(RunStatus.Completed, result.Status);
+                Assert.Empty(routes);
+                var requested = Assert.Single(sent);
+                Assert.Equal(Faux.DefaultModelId, requested.Id);
+                Assert.Equal(Faux.DefaultProvider, requested.Provider);
+                Assert.Equal(Faux.DefaultModelId, loop.State.Status.ModelName);
+                Assert.Equal(Faux.DefaultModelId, loop.State.Status.LastUsedModel);
+            }
+            finally
+            {
+                loop.Dispose();
+            }
+        }
+
+        // 物理默认 + 无分支模型 → 现行解析链不变（Route 不调）
+        {
+            var faux = new FauxProvider();
+            var routes = new List<ModelRouteRequest>();
+            var def = Def(provider: "faux", id: "auto", route: (req, _) =>
+            {
+                routes.Add(req);
+                return Task.FromResult(new ModelRoute(physicalRef, ThinkingLevel.Low));
+            });
+            faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("physical-ok")) });
+            var (loop, _, _, _) = NewVirtualLoop(faux, def, model: new ModelOptions { Default = physicalRef });
+            try
+            {
+                var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+                Assert.Equal(RunStatus.Completed, result.Status);
+                Assert.Empty(routes);
+                Assert.Equal(Faux.DefaultModelId, loop.State.Status.ModelName);
+                Assert.Equal(Faux.DefaultModelId, loop.State.Status.LastUsedModel);
+            }
+            finally
+            {
+                loop.Dispose();
+            }
+        }
+
+        // models == null → 仍抛
+        {
+            var facts = SessionFacts.Create(null, "w", "k", null);
+            var events = new EventDispatcher("k");
+            var state = new SessionState("k", events);
+            var loop = new AgentLoop(
+                facts,
+                new ContextAssembler(facts, null),
+                new ToolRegistry(Array.Empty<ITool>(), Array.Empty<ITool>(), facts, state, events, Array.Empty<IToolGuard>(), "k"),
+                Array.Empty<IToolGuard>(),
+                new AgentSessionOptions("k", "sys", Array.Empty<ITool>()),
+                new TestHost(),
+                events,
+                models: null,
+                state);
+            try
+            {
+                var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+                    () => loop.RunAsync(new UserTrigger("hi"), CancellationToken.None));
+                Assert.Contains("没有可用的模型", ex.Message);
+            }
+            finally
+            {
+                loop.Dispose();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task T32_R17_and_cache_warmer_use_routed_physical()
+    {
+        var virtualRef = new ModelRef("faux", "auto");
+        var physicalRef = new ModelRef(Faux.DefaultProvider, Faux.DefaultModelId);
+
+        // R17 model_context_snapshot.modelName == 路由物理 id；Status / LastUsedModel / TurnStarted 不混
+        {
+            var faux = new FauxProvider();
+            var routes = new List<ModelRouteRequest>();
+            var def = Def(provider: "faux", id: "auto", route: (req, _) =>
+            {
+                routes.Add(req);
+                return Task.FromResult(new ModelRoute(physicalRef, ThinkingLevel.High));
+            });
+            faux.SetResponses(new[] { new FauxResponseStep.Response(Faux.AssistantMessage("hi there")) });
+            var session = await NewVirtualSessionAsync(faux, def, new ModelOptions { Default = virtualRef });
+            try
+            {
+                var seen = new List<AgentSessionEvent>();
+                using var sub = session.Subscribe(seen.Add, kinds: null);
+                var result = await session.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+                DrainAll(session.Dispatcher);
+
+                Assert.Equal(RunStatus.Completed, result.Status);
+                Assert.Single(routes);
+
+                var snapshots = session.GetRecentEntries(50, new[] { EntryKind.Custom })
+                    .OfType<CustomEntry>()
+                    .Where(e => e.CustomType == ContextSnapshotRecorder.CustomType)
+                    .ToArray();
+                var snapshot = Assert.Single(snapshots);
+                Assert.Equal(Faux.DefaultModelId, snapshot.Data!["modelName"]!.GetValue<string>());
+
+                Assert.Equal("auto", session.Status.ModelName);
+                Assert.Equal("faux", session.Status.ProviderName);
+                Assert.Equal(Faux.DefaultModelId, session.Status.LastUsedModel);
+                var turn = Assert.Single(seen, e => e.Kind == AgentSessionEventKind.TurnStarted);
+                Assert.Equal(physicalRef, Assert.IsType<TurnStartedPayload>(turn.Payload).Model);
+            }
+            finally
+            {
+                await ((IAsyncDisposable)session).DisposeAsync();
+            }
+        }
+
+        // CacheWarmer：捕获的真实请求模型 + 续命请求都是路由物理模型
+        {
+            var faux = new FauxProvider(new FauxProviderOptions
+            {
+                Models = new[] { new FauxModelDefinition { Id = "faux-1", ContextWindow = 128000 } },
+            });
+            var routes = new List<ModelRouteRequest>();
+            var def = Def(provider: "faux", id: "auto", route: (req, _) =>
+            {
+                routes.Add(req);
+                return Task.FromResult(new ModelRoute(physicalRef, ThinkingLevel.High));
+            }) with { ContextWindow = 128000 };   // 预热用长 system prompt：④ 路由前的窗口配额按 def.ContextWindow
+            var runtime = TestModelRuntime.ForFaux(faux);
+            Assert.True(runtime.AddVirtualModel(def));
+            var port = new WarmVirtualPort(faux, runtime);
+            var delay = new ManualDelay();
+            var sent = new List<(Model Model, SimpleStreamOptions? Options)>();
+            faux.SetResponses(new FauxResponseStep[]
+            {
+                new FauxResponseStep.Factory((_, options, _, model) =>
+                {
+                    sent.Add((model, options));
+                    return Task.FromResult(Faux.AssistantMessage("real"));
+                }),
+                new FauxResponseStep.Factory((_, options, _, model) =>
+                {
+                    sent.Add((model, options));
+                    return Task.FromResult(Faux.AssistantMessage("warm"));
+                }),
+            });
+            var (loop, _, _, facts) = TestLoop.Create(
+                systemPrompt: new string('x', 100_000),
+                models: port,
+                model: new ModelOptions { Default = virtualRef, CacheWarming = CacheWarmingMode.Idle },
+                cacheWarmDelay: delay.Delay);
+            try
+            {
+                var result = await loop.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+                Assert.Equal(RunStatus.Completed, result.Status);
+                Assert.Equal(1, faux.State.CallCount);
+                Assert.Equal(CacheWarmingState.Scheduled, loop.State.Status.CacheWarming!.State);
+
+                await WaitUntilAsync(() => delay.Calls == 1, "预热定时器已排定");
+                delay.CompleteNext();
+                await WaitUntilAsync(
+                    () => sent.Count == 2 && facts.Index.Path.OfType<UsageEntry>().Any(),
+                    "续命请求完成");
+
+                Assert.Equal(Faux.DefaultModelId, sent[0].Model.Id);
+                Assert.Equal(Faux.DefaultModelId, sent[1].Model.Id);
+                Assert.Equal(1, sent[1].Options!.MaxTokens);
+                Assert.Equal(new[] { "faux-1", "faux-1" }, port.StreamModelIds.ToArray());
+                Assert.Equal("auto", loop.State.Status.ModelName);
+                Assert.Equal("faux-1", loop.State.Status.LastUsedModel);
+            }
+            finally
+            {
+                loop.Dispose();
+            }
+        }
+    }
+
     /// <summary>第 <paramref name="failOnCall"/> 次 <c>AppendAsync</c> 抛 <see cref="IOException"/> 的 store。</summary>
     private sealed class FailOnAppendStore : ISessionStore
     {
@@ -1007,5 +2242,136 @@ public sealed class VirtualModelRoutingTests
         public Task FlushAsync(CancellationToken ct) => Task.CompletedTask;
 
         public Task DeleteAsync(CancellationToken ct) => Task.CompletedTask;
+    }
+
+    /// <summary>虚拟模型路由状态条目（<c>virtual_model_state</c>）落盘时抛 <see cref="IOException"/> 的包装 store。</summary>
+    private sealed class FailOnStateStore : ISessionStore
+    {
+        private readonly ISessionStore _inner;
+
+        internal FailOnStateStore(ISessionStore inner) => _inner = inner;
+
+        public string? Location => _inner.Location;
+
+        public bool Exists => _inner.Exists;
+
+        public Task AppendAsync(FileEntry entry, CancellationToken ct)
+        {
+            if (entry is CustomEntry { CustomType: VirtualModelRouter.StateCustomType })
+                throw new IOException("state write failed");
+            return _inner.AppendAsync(entry, ct);
+        }
+
+        public Task<IReadOnlyList<FileEntry>> ReadAllAsync(CancellationToken ct) => _inner.ReadAllAsync(ct);
+
+        public Task FlushAsync(CancellationToken ct) => _inner.FlushAsync(ct);
+
+        public Task DeleteAsync(CancellationToken ct) => _inner.DeleteAsync(ct);
+    }
+
+    /// <summary>普通测试工具：记录调用次数并返回固定文本。</summary>
+    private sealed class SimpleTool : ITool
+    {
+        internal SimpleTool(string name) => Name = name;
+
+        internal int Calls { get; private set; }
+
+        public string Name { get; }
+
+        public string Description => "测试工具";
+
+        public JsonObject Parameters { get; } = new JsonObject
+        {
+            ["type"] = "object",
+            ["properties"] = new JsonObject
+            {
+                ["text"] = new JsonObject { ["type"] = "string" },
+            },
+        };
+
+        public SideEffectKind SideEffect => SideEffectKind.Idempotent;
+
+        public ToolExecutionMode ExecutionMode => ToolExecutionMode.Sequential;
+
+        public JsonNode? PrepareArguments(JsonObject raw) => null;
+
+        public Task<AgentToolResult> ExecuteAsync(ToolInvocation invocation, IToolContext ctx, CancellationToken ct)
+        {
+            Calls++;
+            return Task.FromResult(new AgentToolResult
+            {
+                Content = new ContentBlock[] { new TextContent { Text = "tool-ok" } },
+            });
+        }
+    }
+
+    /// <summary>可手动触发的延迟（缓存预热定时器测试用）。</summary>
+    private sealed class ManualDelay
+    {
+        private readonly object _gate = new object();
+        private readonly List<TaskCompletionSource<bool>> _pending = new List<TaskCompletionSource<bool>>();
+
+        internal int Calls
+        {
+            get { lock (_gate) return _pending.Count; }
+        }
+
+        internal Task Delay(TimeSpan delay, CancellationToken ct)
+        {
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (_gate) _pending.Add(tcs);
+            if (ct.CanBeCanceled)
+            {
+                var token = ct;
+                token.Register(() => tcs.TrySetCanceled(token));
+            }
+
+            return tcs.Task;
+        }
+
+        internal void CompleteNext()
+        {
+            TaskCompletionSource<bool>? next;
+            lock (_gate) next = _pending.FirstOrDefault(t => !t.Task.IsCompleted);
+            next?.TrySetResult(true);
+        }
+    }
+
+    /// <summary>把 faux 物理模型包成「带 PromptCache / Cost 的可预热模型」，虚拟路由经 ModelRuntime 查表。</summary>
+    private sealed class WarmVirtualPort : IModelPort, IVirtualModelPort
+    {
+        private readonly FauxProvider _faux;
+        private readonly ModelRuntime _virtuals;
+
+        internal WarmVirtualPort(FauxProvider faux, ModelRuntime virtuals)
+        {
+            _faux = faux;
+            _virtuals = virtuals;
+        }
+
+        internal List<string> StreamModelIds { get; } = new List<string>();
+
+        public Model? Resolve(ModelRef? preferred)
+        {
+            if (preferred is null) return null;
+            var target = preferred.Value;
+            if (!string.Equals(target.Provider, _faux.Provider.Id, StringComparison.Ordinal)) return null;
+            var model = _faux.Models.FirstOrDefault(m => string.Equals(m.Id, target.ModelId, StringComparison.Ordinal));
+            if (model is null) return null;
+
+            return model with
+            {
+                Cost = new ModelCost(30, 150, 3, 37.5),
+                PromptCache = new ModelPromptCache { Short = 300, Long = 300 },
+            };
+        }
+
+        public StreamFn Stream => (model, context, options) =>
+        {
+            StreamModelIds.Add(model.Id);
+            return _faux.Provider.Stream(model, context, options);
+        };
+
+        public VirtualModelDefinition? FindVirtualModel(ModelRef model) => _virtuals.FindVirtualModel(model);
     }
 }
