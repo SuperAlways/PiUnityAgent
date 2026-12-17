@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 using PiUnityAgent.Runtime.Host;
@@ -9,7 +10,8 @@ namespace PiUnityAgent.Hosts
 {
     /// <summary>
     /// 宿主纯核：把四样环境能力（文件 / 传输 / 主线程 / 快照）组合起来，并实现宿主可选接缝
-    /// <see cref="IFramePumpHost"/>（帧泵注册）与 <see cref="IWorldGenerationSource"/>（存档世代）。
+    /// <see cref="IFramePumpHost"/>（帧泵注册）、<see cref="IWorldGenerationSource"/>（存档世代）与
+    /// <see cref="IWorkspaceRootSource"/>（存档根 / 内置文件工具的 /work 物理根）。
     /// </summary>
     /// <remarks>
     /// <para><b>组合</b>：<see cref="Files"/> = <see cref="RootedFileStore"/>（真磁盘）；
@@ -22,9 +24,10 @@ namespace PiUnityAgent.Hosts
     /// 不建定时器、不建线程。</para>
     /// <para><b>WorldGeneration</b>：后备 <c>long</c> 字段以 <see cref="Volatile"/> 读写（线程安全）；默认 0，不强制单调（调用方负责）。</para>
     /// </remarks>
-    public class HostCore : IPiUnityHost, IFramePumpHost, IWorldGenerationSource
+    public class HostCore : IPiUnityHost, IFramePumpHost, IWorldGenerationSource, IWorkspaceRootSource
     {
         private readonly object _pumpLock = new object();
+        private readonly string _workspaceRoot;
         private IFramePump[] _pumps = Array.Empty<IFramePump>();
         private long _worldGeneration;
 
@@ -50,6 +53,7 @@ namespace PiUnityAgent.Hosts
             }
 
             Files = new RootedFileStore(rootDirectory);
+            _workspaceRoot = Path.GetFullPath(rootDirectory);
             Transport = new FetchLlmTransport(new TransportFetch(transport).Fetch);
             MainThread = mainThread ?? new QueueMainThread();
             Snapshot = new DelegateSnapshotSource(capture);
@@ -57,6 +61,9 @@ namespace PiUnityAgent.Hosts
 
         /// <summary>会话文件 / 配置 / 资源（真磁盘 <see cref="RootedFileStore"/>，路径相对存档根）。</summary>
         public IFileStore Files { get; }
+
+        /// <summary>存档根的绝对路径（构造时算一次；与 <see cref="RootedFileStore.RootDirectory"/> 同值）。</summary>
+        public string? WorkspaceRoot => _workspaceRoot;
 
         /// <summary>发请求 / 读流（<see cref="FetchLlmTransport"/> 包 <see cref="TransportFetch"/>）。</summary>
         public ILlmTransport Transport { get; }

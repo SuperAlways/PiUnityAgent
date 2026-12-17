@@ -6,6 +6,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="4.4.0" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\PiUnityAgent.Ai\PiUnityAgent.Ai.csproj" />
     <ProjectReference Include="..\PiUnityAgent.Hosts\PiUnityAgent.Hosts.csproj" />
     <ProjectReference Include="..\PiUnityAgent.Runtime\PiUnityAgent.Runtime.csproj" />

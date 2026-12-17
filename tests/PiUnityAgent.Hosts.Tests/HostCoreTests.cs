@@ -222,6 +222,17 @@ public class HostCoreTests
     }
 
     [Fact]
+    public void T21_HostCore_workspace_root_equals_rooted_file_store_root()
+    {
+        using var temp = new TempRoot();
+        var transport = new MockTransport(_ => new MockResponse());
+        var host = new HostCore(temp.Root, transport);
+
+        Assert.Equal(((RootedFileStore)host.Files).RootDirectory, ((IWorkspaceRootSource)host).WorkspaceRoot);
+        Assert.Equal(Path.GetFullPath(temp.Root), ((IWorkspaceRootSource)host).WorkspaceRoot);
+    }
+
+    [Fact]
     public void T58_runtime_hosts_and_net8_have_no_unityengine_reference()
     {
         var repoRoot = RepoRoot.Find();
