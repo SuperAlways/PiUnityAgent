@@ -543,6 +543,91 @@ public class HostEndToEndTests
         Assert.False(File.Exists(Path.Combine(temp.Root, "w.txt")));
     }
 
+    // ═════════════════════════════ T23：内置 write → read 的模型 tool_call 端到端（P6） ═════════════════════════════
+
+    /// <summary>
+    /// T23（P6 spec §4.8 / §4.9）：真磁盘上模型两轮 tool_call：<c>write /work/note.md "hello p6"</c> →
+    /// <c>read /work/note.md</c> → 终答文本「收到」。断言文件落盘内容、会话消息条目（按类型过滤：user 一条、
+    /// 两条带 toolCall 的 assistant + 一条终答、两条 toolResult：write 字节回报全文 / read 读回原文）、
+    /// 传输恰三次，以及工具目录含五个 <see cref="ToolSource.Builtin"/> 工具。
+    /// </summary>
+    [Fact]
+    public async Task T23_builtin_write_then_read_roundtrip_over_real_disk()
+    {
+        using var temp = E2ETestKit.NewTempRoot();
+        var transport = new ScriptedTransport(
+            E2ETestKit.ToolCallScript("write", "{\"path\":\"/work/note.md\",\"content\":\"hello p6\"}", "call_w"),
+            E2ETestKit.ToolCallScript("read", "{\"path\":\"/work/note.md\"}", "call_r"),
+            E2ETestKit.TextScript("收到"));
+
+        var (host, _) = E2ETestKit.NewHost(temp.Root, transport.Transport);
+        try
+        {
+            var session = await E2ETestKit.NewSessionAsync(
+                host, "p6/chat", E2ETestKit.DefaultProviderId, E2ETestKit.DefaultModelId);
+
+            var result = await session.RunAsync(new UserTrigger("写一句再读回来"), Ct);
+            Assert.True(result.Status == RunStatus.Completed, "run 未 Completed：" + result.Status);
+            Assert.Equal("收到", result.FinalText);
+
+            // 真磁盘：/work/note.md 落在 World_w1/work 下，内容为 write 写入的原文
+            var notePath = Path.Combine(temp.Root, "World_w1", "work", "note.md");
+            Assert.True(File.Exists(notePath), "未落盘：" + notePath);
+            Assert.Equal("hello p6", File.ReadAllText(notePath));
+
+            // 消息条目按类型过滤（首轮前有一条带工具声明的 SystemMessage，不写死消息条目总数）
+            var messages = session.GetRecentEntries(50, new[] { EntryKind.Message })
+                .OfType<MessageEntry>()
+                .Select(entry => entry.Message)
+                .ToList();
+
+            var user = Assert.Single(messages.OfType<UserMessage>());
+            Assert.Equal("写一句再读回来", TextOf(user));
+
+            // 两轮工具调用各一条 assistant(toolCall)，随后一条终答文本
+            var assistantMessages = messages.OfType<AssistantMessage>().ToList();
+            Assert.Equal(3, assistantMessages.Count);
+            var toolCalls = assistantMessages.SelectMany(a => a.Content.OfType<ToolCall>()).ToList();
+            Assert.Equal(2, toolCalls.Count);
+            Assert.Equal("write", toolCalls[0].Name);
+            Assert.Equal("call_w", toolCalls[0].Id);
+            Assert.Equal("read", toolCalls[1].Name);
+            Assert.Equal("call_r", toolCalls[1].Id);
+            var finalAssistant = Assert.Single(assistantMessages, a => TextOf(a) == "收到");
+            Assert.Empty(finalAssistant.Content.OfType<ToolCall>());
+
+            var toolResults = messages.OfType<ToolResultMessage>().ToList();
+            Assert.Equal(2, toolResults.Count);
+            var writeResult = toolResults[0];
+            Assert.Equal("call_w", writeResult.ToolCallId);
+            Assert.Equal("write", writeResult.ToolName);
+            Assert.False(writeResult.IsError);
+            Assert.Equal(
+                "Wrote 8 bytes to /work/note.md (file: 1 KB / 64 KB, session: 1 KB / 8 MB, files: 1 / 500)",
+                TextOf(writeResult));
+            var readResult = toolResults[1];
+            Assert.Equal("call_r", readResult.ToolCallId);
+            Assert.Equal("read", readResult.ToolName);
+            Assert.False(readResult.IsError);
+            Assert.Equal("hello p6", TextOf(readResult));
+
+            // 传输：write 轮、read 轮、终答轮各一次请求
+            Assert.Equal(3, transport.Requests.Count);
+
+            // 目录：内置五工具都在且 Source == Builtin
+            var catalog = await session.GetToolCatalogAsync(Ct);
+            foreach (var name in new[] { "read", "ls", "grep", "find", "write" })
+            {
+                var info = Assert.Single(catalog, t => t.Name == name);
+                Assert.Equal(ToolSource.Builtin, info.Source);
+            }
+        }
+        finally
+        {
+            await host.DisposeAsync();
+        }
+    }
+
     // ═════════════════════════════ 夹具 ═════════════════════════════
 
     private static string TextOf(Message message) => message switch
