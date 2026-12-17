@@ -140,3 +140,109 @@
 - **真机验收清单**：见 `docs/superpowers/specs/2026-12-16-P5.9-Hosts与端到端-design.md` §9.3
   （Mono / IL2CPP 编译、DIM、落盘目录、UWR 真流式、主线程工具不卡帧、事件 ≤1 帧、`SetWorldAsync`、
   `OnDestroy` 停泵且不阻塞），共 8 条；已由 `tests/unity-verify/` 在团结引擎 Win64 Player（Mono + IL2CPP）上自动跑通 9/9（2026-12-17），原版 Unity 2022.3 待许可恢复后复跑。
+
+## Unity 侧 `ISecretProtector` 示例（AES-GCM，不进构建）
+
+`SessionHost` 的默认 `ModelRuntime` 在宿主**同时**实现 `IWorkspaceRootSource` 与 `ISecretProtector` 时，把凭据经
+`EncryptedCredentialStore` 落到 `<存档根>/auth.json`（每条凭据 JSON 先经 `Protect` 加密，文件里没有明文 key）；
+只实现前者、或 `Protect` 返回 `null` → 凭据只留内存、不写盘（spec §4.11）。`Net8Host` 用 Windows DPAPI（非 Windows → `null`）；
+Unity 侧没有 DPAPI，下面是一个用 **AES-GCM + 机器派生 key**（`SHA256(SystemInfo.deviceUniqueIdentifier + 固定盐)`）的写法示例。
+**示例，不进仓库构建**（与 `PiUnityHostBehaviour.cs` 一样随 Unity 工程编译，C# 9，块作用域命名空间）。
+
+```csharp
+// Assets/PiUnityAgent/AesGcmSecretProtector.cs（示例，不进仓库构建）
+using System;
+using System.Security.Cryptography;
+using System.Text;
+using PiUnityAgent.Runtime.Host;
+using UnityEngine;
+
+namespace PiUnityAgent.Hosts.Unity
+{
+    public sealed class AesGcmSecretProtector : ISecretProtector
+    {
+        private const string Salt = "PiUnityAgent.auth.v1"; // 固定盐：改盐 = 旧 auth.json 全部解不开
+        private const int NonceSize = 12;                   // AES-GCM 标准 nonce 长度（字节）
+        private const int TagSize = 16;                     // AES-GCM 标准 tag 长度（字节）
+
+        private readonly byte[] _key;
+
+        public AesGcmSecretProtector()
+        {
+            // 机器派生 key：同设备同应用一致；换设备（deviceUniqueIdentifier 变）→ 旧密文解不开 → 当缺失。
+            using (var sha = SHA256.Create())
+            {
+                _key = sha.ComputeHash(Encoding.UTF8.GetBytes(SystemInfo.deviceUniqueIdentifier + Salt));
+            }
+        }
+
+        public string? Protect(string plaintext)
+        {
+            if (plaintext is null) return null;
+            try
+            {
+                var nonce = new byte[NonceSize];
+                using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(nonce);
+
+                var plain = Encoding.UTF8.GetBytes(plaintext);
+                var cipher = new byte[plain.Length];
+                var tag = new byte[TagSize];
+                using (var aes = new AesGcm(_key))
+                {
+                    aes.Encrypt(nonce, plain, cipher, tag);
+                }
+
+                // 落盘形状：base64(nonce | tag | cipher)。nonce 每次随机 → 同一明文两次加密的密文不同。
+                var blob = new byte[NonceSize + TagSize + cipher.Length];
+                Buffer.BlockCopy(nonce, 0, blob, 0, NonceSize);
+                Buffer.BlockCopy(tag, 0, blob, NonceSize, TagSize);
+                Buffer.BlockCopy(cipher, 0, blob, NonceSize + TagSize, cipher.Length);
+                return Convert.ToBase64String(blob);
+            }
+            catch
+            {
+                return null; // 约定：失败 = null → 调用方只看内存、不写盘（不落明文、不抛）
+            }
+        }
+
+        public string? Unprotect(string protectedText)
+        {
+            if (protectedText is null) return null;
+            try
+            {
+                var blob = Convert.FromBase64String(protectedText);
+                if (blob.Length < NonceSize + TagSize) return null;
+
+                var nonce = new byte[NonceSize];
+                var tag = new byte[TagSize];
+                var cipher = new byte[blob.Length - NonceSize - TagSize];
+                Buffer.BlockCopy(blob, 0, nonce, 0, NonceSize);
+                Buffer.BlockCopy(blob, NonceSize, tag, 0, TagSize);
+                Buffer.BlockCopy(blob, NonceSize + TagSize, cipher, 0, cipher.Length);
+
+                var plain = new byte[cipher.Length];
+                using (var aes = new AesGcm(_key))
+                {
+                    aes.Decrypt(nonce, cipher, tag, plain);
+                }
+                return Encoding.UTF8.GetString(plain);
+            }
+            catch
+            {
+                return null; // 非 base64 / 换设备 / 密文被改 → 解不开 → 当该条凭据缺失
+            }
+        }
+    }
+}
+```
+
+- **接法**：让 `PiUnityHostBehaviour` 额外实现 `ISecretProtector`（常驻一个 `AesGcmSecretProtector`，
+  `Protect` / `Unprotect` 两行委托给它），之后照第 6 步 `new SessionHost(behaviour.Host, ...)`——
+  `SessionHost` 据 `host as ISecretProtector` 自动把凭据落到 `<存档根>/auth.json` 密文，无需改 `SessionHost` 调用点。
+- **`AesGcm` 可用性**：`System.Security.Cryptography.AesGcm` 在 Unity 2022.3 的 Mono / IL2CPP 上未必可用
+  （部分平台运行时抛 `PlatformNotSupportedException`）；若目标后端没有它，换 BouncyCastle 等纯 C# AES-GCM 实现
+  （或 AES-CBC + HMAC-SHA256），只要守住 `ISecretProtector` 的「成功返回可落盘文本、失败返回 `null`、绝不抛」约定即可。
+- **安全边界**：`deviceUniqueIdentifier` 派生的是**机器绑定的 key**，不是密码学秘密——只能防「`auth.json` 被单独拷走读明文」，
+  防不了能在同一设备同一应用里执行代码的攻击者（Unity 侧没有 DPAPI / Keychain 的等价物）；换设备 / 清应用数据后旧密文解不开，
+  表现为该条凭据缺失（重新填 key 即可）。
+- 示例**不进本仓库构建**，也不被任何 `.csproj` 引用；按 README 既有约定在 Unity 工程里人工验证（示例形态不参与自动检查）。

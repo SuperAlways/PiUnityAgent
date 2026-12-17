@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.IO;
 using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -60,10 +61,11 @@ public sealed class SessionHost : ISessionHost, IFramePump
     // 生产路径为 null（零开销）：关闭五步的 ①②③ 只往这里记名字，没有别的观测口（spec §4.1）。
     private readonly AssemblyTrace? _trace;
 
-    // 模型运行时（spec §4.2）：P5.5 起每容器一份、恒非 null——生产 ctor 自建 new ModelRuntime(host)，
-    // 测试经 internal 5 参 ctor 注入 TestModelRuntime。它同时是 IModelPort（loop 的 ④ 解析）与四个窄口
-    // （ModelCatalog / Credentials / ModelCatalogAdmin / LlmGateway）的宿主；GetOrCreateSessionAsync 把它原样转给工厂。
-    // 与 _trace 同一口径：它是装配参数、按容器一份。
+    // 模型运行时（spec §4.2）：P5.5 起每容器一份、恒非 null——生产 ctor 经 CreateDefaultModelRuntime 自建
+    // （宿主同时实现 IWorkspaceRootSource + ISecretProtector → ModelRuntime 走 EncryptedCredentialStore；
+    // 否则 new ModelRuntime(host) 用 InMemoryCredentialStore），测试经 internal 5 参 ctor 注入 TestModelRuntime。
+    // 它同时是 IModelPort（loop 的 ④ 解析）与四个窄口（ModelCatalog / Credentials / ModelCatalogAdmin / LlmGateway）
+    // 的宿主；GetOrCreateSessionAsync 把它原样转给工厂。与 _trace 同一口径：它是装配参数、按容器一份。
     private readonly ModelRuntime _models;
 
     // 容器。key 是业务键（"yaolao/chat"，D-257），不是存储路径；同 key 必须同对象——两体会同时写同一个 entries 文件。
@@ -77,7 +79,7 @@ public sealed class SessionHost : ISessionHost, IFramePump
     private string _worldId;
     private bool _disposed;
 
-    /// <summary>生产入口：不接装配 trace（零开销）、自建 <c>new ModelRuntime(host)</c>（spec §4.2 / §4.10）。</summary>
+    /// <summary>生产入口：不接装配 trace（零开销）、经 <see cref="CreateDefaultModelRuntime"/> 自建模型运行时（spec §4.2 / §4.10 / §4.11）。</summary>
     public SessionHost(IPiUnityHost host, PiSettings settings, string worldId)
         : this(host, settings, worldId, null)
     {
@@ -97,7 +99,7 @@ public sealed class SessionHost : ISessionHost, IFramePump
 
     /// <summary>测试入口：接 <see cref="AssemblyTrace"/> + 模型运行时（spec §4.2 / §4.10；走 <c>TestModelRuntime.ForFaux</c> 端到端跑 run）。</summary>
     /// <remarks>重载而不是改 4 参签名：既有测试的 4 参调用点一个字不动。参数顺序沿用 4 参 ctor，新参数追加在末位。
-    /// <paramref name="models"/> 传 <c>null</c> = 自建 <c>new ModelRuntime(_host)</c>（与生产入口同口径）。</remarks>
+    /// <paramref name="models"/> 传 <c>null</c> = 经 <see cref="CreateDefaultModelRuntime"/> 自建（与生产入口同口径）。</remarks>
     internal SessionHost(IPiUnityHost host, PiSettings settings, string worldId, AssemblyTrace? trace, ModelRuntime? models)
     {
         _host = host ?? throw new ArgumentNullException(nameof(host));
@@ -106,7 +108,7 @@ public sealed class SessionHost : ISessionHost, IFramePump
         _trace = trace;
         _crashLog = new CrashLog(_host.Files);
         // 顺序：先判空赋值 _host，再拿它建运行时（new ModelRuntime(null) 的 ArgumentNullException 会指向 models 而不是 host）。
-        _models = models ?? new ModelRuntime(_host);
+        _models = models ?? CreateDefaultModelRuntime(_host);
 
         // 帧泵注册（P5.9 spec §4.3）：所有 ctor 都汇聚到这里；宿主可选实现 IFramePumpHost，
         // 不支持就只是不注册（不抛、不改任何既有行为）。
@@ -382,6 +384,18 @@ public sealed class SessionHost : ISessionHost, IFramePump
                 }
             }
         }
+    }
+
+    /// <summary>默认模型运行时（spec §4.11）：宿主同时给存档根与保护器 → 凭据走 <see cref="EncryptedCredentialStore"/>（<c>&lt;root&gt;/auth.json</c> 密文）；否则 <see cref="InMemoryCredentialStore"/>（只内存）。</summary>
+    /// <remarks>两个可选接缝（<see cref="IWorkspaceRootSource"/> / <see cref="ISecretProtector"/>）都由宿主自愿实现：
+    /// 缺任一个都退回内存凭据存储——<b>绝不</b>把明文 key 落盘。构造 <see cref="EncryptedCredentialStore"/> 只读文件，不建目录、不写盘。</remarks>
+    private static ModelRuntime CreateDefaultModelRuntime(IPiUnityHost host)
+    {
+        var root = (host as IWorkspaceRootSource)?.WorkspaceRoot;
+        var protector = host as ISecretProtector;
+        if (!string.IsNullOrEmpty(root) && protector is not null)
+            return new ModelRuntime(host, new EncryptedCredentialStore(Path.Combine(root!, "auth.json"), protector));
+        return new ModelRuntime(host);
     }
 
     /// <summary>注销帧泵：只调一次（<see cref="Interlocked.Exchange(ref int, int)"/> 置位），宿主不支持 <see cref="IFramePumpHost"/> 时是 no-op。</summary>
