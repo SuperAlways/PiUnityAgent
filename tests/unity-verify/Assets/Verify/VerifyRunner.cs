@@ -35,6 +35,13 @@ namespace PiUnityAgent.Verify
         private const string ProviderId = "deepseek";
         private const string ModelId = "deepseek-flash";
 
+        // 真实 API 模式（环境变量；不设 PIUA_REAL=1 时保持原 mock SSE 路径）
+        private static readonly bool RealMode = string.Equals(Environment.GetEnvironmentVariable("PIUA_REAL"), "1", StringComparison.Ordinal);
+        private static readonly string RealGateway = Environment.GetEnvironmentVariable("PIUA_GATEWAY") ?? "http://127.0.0.1:8080/v1";
+        private static readonly string RealModel = Environment.GetEnvironmentVariable("PIUA_MODEL") ?? "deepseek-v4.1-flash";
+        private static readonly string RealApiKey = Environment.GetEnvironmentVariable("PIUA_API_KEY") ?? string.Empty;
+        private static readonly string ApiKey = RealMode && RealApiKey.Length > 0 ? RealApiKey : "test-key";
+
 #if ENABLE_IL2CPP
         private const string BackendName = "il2cpp";
 #elif ENABLE_MONO
@@ -81,7 +88,10 @@ namespace PiUnityAgent.Verify
                 "|platform=" + Application.platform +
                 "|mainThreadId=" + _mainThreadId +
                 "|persistentDataPath=" + Application.persistentDataPath +
-                "|sseServer=" + ServerPrefix);
+                "|sseServer=" + ServerPrefix +
+                "|realApi=" + (RealMode ? "1" : "0") +
+                "|gateway=" + (RealMode ? RealGateway : ServerPrefix) +
+                "|model=" + (RealMode ? RealModel : ModelId));
 
             yield return Step("T1_dim_interface_default_method", StepT1DimBody);
             yield return Step("T2_behaviour_mount_persist_and_frame_delivery", StepT2BehaviourMountPersistAndEventsBody);
@@ -90,6 +100,7 @@ namespace PiUnityAgent.Verify
             yield return Step("T5_main_thread_tool_in_run_waiting_phase", StepT5MainThreadToolDuringRunBody);
             yield return Step("T6_abort_slow_stream", StepT6AbortSlowStreamBody);
             yield return Step("T7_set_world_switches_directory", StepT7SetWorldBody);
+            if (RealMode) yield return Step("T10_real_tools_write_read", StepT10RealToolsBody);
             yield return Step("T8_lifecycle_destroy_stops_pump_and_dispose", StepT8LifecycleBody);
             yield return Step("T9_no_unityengine_reference_in_runtime_assemblies", StepT9NoUnityEngineReferenceBody);
 
@@ -272,7 +283,7 @@ namespace PiUnityAgent.Verify
             var expectedRel = "World_w1/sessions/verify_chat.jsonl";
             var abs = Path.Combine(behaviourRoot, "World_w1", "sessions", "verify_chat.jsonl");
 
-            var keyTask = _behaviourSession.Credentials.SetApiKeyAsync(ProviderId, "test-key", CancellationToken.None);
+            var keyTask = _behaviourSession.Credentials.SetApiKeyAsync(ProviderId, ApiKey, CancellationToken.None);
             yield return WaitFor(keyTask, 5f, "behaviour SetApiKeyAsync");
 
             var runTask = _behaviourSession.RunAsync(new UserTrigger("hello"), CancellationToken.None);
@@ -349,12 +360,13 @@ namespace PiUnityAgent.Verify
         private IEnumerator StepT4OwnHostStreamingBody()
         {
             BuildOwnHost();
-            _rewrite.Scenario = "text";
+            SetScenario("text");
 
             yield return CreateOwnSession("stream/chat", Array.Empty<ITool>());
             var session = _lastSession;
 
-            var runTask = session.RunAsync(new UserTrigger("hi"), CancellationToken.None);
+            var t4Prompt = RealMode ? "请用中文写五句话，每句一行，描写秋天的山林；直接输出正文，不要解释。" : "hi";
+            var runTask = session.RunAsync(new UserTrigger(t4Prompt), CancellationToken.None);
             var sw = Stopwatch.StartNew();
             long firstPartialMs = -1;
             string firstPartialText = null;
@@ -376,9 +388,9 @@ namespace PiUnityAgent.Verify
             while (!runTask.IsCompleted)
             {
                 _t4Stage = "loop:top";
-                if (sw.ElapsedMilliseconds > 30000)
+                if (sw.ElapsedMilliseconds > (RealMode ? 60000 : 30000))
                 {
-                    throw new TimeoutException("T4 run 30s 未完成：phase=" + session.Status.Phase +
+                    throw new TimeoutException("T4 run 60s 未完成：phase=" + session.Status.Phase +
                                                " lastError=" + session.Status.LastError +
                                                " firstPartialMs=" + firstPartialMs);
                 }
@@ -402,7 +414,7 @@ namespace PiUnityAgent.Verify
                         var pm = pTask.GetAwaiter().GetResult();
                         if (pm != null)
                         {
-                            var text = TextOf(pm);
+                            var text = PartialTextOf(pm);
                             if (!string.IsNullOrEmpty(text))
                             {
                                 firstPartialMs = sw.ElapsedMilliseconds;
@@ -422,8 +434,15 @@ namespace PiUnityAgent.Verify
 
             if (result.Status != RunStatus.Completed)
                 _stepErrors.Add("Status=" + result.Status + " lastError=" + session.Status.LastError);
-            if (result.FinalText != "你好，道友，这是流式。")
+            if (RealMode)
+            {
+                if (string.IsNullOrEmpty(result.FinalText))
+                    _stepErrors.Add("FinalText 为空");
+            }
+            else if (result.FinalText != "你好，道友，这是流式。")
+            {
                 _stepErrors.Add("FinalText=" + (result.FinalText ?? "<null>"));
+            }
             if (!sawStreaming) _stepErrors.Add("未见 Phase=Streaming");
             if (firstPartialMs < 0) _stepErrors.Add("流式期间从未见到非空 partial（UWR 整块缓冲？）");
             else if (firstPartialMs + 80 > totalMs)
@@ -444,65 +463,94 @@ namespace PiUnityAgent.Verify
 
         private IEnumerator StepT5MainThreadToolDuringRunBody()
         {
-            _rewrite.Scenario = "toolcall";
+            SetScenario("toolcall");
+            var attempts = RealMode ? 3 : 1;
+            var prompt = RealMode
+                ? "请马上调用 main_probe 工具（参数传空对象 {}），不要先输出文字；拿到工具结果后再用一句话回复。"
+                : "go";
+            var attemptErrors = new List<string>();
             var probe = new MainThreadProbeTool { DelayMs = 300 };
-            yield return CreateOwnSession("tool/chat", new ITool[] { probe });
-            var session = _lastSession;
-
-            var catTask = session.GetToolCatalogAsync(CancellationToken.None);
-            yield return WaitFor(catTask, 5f, "GetToolCatalogAsync(tool/chat)");
-            var info = catTask.GetAwaiter().GetResult().FirstOrDefault(t => t.Name == "main_probe");
-            if (info == null || !info.RunsOnMainThread) _stepErrors.Add("目录 RunsOnMainThread 非 true");
-
-            var runTask = session.RunAsync(new UserTrigger("go"), CancellationToken.None);
+            IAgentSession session = null;
+            RunResult result = default;
             var sawWaiting = false;
             var frames = 0;
-            var runSw = Stopwatch.StartNew();
-            while (!runTask.IsCompleted)
+
+            for (var attempt = 1; attempt <= attempts; attempt++)
             {
-                if (runSw.ElapsedMilliseconds > 30000)
+                attemptErrors = new List<string>();
+                probe = new MainThreadProbeTool { DelayMs = 300 };
+                yield return CreateOwnSession(attempt == 1 ? "tool/chat" : "tool/chat_a" + attempt, new ITool[] { probe });
+                session = _lastSession;
+
+                var catTask = session.GetToolCatalogAsync(CancellationToken.None);
+                yield return WaitFor(catTask, 5f, "GetToolCatalogAsync");
+                var info = catTask.GetAwaiter().GetResult().FirstOrDefault(t => t.Name == "main_probe");
+                if (info == null || !info.RunsOnMainThread) attemptErrors.Add("目录 RunsOnMainThread 非 true");
+
+                var runTask = session.RunAsync(new UserTrigger(prompt), CancellationToken.None);
+                sawWaiting = false;
+                frames = 0;
+                var runSw = Stopwatch.StartNew();
+                while (!runTask.IsCompleted)
                 {
-                    throw new TimeoutException("T5 run 30s 未完成：phase=" + session.Status.Phase +
-                                               " lastError=" + session.Status.LastError);
+                    if (runSw.ElapsedMilliseconds > (RealMode ? 60000 : 30000))
+                    {
+                        throw new TimeoutException("T5 run 未完成：phase=" + session.Status.Phase +
+                                                   " lastError=" + session.Status.LastError);
+                    }
+                    if (session.Status.Phase == AgentPhase.WaitingMainThread) sawWaiting = true;
+                    frames++;
+                    yield return null;
                 }
-                if (session.Status.Phase == AgentPhase.WaitingMainThread) sawWaiting = true;
-                frames++;
-                yield return null;
+                result = runTask.GetAwaiter().GetResult();
+
+                if (result.Status != RunStatus.Completed)
+                    attemptErrors.Add("Status=" + result.Status + " lastError=" + session.Status.LastError);
+                if (!RealMode && result.FinalText != "工具已执行。")
+                    attemptErrors.Add("FinalText=" + (result.FinalText ?? "<null>"));
+                if (RealMode ? probe.CallCount < 1 : probe.CallCount != 1)
+                    attemptErrors.Add("CallCount=" + probe.CallCount);
+                if (probe.CallCount >= 1)
+                {
+                    if (probe.ExecutedThreadId != _mainThreadId)
+                        attemptErrors.Add("ExecutedThreadId=" + probe.ExecutedThreadId + " ≠ 主线程 " + _mainThreadId);
+                    if (probe.PhaseAtExecution != AgentPhase.WaitingMainThread)
+                        attemptErrors.Add("工具执行时 Phase=" + probe.PhaseAtExecution + "（应 WaitingMainThread）");
+                    if (!sawWaiting) attemptErrors.Add("run 期间未观察到 session.Status.Phase == WaitingMainThread");
+                    if (frames < 2) attemptErrors.Add("run 期间帧数=" + frames + "（主线程被卡住？）");
+
+                    var toolResult = session.Messages.OfType<ToolResultMessage>().FirstOrDefault();
+                    if (toolResult == null) attemptErrors.Add("无 ToolResultMessage");
+                    else
+                    {
+                        if (toolResult.ToolName != "main_probe") attemptErrors.Add("ToolName=" + toolResult.ToolName);
+                        if (toolResult.IsError) attemptErrors.Add("ToolResult IsError=true");
+                    }
+                }
+
+                if (attemptErrors.Count == 0) break;
+                if (!RealMode || probe.CallCount > 0) break; // 模型已调工具但其它断言失败：不重试，如实记
+                // real 模式且模型没调工具：换新会话再试
             }
-            var result = runTask.GetAwaiter().GetResult();
 
-            if (result.Status != RunStatus.Completed)
-                _stepErrors.Add("Status=" + result.Status + " lastError=" + session.Status.LastError);
-            if (result.FinalText != "工具已执行。") _stepErrors.Add("FinalText=" + (result.FinalText ?? "<null>"));
-            if (probe.CallCount != 1) _stepErrors.Add("CallCount=" + probe.CallCount);
-            if (probe.ExecutedThreadId != _mainThreadId)
-                _stepErrors.Add("ExecutedThreadId=" + probe.ExecutedThreadId + " ≠ 主线程 " + _mainThreadId);
-            if (probe.PhaseAtExecution != AgentPhase.WaitingMainThread)
-                _stepErrors.Add("工具执行时 Phase=" + probe.PhaseAtExecution + "（应 WaitingMainThread）");
-            if (!sawWaiting) _stepErrors.Add("run 期间未观察到 session.Status.Phase == WaitingMainThread");
-            if (frames < 2) _stepErrors.Add("run 期间帧数=" + frames + "（主线程被卡住？）");
-
-            var toolResult = session.Messages.OfType<ToolResultMessage>().FirstOrDefault();
-            if (toolResult == null) _stepErrors.Add("无 ToolResultMessage");
-            else
-            {
-                if (toolResult.ToolName != "main_probe") _stepErrors.Add("ToolName=" + toolResult.ToolName);
-                if (toolResult.IsError) _stepErrors.Add("ToolResult IsError=true");
-            }
-
-            _stepDetail = "executedThread=" + probe.ExecutedThreadId + "; phaseAtExecution=WaitingMainThread" +
-                          "; sawWaiting=" + sawWaiting + "; frames=" + frames + "; final=" + result.FinalText;
+            _stepErrors.AddRange(attemptErrors);
+            _stepDetail = "executedThread=" + probe.ExecutedThreadId + "; phaseAtExecution=" + probe.PhaseAtExecution +
+                          "; sawWaiting=" + sawWaiting + "; frames=" + frames + "; callCount=" + probe.CallCount +
+                          "; final=" + (result.FinalText ?? "<null>");
         }
 
         // ═════════════════════════════ T6：慢流中途中止（§9.3-4 取消 / Abort）════════════════════════
 
         private IEnumerator StepT6AbortSlowStreamBody()
         {
-            _rewrite.Scenario = "slow";
+            SetScenario("slow");
             yield return CreateOwnSession("slow/chat", Array.Empty<ITool>());
             var session = _lastSession;
 
-            var runTask = session.RunAsync(new UserTrigger("slow"), CancellationToken.None);
+            var t6Prompt = RealMode
+                ? "请写一篇不少于 600 字的中文散文，主题是秋天的山林，分五段，用词优美。"
+                : "slow";
+            var runTask = session.RunAsync(new UserTrigger(t6Prompt), CancellationToken.None);
             yield return WaitUntil(
                 () => session.Status.Phase == AgentPhase.Streaming || runTask.IsCompleted,
                 10f, "slow run 进入 Streaming");
@@ -563,11 +611,11 @@ namespace PiUnityAgent.Verify
             if (!oldThrew) _stepErrors.Add("旧会话 RunAsync 未抛异常");
 
             // 新目录生效：World_w2 下新会话落盘（懒创建 → 跑一轮触发 user message 落盘）
-            _rewrite.Scenario = "text";
+            SetScenario("text");
             yield return CreateOwnSession("world/chat", Array.Empty<ITool>());
             var newSession = _lastSession;
-            var newRunTask = newSession.RunAsync(new UserTrigger("hi"), CancellationToken.None);
-            yield return WaitFor(newRunTask, 20f, "world/chat run");
+            var newRunTask = newSession.RunAsync(new UserTrigger(RealMode ? "只回复 ok" : "hi"), CancellationToken.None);
+            yield return WaitFor(newRunTask, RealMode ? 60f : 20f, "world/chat run");
             var newRunResult = newRunTask.GetAwaiter().GetResult();
             if (newRunResult.Status != RunStatus.Completed)
                 _stepErrors.Add("world/chat run Status=" + newRunResult.Status + " lastError=" + newSession.Status.LastError);
@@ -584,6 +632,69 @@ namespace PiUnityAgent.Verify
 
             _stepDetail = "worldId=" + _ownSessionHost.WorldId + "; closingReason=WorldChanged" +
                           "; newFile=World_w2/sessions/world_chat.jsonl; oldFileKept=" + File.Exists(oldAbs);
+        }
+
+        // ═════════════════════════════ T10：真实 API 下 P6 内置工具闭环（write → read，真磁盘）═════════
+
+        private IEnumerator StepT10RealToolsBody()
+        {
+            yield return CreateOwnSession("tools/chat", Array.Empty<ITool>());
+            var session = _lastSession;
+
+            var catTask = session.GetToolCatalogAsync(CancellationToken.None);
+            yield return WaitFor(catTask, 5f, "GetToolCatalogAsync(tools/chat)");
+            var catalog = catTask.GetAwaiter().GetResult();
+            foreach (var name in new[] { "read", "ls", "grep", "find", "write" })
+            {
+                var info = catalog.FirstOrDefault(t => t.Name == name);
+                if (info == null) _stepErrors.Add("工具目录缺少内置工具 " + name);
+                else if (info.Source != ToolSource.Builtin) _stepErrors.Add(name + " Source=" + info.Source);
+            }
+
+            var root = Path.Combine(Application.persistentDataPath, "PiUnityAgent", "verify-host");
+            var workFile = Path.Combine(root, "World_w2", "work", "real_note.md");
+            if (File.Exists(workFile)) File.Delete(workFile);
+
+            var writePrompt = "请调用 write 工具，把文件 /work/real_note.md 的内容写成 hello from real api（原文照写，不要加别的）。不要调用其他工具。";
+            var writeTask = session.RunAsync(new UserTrigger(writePrompt), CancellationToken.None);
+            yield return WaitFor(writeTask, 90f, "T10 write run");
+            var writeResult = writeTask.GetAwaiter().GetResult();
+            if (writeResult.Status != RunStatus.Completed)
+                _stepErrors.Add("write run Status=" + writeResult.Status + " lastError=" + session.Status.LastError);
+
+            var sawWrite = session.Messages.OfType<ToolResultMessage>().Any(m => m.ToolName == "write");
+            if (!sawWrite) _stepErrors.Add("历史里没有 write 的 ToolResultMessage");
+            if (!File.Exists(workFile))
+            {
+                _stepErrors.Add("磁盘上未出现 /work/real_note.md（" + workFile + "）");
+            }
+            else
+            {
+                var onDisk = File.ReadAllText(workFile);
+                if (onDisk != "hello from real api")
+                    _stepErrors.Add("磁盘文件内容=" + onDisk.Replace("\n", "\\n") + "（应 hello from real api）");
+            }
+
+            var readPrompt = "请调用 read 工具读取文件 /work/real_note.md，并原样告诉我里面的内容。不要调用其他工具。";
+            var readTask = session.RunAsync(new UserTrigger(readPrompt), CancellationToken.None);
+            yield return WaitFor(readTask, 90f, "T10 read run");
+            var readResult = readTask.GetAwaiter().GetResult();
+            if (readResult.Status != RunStatus.Completed)
+                _stepErrors.Add("read run Status=" + readResult.Status + " lastError=" + session.Status.LastError);
+
+            var readToolResult = session.Messages.OfType<ToolResultMessage>().LastOrDefault(m => m.ToolName == "read");
+            if (readToolResult == null) _stepErrors.Add("历史里没有 read 的 ToolResultMessage");
+            else
+            {
+                var readText = TextOf(readToolResult.Content);
+                if (readText != "hello from real api")
+                    _stepErrors.Add("read toolResult 文本=" + readText.Replace("\n", "\\n") + "（应 hello from real api）");
+                if (readToolResult.IsError) _stepErrors.Add("read IsError=true");
+            }
+
+            _stepDetail = "writeCalled=" + sawWrite + "; disk=" + (File.Exists(workFile) ? "exists" : "missing") +
+                          "; readToolResult=" + (readToolResult == null ? "<null>" : "ok") +
+                          "; final=" + (readResult.FinalText ?? "<null>");
         }
 
         // ═════════════════════════════ T8：生命周期 / OnDestroy 停泵（§9.3-8）════════════════════════
@@ -670,10 +781,25 @@ namespace PiUnityAgent.Verify
             if (_coroutineHost == null) _coroutineHost = _behaviourGo.AddComponent<UnityCoroutineHost>();
 
             var uwr = new UnityWebRequestTransport(_coroutineHost);
-            _rewrite = new RewriteTransport(uwr, "https://api.deepseek.com", ServerPrefix);
+            IStreamingHttpTransport transport;
+            if (RealMode)
+            {
+                _rewrite = null;
+                transport = new RealGatewayTransport(uwr, "https://api.deepseek.com", RealGateway, ModelId, RealModel);
+            }
+            else
+            {
+                _rewrite = new RewriteTransport(uwr, "https://api.deepseek.com", ServerPrefix);
+                transport = _rewrite;
+            }
             var root = Path.Combine(Application.persistentDataPath, "PiUnityAgent", "verify-host");
-            _ownHost = new UnityHost(root, _rewrite, new QueueMainThread(), null);
+            _ownHost = new UnityHost(root, transport, new QueueMainThread(), null);
             _ownSessionHost = new SessionHost(_ownHost, new PiSettings(), "w1");
+        }
+
+        private void SetScenario(string name)
+        {
+            if (!RealMode && _rewrite != null) _rewrite.Scenario = name;
         }
 
         private IEnumerator CreateOwnSession(string key, ITool[] tools)
@@ -686,7 +812,7 @@ namespace PiUnityAgent.Verify
             yield return WaitFor(createTask, 20f, "own GetOrCreateSessionAsync(" + key + ")");
             _lastSession = createTask.GetAwaiter().GetResult();
 
-            var keyTask = _lastSession.Credentials.SetApiKeyAsync(ProviderId, "test-key", CancellationToken.None);
+            var keyTask = _lastSession.Credentials.SetApiKeyAsync(ProviderId, ApiKey, CancellationToken.None);
             yield return WaitFor(keyTask, 5f, "SetApiKeyAsync");
             _ownSessions[key] = _lastSession;
         }
@@ -740,6 +866,28 @@ namespace PiUnityAgent.Verify
                 case ToolResultMessage toolResult: return TextOf(toolResult.Content);
                 default: return string.Empty;
             }
+        }
+
+        private static string PartialTextOf(Message message)
+        {
+            switch (message)
+            {
+                case UserMessage user: return TextOf(user.Content);
+                case AssistantMessage assistant: return TextOfAny(assistant.Content);
+                case ToolResultMessage toolResult: return TextOf(toolResult.Content);
+                default: return string.Empty;
+            }
+        }
+
+        private static string TextOfAny(IReadOnlyList<ContentBlock> blocks)
+        {
+            var sb = new StringBuilder();
+            foreach (var block in blocks)
+            {
+                if (block is TextContent text) sb.Append(text.Text);
+                else if (block is ThinkingContent thinking) sb.Append(thinking.Thinking);
+            }
+            return sb.ToString();
         }
 
         private static string TextOf(MessageContent content)

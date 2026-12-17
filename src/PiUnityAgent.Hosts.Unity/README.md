@@ -5,10 +5,11 @@
 `docs/superpowers/specs/2026-12-16-P5.9-Hosts与端到端-design.md` §9.3 的清单验收（本仓库只自动验证
 纯 C# 的 `UnityHost` 纯核与胶水源文件形态）。
 
-> **2026-12-17 补跑结果**：胶水 + `Hosts.dll` 等已装进一个 Unity 工程（`tests/unity-verify/`，不进本仓库构建），用
-> **团结引擎 Tuanjie 1.11.3（`2022.3.62t20`，Unity 2022.3 内核）** 的 Win64 独立 Player 跑 Mono / IL2CPP 两条后端：
-> **各 9/9 PASS**（含 IL2CPP 下 `ITool.ReconcileAsync` 的 DIM 可用、UWR 真流式、`Update` 帧泵、域 B 主线程工具、
-> `SetWorldAsync`、`Destroy` 停泵）。**原版 Unity 2022.3 仍因许可过期未跑**，详 spec §11.4 与 `tests/unity-verify/README.md`。
+> **2026-12-17 验收结果**：胶水 + `Hosts.dll` 等已装进 Unity 工程（`tests/unity-verify/`，不进本仓库构建）实跑——
+> ① **本地 Mock SSE**：团结引擎 Tuanjie 1.11.3（`2022.3.62t20`）Win64 Player Mono / IL2CPP 各 **9/9 PASS**（spec §11.4）；
+> ② **真实模型 API**（`deepseek-v4.1-flash`）× 5 个编辑器 × Mono/IL2CPP = 10 个 Player 跑 T1–T10（T10：模型调内置 `write`→`read` 真磁盘闭环）：
+> **9 格 10/10**（2022.3.62f3c1 原版 / 2022.3.62t20 团结 / 6000.3.28f1 / 6000.6.8f1 双后端 + 2021.3.45f1c2 Mono）；
+> **2021.3.45f1c2 IL2CPP 6/10**（T4/T5/T7/T10 失败系 Unity 2021.3 IL2CPP AOT 引擎限制：`JsonPropertyInfo<Nullable<ModelThinkingLevel>>` 无 AOT 代码；同 DLL 在 2021.3 Mono 与 2022.3+/6000.x IL2CPP 全过）。详 spec §11.5 与 `tests/unity-verify/README.md`。
 
 ## 文件
 
@@ -131,7 +132,7 @@
 - **C# 9 约束**：Unity 2022.3 内置编译器只到 C# 9；胶水源码使用块作用域命名空间、显式 using，不用 `required`、
   文件作用域命名空间等 C# 10+ 语法，也不把胶水放进任何 `.csproj` / `PiUnityAgent.slnx`。`PiUnityAgent.*.dll`
   由 `dotnet build` 用最新编译器产出，Unity 只消费 DLL，不受 C# 9 限制；mod 自己写进 Unity 的代码同样按 C# 9 写。
-- **Mono 与 IL2CPP**：本仓库不运行 Unity；2026-12-17 已在团结引擎 2022.3.62t20（Unity 2022.3 内核）Win64 Player 上把两条后端各跑 9/9 PASS（原版 Unity 2022.3 许可过期未跑，见 spec §11.4）。
+- **Mono 与 IL2CPP**：本仓库不运行 Unity；2026-12-17 已在团结引擎 2022.3.62t20 的 Win64 Player 上把两条后端各跑 Mock 9/9 PASS，并在真实 API 下跨 5 个编辑器 × Mono/IL2CPP 跑 T1–T10（9 格 10/10；2021.3.45f1 IL2CPP 6/10 为引擎 AOT 限制；原版 Unity 2022.3.62f3c1 已验 10/10；见 spec §11.4 / §11.5）。
 - **IL2CPP 的 DIM**：`ITool.ReconcileAsync` 的默认接口实现（DIM）**2026-12-17 实测可用**（团结引擎 IL2CPP Player：`DimProbeTool` 不覆写、经接口调用返回 `Unknown`）→ spec 的 `D-277` 修法（拆独立可选接口）**不需要**。
 - **帧循环语义**：`Update()` 每帧 `Host.Pump()` 依次做「主线程队列（`QueueMainThread.Drain`）→ 各会话帧泵
   （事件 `Drain(64)` + 看门狗 tick）」；`OnDestroy()` / `OnApplicationQuit()` 只停泵，不阻塞主线程、不 `Join`。
@@ -139,7 +140,7 @@
   `UnityWebRequestTransport` 等 UWR 源码只放在 Unity 工程里。
 - **真机验收清单**：见 `docs/superpowers/specs/2026-12-16-P5.9-Hosts与端到端-design.md` §9.3
   （Mono / IL2CPP 编译、DIM、落盘目录、UWR 真流式、主线程工具不卡帧、事件 ≤1 帧、`SetWorldAsync`、
-  `OnDestroy` 停泵且不阻塞），共 8 条；已由 `tests/unity-verify/` 在团结引擎 Win64 Player（Mono + IL2CPP）上自动跑通 9/9（2026-12-17），原版 Unity 2022.3 待许可恢复后复跑。
+  `OnDestroy` 停泵且不阻塞），共 8 条；已由 `tests/unity-verify/` 在团结引擎 Win64 Player（Mono + IL2CPP）上自动跑通 9/9，并在真实 API 下跨 5 个编辑器 × Mono/IL2CPP 跑 T1–T10（2026-12-17，9 格 10/10；2021.3.45f1 IL2CPP 6/10 为引擎 AOT 限制；原版 Unity 2022.3.62f3c1 已验 10/10）。
 
 ## Unity 侧 `ISecretProtector` 示例（AES-GCM，不进构建）
 

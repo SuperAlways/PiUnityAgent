@@ -1,0 +1,17 @@
+env|unity=6000.6.8f1|backend=il2cpp|platform=WindowsPlayer|mainThreadId=1|persistentDataPath=C:/Users/alway/AppData/LocalLow/DefaultCompany/PiUnityAgentVerify|sseServer=http://127.0.0.1:18765|realApi=1|gateway=http://127.0.0.1:8080/v1|model=deepseek-v4.1-flash
+T1_dim_interface_default_method|PASS|verdict=Unknown; impl=default-interface-method
+T2_behaviour_mount_persist_and_frame_delivery|PASS|path=World_w1/sessions/verify_chat.jsonl; lines=6; root=C:/Users/alway/AppData/LocalLow/DefaultCompany/PiUnityAgentVerify\PiUnityAgent
+T3_main_thread_tool_via_behaviour_pump|PASS|runsOnMainThread=true; executedThread=1; phaseAtExecution=Idle
+T4_uwr_stream_text_not_buffered|PASS|firstPartialMs=559; totalMs=3159; firstPartial=The; final=秋霜一夜之间把整座山脊染成了红黄相间的锦缎。
+枫林尽头的石径上，落叶铺得厚厚一层，踩下去沙沙作响。
+松涛从远坡滚下来，裹着清冽的凉意，吹得衣角微微翻起。
+山腰的溪水瘦了，露出圆润的卵石，水面上漂着几片不肯沉下去的红叶。
+暮色渐起时，雁阵斜斜掠过山脊，把天空划成两半，一半还亮，一半已经暗了。
+T5_main_thread_tool_in_run_waiting_phase|PASS|executedThread=1; phaseAtExecution=WaitingMainThread; sawWaiting=True; frames=161; callCount=1; final=main_probe 已调用，返回结果为 main-probe-ok。
+T6_abort_slow_stream|PASS|status=Aborted; stoppedRun=True; elapsedMs=17
+T7_set_world_switches_directory|PASS|worldId=w2; closingReason=WorldChanged; newFile=World_w2/sessions/world_chat.jsonl; oldFileKept=True
+T10_real_tools_write_read|PASS|writeCalled=True; disk=exists; readToolResult=ok; final=文件 /work/real_note.md 的内容是：
+
+hello from real api
+T8_lifecycle_destroy_stops_pump_and_dispose|PASS|pumpBeforeDestroy=2; pumpAfterDestroy=2→2; destroyMs=0; disposeMs=3
+T9_no_unityengine_reference_in_runtime_assemblies|PASS|Ai:refs=6; Core:refs=5; Runtime:refs=7; Hosts:refs=5

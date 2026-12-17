@@ -44,7 +44,11 @@ namespace PiUnityAgent.Verify.EditorTools
                 if (backend == ScriptingImplementation.IL2CPP)
                 {
                     PlayerSettings.SetIl2CppCompilerConfiguration(NamedBuildTarget.Standalone, Il2CppCompilerConfiguration.Release);
+#if UNITY_2022_1_OR_NEWER
                     PlayerSettings.SetIl2CppCodeGeneration(NamedBuildTarget.Standalone, Il2CppCodeGeneration.OptimizeSize);
+#else
+                    EditorUserBuildSettings.il2CppCodeGeneration = UnityEditor.Build.Il2CppCodeGeneration.OptimizeSpeed;
+#endif
                 }
 
                 var projectRoot = Path.GetDirectoryName(Application.dataPath);

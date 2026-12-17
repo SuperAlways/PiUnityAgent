@@ -1,0 +1,21 @@
+env|unity=6000.3.28f1|backend=il2cpp|platform=WindowsPlayer|mainThreadId=1|persistentDataPath=C:/Users/alway/AppData/LocalLow/DefaultCompany/PiUnityAgentVerify|sseServer=http://127.0.0.1:18765|realApi=1|gateway=http://127.0.0.1:8080/v1|model=deepseek-v4.1-flash
+T1_dim_interface_default_method|PASS|verdict=Unknown; impl=default-interface-method
+T2_behaviour_mount_persist_and_frame_delivery|PASS|path=World_w1/sessions/verify_chat.jsonl; lines=6; root=C:/Users/alway/AppData/LocalLow/DefaultCompany/PiUnityAgentVerify\PiUnityAgent
+T3_main_thread_tool_via_behaviour_pump|PASS|runsOnMainThread=true; executedThread=1; phaseAtExecution=Idle
+T4_uwr_stream_text_not_buffered|PASS|firstPartialMs=678; totalMs=3245; firstPartial=The; final=秋风掠过山脊，把整片枫林染成一片燃烧的红霞。
+松针铺满石阶，踩上去沙沙作响，像在林间低语。
+溪水瘦了，清亮亮地绕过覆着黄叶的青石，一路叮咚而下。
+岩缝里的野菊开得倔强，淡香混着腐叶的气息在空气里游走。
+暮色漫上来时，远山层层叠叠，像一卷被夕阳晕开的旧画。
+T5_main_thread_tool_in_run_waiting_phase|PASS|executedThread=1; phaseAtExecution=WaitingMainThread; sawWaiting=True; frames=188; callCount=1; final=main_probe 工具已成功返回：main-probe-ok。
+T6_abort_slow_stream|PASS|status=Aborted; stoppedRun=True; elapsedMs=17
+T7_set_world_switches_directory|PASS|worldId=w2; closingReason=WorldChanged; newFile=World_w2/sessions/world_chat.jsonl; oldFileKept=True
+T10_real_tools_write_read|PASS|writeCalled=True; disk=exists; readToolResult=ok; final=/work/real_note.md 的内容如下（原文）：
+
+```
+hello from real api
+```
+
+（无结尾换行，共 19 字节）
+T8_lifecycle_destroy_stops_pump_and_dispose|PASS|pumpBeforeDestroy=2; pumpAfterDestroy=2→2; destroyMs=0; disposeMs=5
+T9_no_unityengine_reference_in_runtime_assemblies|PASS|Ai:refs=6; Core:refs=5; Runtime:refs=7; Hosts:refs=5
