@@ -419,6 +419,13 @@ public sealed class ContractShapeDebtTests
     // "Runtime 里不许出现 9 个 mod 实现面的实现"（D-280；P5.9 加第 8 个 IMainThreadTool，空标记接口；
     // P6.3 加第 9 个 ICommandRunner——mod 接命令系统，框架只用不实现）。
     // 这条的语义是保护 mod 的活不被搬进框架。
+    // P6（spec §4.9 L151）：内置文件工具在 Runtime 内、internal、只经 BuiltinTools.Create 注册——是框架自有的
+    // 合法 ITool 实现（不是把 mod 的活搬进框架），按专用命名空间豁免且只豁免 ITool；其余实现面仍不得出现。
+    private const string BuiltinToolsNamespace = "PiUnityAgent.Runtime.Host.Assembly.BuiltinTools";
+
+    private static bool IsBuiltinTool(Type type)
+        => type.Namespace == BuiltinToolsNamespace && typeof(ITool).IsAssignableFrom(type);
+
     [Fact]
     public void F2_no_mod_implementation_surface_is_implemented_here()
     {
@@ -432,13 +439,15 @@ public sealed class ContractShapeDebtTests
         var offenders = typeof(IAgentSession).Assembly.GetTypes()
             .Where(t => t.IsClass && !t.IsAbstract)
             .Where(t => surfaces.Any(s => s.IsAssignableFrom(t)))
-            .Where(t => t != typeof(DefaultCompactionStrategy))   // P5.6：框架默认压缩策略是唯一白名单
+            .Where(t => t != typeof(DefaultCompactionStrategy))   // P5.6：框架默认压缩策略（白名单之一）
+            .Where(t => !IsBuiltinTool(t))                         // P6：BuiltinTools 命名空间的内置工具（仅 ITool）
             .Select(t => t.Name)
             .ToArray();
         Assert.Empty(offenders);
     }
 
-    // 白名单只有一条：其余八个实现面继续留给 mod；往这里加名字要先改这条断言（P5.9：7 → 8；P6.3：8 → 9 个实现面）。
+    // 白名单只有两条：DefaultCompactionStrategy + BuiltinTools 命名空间的内置 ITool 实现；
+    // 其余八个实现面继续留给 mod；往这里加名字要先改这条断言（P5.9：7 → 8；P6.3：8 → 9 个实现面；P6：+内置工具）。
     [Fact]
     public void F2_whitelist_contains_only_the_framework_default_strategy()
     {
@@ -452,9 +461,19 @@ public sealed class ContractShapeDebtTests
         var implementers = typeof(IAgentSession).Assembly.GetTypes()
             .Where(t => t.IsClass && !t.IsAbstract)
             .Where(t => surfaces.Any(s => s.IsAssignableFrom(t)))
+            .Where(t => !IsBuiltinTool(t))
             .Select(t => t.Name)
             .ToArray();
         Assert.Equal(new[] { "DefaultCompactionStrategy" }, implementers);
+
+        // BuiltinTools 命名空间里的实现只允许是 ITool（不得碰其它实现面）。
+        var builtinOffenders = typeof(IAgentSession).Assembly.GetTypes()
+            .Where(t => t.IsClass && !t.IsAbstract && t.Namespace == BuiltinToolsNamespace)
+            .SelectMany(t => surfaces.Where(s => s.IsAssignableFrom(t)))
+            .Where(s => s != typeof(ITool))
+            .Select(s => s.Name)
+            .ToArray();
+        Assert.Empty(builtinOffenders);
     }
 
     // D-277：接口的"默认体"是契约——有默认体 = 可选实现，没有 = 必选。
