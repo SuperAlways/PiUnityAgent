@@ -2,8 +2,13 @@
 
 本目录只放 **Unity 侧胶水源码**，**不进** `PiUnityAgent.slnx`、不参与 `dotnet build`，也不被任何 `.csproj` 引用。
 本仓库没有 `UnityEngine`，因此这里的源码**不能在仓库内编译或运行**；Mono / IL2CPP 真机行为按
-`docs/superpowers/specs/2026-12-16-P5.9-Hosts与端到端-design.md` §9.3 的人工清单验收（本仓库只自动验证
-纯 C# 的 `UnityHost` 纯核与胶水源文件形态，**不代表 Unity 真机已通过**）。
+`docs/superpowers/specs/2026-12-16-P5.9-Hosts与端到端-design.md` §9.3 的清单验收（本仓库只自动验证
+纯 C# 的 `UnityHost` 纯核与胶水源文件形态）。
+
+> **2026-12-17 补跑结果**：胶水 + `Hosts.dll` 等已装进一个 Unity 工程（`tests/unity-verify/`，不进本仓库构建），用
+> **团结引擎 Tuanjie 1.11.3（`2022.3.62t20`，Unity 2022.3 内核）** 的 Win64 独立 Player 跑 Mono / IL2CPP 两条后端：
+> **各 9/9 PASS**（含 IL2CPP 下 `ITool.ReconcileAsync` 的 DIM 可用、UWR 真流式、`Update` 帧泵、域 B 主线程工具、
+> `SetWorldAsync`、`Destroy` 停泵）。**原版 Unity 2022.3 仍因许可过期未跑**，详 spec §11.4 与 `tests/unity-verify/README.md`。
 
 ## 文件
 
@@ -126,14 +131,12 @@
 - **C# 9 约束**：Unity 2022.3 内置编译器只到 C# 9；胶水源码使用块作用域命名空间、显式 using，不用 `required`、
   文件作用域命名空间等 C# 10+ 语法，也不把胶水放进任何 `.csproj` / `PiUnityAgent.slnx`。`PiUnityAgent.*.dll`
   由 `dotnet build` 用最新编译器产出，Unity 只消费 DLL，不受 C# 9 限制；mod 自己写进 Unity 的代码同样按 C# 9 写。
-- **Mono 与 IL2CPP 都需人工验证**：本仓库不运行 Unity，两种后端下胶水能否编译 / 运行均**未验证**。
-- **IL2CPP 的 DIM 风险**：`ITool.ReconcileAsync` 的默认接口实现（DIM）在 IL2CPP 下是否可用必须实测；
-  若不可用 → 按 spec 的 `D-277` 修法把 `ReconcileAsync` 拆独立可选接口（另开任务），不改 `ITool` 必选成员。
-  该项在 §9.3 清单第 2 条，属人工验收项。
+- **Mono 与 IL2CPP**：本仓库不运行 Unity；2026-12-17 已在团结引擎 2022.3.62t20（Unity 2022.3 内核）Win64 Player 上把两条后端各跑 9/9 PASS（原版 Unity 2022.3 许可过期未跑，见 spec §11.4）。
+- **IL2CPP 的 DIM**：`ITool.ReconcileAsync` 的默认接口实现（DIM）**2026-12-17 实测可用**（团结引擎 IL2CPP Player：`DimProbeTool` 不覆写、经接口调用返回 `Unknown`）→ spec 的 `D-277` 修法（拆独立可选接口）**不需要**。
 - **帧循环语义**：`Update()` 每帧 `Host.Pump()` 依次做「主线程队列（`QueueMainThread.Drain`）→ 各会话帧泵
   （事件 `Drain(64)` + 看门狗 tick）」；`OnDestroy()` / `OnApplicationQuit()` 只停泵，不阻塞主线程、不 `Join`。
 - **边界**：`Runtime` / `Hosts` / `Hosts.Net8` 不得引用 `UnityEngine`（D-012）；`UnityCoroutineHost` /
   `UnityWebRequestTransport` 等 UWR 源码只放在 Unity 工程里。
-- **真机人工验收清单**：见 `docs/superpowers/specs/2026-12-16-P5.9-Hosts与端到端-design.md` §9.3
+- **真机验收清单**：见 `docs/superpowers/specs/2026-12-16-P5.9-Hosts与端到端-design.md` §9.3
   （Mono / IL2CPP 编译、DIM、落盘目录、UWR 真流式、主线程工具不卡帧、事件 ≤1 帧、`SetWorldAsync`、
-  `OnDestroy` 停泵且不阻塞），共 8 条，全部需要人工在 Unity 真机/Editor 上执行。
+  `OnDestroy` 停泵且不阻塞），共 8 条；已由 `tests/unity-verify/` 在团结引擎 Win64 Player（Mono + IL2CPP）上自动跑通 9/9（2026-12-17），原版 Unity 2022.3 待许可恢复后复跑。
