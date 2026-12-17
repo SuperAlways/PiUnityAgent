@@ -1,8 +1,15 @@
+using System.Reflection;
+using System.Text;
+using System.Text.Json.Nodes;
+using PiUnityAgent.Ai.Types;
+using PiUnityAgent.Core.Tools;
+using PiUnityAgent.Runtime.Contracts;
 using PiUnityAgent.Runtime.Host.Assembly.BuiltinTools;
+using PiUnityAgent.Runtime.Types;
 
 namespace PiUnityAgent.Runtime.Tests;
 
-/// <summary>P6 内置 <c>write</c> 工具的测试文件：本 task 先放 <c>FileMutationQueue</c> / <c>WorkspaceQuota</c> 的机制直测（T14–T18 的 tool 级断言在 Task 10 追加）。</summary>
+/// <summary>P6 内置 <c>write</c> 工具的测试文件：<c>FileMutationQueue</c> / <c>WorkspaceQuota</c> 的机制直测 + <c>WriteTool</c> 的 T14–T18 与形状锁。</summary>
 /// <remarks>真磁盘用 <see cref="TempWorkspace"/>：每个场景一份独立临时根，互不共享配额状态。</remarks>
 public sealed class WriteToolTests
 {
@@ -198,6 +205,242 @@ public sealed class WriteToolTests
             lease.Dispose();
         }
     }
+
+    // T14：/work 下自动建目录写入并回报字节；/skills 拒写、/work 根与越界、缺 path / content。
+    [Fact]
+    public async Task write_creates_directories_under_work_and_reports_bytes()
+    {
+        using var ws = new TempWorkspace();
+        var tool = CreateTool(ws);
+        var work = WorkRoot(ws);
+
+        var ok = await WriteAsync(tool, "/work/a/b.md", "hello");
+        Assert.False(ok.IsError);
+        Assert.Equal(
+            "Wrote 5 bytes to /work/a/b.md (file: 1 KB / 64 KB, session: 1 KB / 8 MB, files: 1 / 500)",
+            TextOf(ok));
+        var full = Path.Combine(work, "a", "b.md");
+        Assert.True(File.Exists(full));
+        var written = File.ReadAllBytes(full);
+        Assert.Equal(Encoding.UTF8.GetBytes("hello"), written);
+        Assert.Equal((byte)'h', written[0]); // 无 BOM
+
+        // 只允许 /work：/skills 与 /lore 拒写；/work 根（指不到具体文件）与越界写法给越界错。
+        var skills = await WriteAsync(tool, "/skills/x.md", "x");
+        Assert.True(skills.IsError);
+        Assert.Equal("write is only allowed under /work", TextOf(skills));
+
+        var lore = await WriteAsync(tool, "/lore/x.md", "x");
+        Assert.True(lore.IsError);
+        Assert.Equal("write is only allowed under /work", TextOf(lore));
+
+        var workRoot = await WriteAsync(tool, "/work", "x");
+        Assert.True(workRoot.IsError);
+        Assert.Equal(WorkspacePathResolver.OutOfRootMessage, TextOf(workRoot));
+
+        var escape = await WriteAsync(tool, "../../x", "x");
+        Assert.True(escape.IsError);
+        Assert.Equal(WorkspacePathResolver.OutOfRootMessage, TextOf(escape));
+
+        var dotdot = await WriteAsync(tool, "work/x/../y", "x");
+        Assert.True(dotdot.IsError);
+        Assert.Equal(WorkspacePathResolver.OutOfRootMessage, TextOf(dotdot));
+
+        // 缺参数：path / content 各自报必填。
+        var noPath = await tool.ExecuteAsync(Invocation(null, "x"), null!, CancellationToken.None);
+        Assert.True(noPath.IsError);
+        Assert.Equal("path is required", TextOf(noPath));
+
+        var noContent = await tool.ExecuteAsync(Invocation("/work/x.md", null), null!, CancellationToken.None);
+        Assert.True(noContent.IsError);
+        Assert.Equal("content is required", TextOf(noContent));
+        Assert.False(File.Exists(Path.Combine(work, "x.md")));
+    }
+
+    // T15：三档配额中的单文件（64 KB）与条数（500）档走 tool 路径原样作为 Error 返回；8 MB 档由上面的直测覆盖。
+    [Fact]
+    public async Task write_enforces_three_quota_tiers_with_current_usage()
+    {
+        using var ws = new TempWorkspace();
+        var tool = CreateTool(ws);
+        var work = WorkRoot(ws);
+
+        // 64 KB 档：70000 字节 → ceil(70000 / 1024) = 69 KB；未建文件。
+        var tooBig = await WriteAsync(tool, "/work/big.md", new string('a', 70000));
+        Assert.True(tooBig.IsError);
+        Assert.Equal("quota exceeded: 64 KB per file (current 69 KB)", TextOf(tooBig));
+        Assert.False(File.Exists(Path.Combine(work, "big.md")));
+
+        // 500 条档：连续写 500 个文件到深层目录，第 501 个报当前 500。
+        for (var i = 0; i < 500; i++)
+        {
+            var ok = await WriteAsync(tool, "/work/deep/a/b/f" + i.ToString("D3") + ".txt", "x");
+            Assert.False(ok.IsError, "write #" + i + ": " + TextOf(ok));
+        }
+
+        var over = await WriteAsync(tool, "/work/deep/a/b/f500.txt", "x");
+        Assert.True(over.IsError);
+        Assert.Equal("quota exceeded: 500 files per session (current 500)", TextOf(over));
+        Assert.False(File.Exists(Path.Combine(work, "deep", "a", "b", "f500.txt")));
+    }
+
+    // T16：覆盖写走原子替换、无 .tmp 残留；目标被独占锁定时 IOException 上抛（不吞），旧文件仍在、tmp 清理。
+    [Fact]
+    public async Task write_atomic_replace_and_failure_keeps_old_file_and_cleans_tmp()
+    {
+        using var ws = new TempWorkspace();
+        var tool = CreateTool(ws);
+        var work = WorkRoot(ws);
+
+        // 覆盖已有文件：内容从 old 换成 new，目录无 .tmp 残留。
+        var first = await WriteAsync(tool, "/work/a.md", "old");
+        Assert.False(first.IsError, TextOf(first));
+        var replaced = await WriteAsync(tool, "/work/a.md", "new");
+        Assert.False(replaced.IsError, TextOf(replaced));
+        Assert.Equal("new", File.ReadAllText(Path.Combine(work, "a.md"), Encoding.UTF8));
+        Assert.Empty(Directory.GetFiles(work, "*.tmp"));
+
+        // 失败：独占锁住目标文件 → File.Replace IOException 进降级 → File.Delete 也 IOException 上抛。
+        var keep = await WriteAsync(tool, "/work/locked.md", "keep");
+        Assert.False(keep.IsError, TextOf(keep));
+        var locked = Path.Combine(work, "locked.md");
+        using (var hold = new FileStream(locked, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            await Assert.ThrowsAnyAsync<IOException>(
+                () => tool.ExecuteAsync(Invocation("/work/locked.md", "changed"), null!, CancellationToken.None));
+        }
+
+        // 释放句柄后：旧内容仍在、目录无 .tmp 残留。
+        Assert.Equal("keep", File.ReadAllText(locked, Encoding.UTF8));
+        Assert.Empty(Directory.GetFiles(work, "*.tmp"));
+    }
+
+    // T17：同路径并发写被单文件队列串行化：每次读完都完整 1 KB，最终内容为某一方的完整载荷。
+    [Fact]
+    public async Task write_serializes_same_file_and_parallelism_is_pinned_in_queue_tests()
+    {
+        using var ws = new TempWorkspace();
+        var tool = CreateTool(ws);
+        var full = Path.Combine(WorkRoot(ws), "race.md");
+
+        var a = new string('A', 1024);
+        var b = new string('B', 1024);
+
+        async Task RunWriter(string content)
+        {
+            for (var i = 0; i < 30; i++)
+            {
+                var result = await WriteAsync(tool, "/work/race.md", content);
+                Assert.False(result.IsError, TextOf(result));
+                var read = File.ReadAllText(full, Encoding.UTF8);
+                Assert.Equal(1024, read.Length);
+            }
+        }
+
+        await Task.WhenAll(Task.Run(() => RunWriter(a)), Task.Run(() => RunWriter(b)));
+
+        var final = File.ReadAllText(full, Encoding.UTF8);
+        Assert.True(final == a || final == b, "最终内容必须是某一次写入的完整 1 KB 载荷（不能是半文件）");
+        Assert.Empty(Directory.GetFiles(WorkRoot(ws), "*.tmp"));
+    }
+
+    // T18：写入 /work 不触碰 sessions 下的事实文件（字节 / 时间戳 / 目录条目都不变）。
+    [Fact]
+    public async Task write_does_not_touch_session_files()
+    {
+        using var ws = new TempWorkspace();
+        var sessions = Path.Combine(ws.Root, "World_w1", "sessions");
+        Directory.CreateDirectory(sessions);
+        var sessionFile = Path.Combine(sessions, "k.jsonl");
+        var header = "{\"type\":\"session\",\"version\":1,\"id\":\"k\"}\n";
+        File.WriteAllText(sessionFile, header, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        var beforeBytes = File.ReadAllBytes(sessionFile);
+        var beforeStamp = File.GetLastWriteTimeUtc(sessionFile);
+        var beforeEntries = Directory.GetFileSystemEntries(sessions);
+
+        var tool = CreateTool(ws);
+        var result = await WriteAsync(tool, "/work/a.md", "one");
+        Assert.False(result.IsError, TextOf(result));
+        Assert.Equal("one", File.ReadAllText(Path.Combine(WorkRoot(ws), "a.md"), Encoding.UTF8));
+
+        Assert.Equal(beforeBytes, File.ReadAllBytes(sessionFile));
+        Assert.Equal(beforeStamp, File.GetLastWriteTimeUtc(sessionFile));
+        Assert.Equal(beforeEntries, Directory.GetFileSystemEntries(sessions));
+        Assert.Equal(header, File.ReadAllText(sessionFile, Encoding.UTF8));
+    }
+
+    // 形状锁：Name / Description / Parameters / SideEffect / ExecutionMode / PrepareArguments / ReconcileAsync 不覆写。
+    [Fact]
+    public async Task WriteTool_shape_is_frozen()
+    {
+        using var ws = new TempWorkspace();
+        var tool = CreateTool(ws);
+
+        Assert.Equal("write", tool.Name);
+        Assert.False(string.IsNullOrWhiteSpace(tool.Description));
+        Assert.All(tool.Description, c => Assert.True(c >= 0x20 && c <= 0x7E, "Description must be English ASCII"));
+
+        Assert.Equal(SideEffectKind.Idempotent, tool.SideEffect);
+        Assert.Equal(ToolExecutionMode.Sequential, tool.ExecutionMode);
+        Assert.Null(tool.PrepareArguments(null!));
+        Assert.Null(tool.PrepareArguments(new JsonObject()));
+
+        const string expectedSchema = @"{
+          ""type"": ""object"",
+          ""properties"": {
+            ""path"": { ""type"": ""string"" },
+            ""content"": { ""type"": ""string"" }
+          },
+          ""required"": [""path"", ""content""]
+        }";
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(expectedSchema), tool.Parameters));
+
+        var required = Assert.IsType<JsonArray>(tool.Parameters["required"]);
+        var names = required.Select(n => n!.GetValue<string>()).ToArray();
+        Assert.Contains("path", names);
+        Assert.Contains("content", names);
+        Assert.Equal(new[] { "path", "content" }, names);
+
+        // 不覆写 ReconcileAsync：类上没有声明（走 ITool 的 DIM → Unknown）。
+        Assert.Null(typeof(WriteTool).GetMethod(
+            "ReconcileAsync",
+            BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly));
+        ITool asInterface = tool;
+        var verdict = await asInterface.ReconcileAsync(
+            new ToolInvocation("call-1", "input-1", "write", null),
+            null!,
+            CancellationToken.None);
+        Assert.Equal(ReconcileVerdict.Unknown, verdict.Verdict);
+        Assert.Null(verdict.Evidence);
+    }
+
+    private static WriteTool CreateTool(TempWorkspace ws)
+        => new WriteTool(new WorkspacePathResolver(ws.Root, "w1", null));
+
+    private static string WorkRoot(TempWorkspace ws)
+        => Path.Combine(ws.Root, "World_w1", "work");
+
+    private static ToolInvocation Invocation(string? path, string? content)
+    {
+        var args = new JsonObject();
+        if (path is not null)
+        {
+            args["path"] = path;
+        }
+
+        if (content is not null)
+        {
+            args["content"] = content;
+        }
+
+        return new ToolInvocation("call-1", "input-1", "write", args);
+    }
+
+    private static Task<AgentToolResult> WriteAsync(WriteTool tool, string path, string content)
+        => tool.ExecuteAsync(Invocation(path, content), null!, CancellationToken.None);
+
+    private static string TextOf(AgentToolResult result)
+        => Assert.IsType<TextContent>(Assert.Single(result.Content)).Text;
 
     private static TaskCompletionSource<bool> NewSignal()
         => new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
