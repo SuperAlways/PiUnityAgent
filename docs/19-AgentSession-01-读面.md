@@ -414,6 +414,8 @@ IReadOnlyList<AgentMessage> Messages => Volatile.Read(ref _published);
 
 代价都记在 `23` 附六 / 附七：**mod 拿不到开箱即用的分享页、反馈命令和命令执行器**。
 
+> **P6 注（2026-12-17）**：`ICommandRunner` 已落（`Contracts/ICommandRunner.cs`，1 成员；mod 实现面 8 → 9）——内置 `run_command` 仅在 `AgentSessionOptions.CommandRunner != null` 时注册，调 `runner.RunAsync(command, new CommandContext(SessionKey), ct)`，结果成 toolResult（`IsError = r.IsError`）。另：内置五个文件工具（`read` / `ls` / `grep` / `find` / `write`，`Source = Builtin`）走同一 `ITool` 契约；`read` 的 `artifact://<id>` 分支经 `IArtifactStore.ReadAsync`（只读流式、不占虚拟根、同样受 2000 行 / 50 KB 自截断）；`/skills` `/lore` `/work` 三段虚拟根由宿主可选接口 `IWorkspaceRootSource` 给 `/work` 物理根（不实现 → 这五件不注册）。
+
 **`getAuth()` 为什么不给（修正之前的说法）**：
 
 | 原来的理由（错） | 现在的理由（对） |
