@@ -439,6 +439,36 @@ internal sealed class EntryIndex
         }
     }
 
+    /// <summary>如果 <paramref name="id"/> 正是当前 leaf，就把它从索引里删掉并把 leaf 退回它的父；否则返回 <c>false</c>。</summary>
+    /// <param name="id">刚盖章、但落盘失败要回滚的条目 id。</param>
+    /// <returns>删掉了（它是 leaf 且在索引里）→ <c>true</c>；否则 <c>false</c>，索引不变。</returns>
+    /// <remarks>
+    /// <para><b>只删 leaf</b>：<c>SessionFacts</c> 的 <c>AppendFresh</c> 路在写盘失败时回滚刚盖的那一条（T16）。
+    /// 如果它已经不是 leaf（期间又有更晚盖的条目挂上来），删它会把更晚条目的父从索引里抽掉、断掉整条父链——
+    /// 那种「双故障残余」宁可让这条留在索引里，也不动别人。</para>
+    /// <para><b>顺序也退</b>：<see cref="_order"/> 里同样摘掉它（<see cref="Tail"/> / <see cref="LatestSessionName"/> 按它遍历）；
+    /// leaf 退回 <see cref="SessionEntry.ParentId"/>（根条目 → <c>null</c>）。</para>
+    /// <para><b>不改 <see cref="_orphanCount"/></b>：它只数构造时被丢掉的孤立条目，回滚不是孤立。
+    /// 也不动 D-282（leaf = 文件序最后一条）与 <see cref="Path"/> 跳 <c>session_info</c> 的既有语义——
+    /// 回滚只是把"刚盖的那一条"当作没发生过（写盘失败的条目本来就不该在索引里）。</para>
+    /// </remarks>
+    internal bool RemoveIfLeaf(string id)
+    {
+        if (id is null) return false;
+
+        lock (_gate)
+        {
+            if (!string.Equals(_leafId, id, StringComparison.Ordinal)) return false;
+            if (!_byId.TryGetValue(id, out var entry)) return false;
+
+            _byId.Remove(id);
+            var index = _order.IndexOf(id);
+            if (index >= 0) _order.RemoveAt(index);
+            _leafId = entry.ParentId;
+            return true;
+        }
+    }
+
     /// <summary>发一个 8 位 hex 的 id，避开 <paramref name="knownIds"/> 里已有的。</summary>
     /// <param name="knownIds">已经用掉的 id（生产里是 <c>_byId</c> 的键集合）。</param>
     /// <remarks><b>为什么不用 Guid</b>：<c>20</c> §2.1 定的是 8 位 hex（人能看、能 grep、能 diff）。

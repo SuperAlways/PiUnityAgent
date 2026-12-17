@@ -699,10 +699,11 @@ public class FactSerializationTests
         Assert.Equal(new[] { first.Id, second.Id }, persistedMessages);
     }
 
-    /// <summary>并发回归（Finding 1 同步旁路）：同步追加（<see cref="SessionFacts.AppendSync"/>）不能在飞追加的
-    /// Stamp 与 Append 之间插进去——否则同步条目被后完成的异步追加挤出父链（或反之）。</summary>
+    /// <summary>并发回归（Task 14 新模型）：<see cref="SessionFacts.AppendSync"/> <b>不再等</b>在飞的
+    /// <see cref="SessionFacts.AppendAsync"/>——在飞条目在盖章时就已进索引、leaf 已推到它，所以同步条目直接接在它后面，
+    /// 只入链就返回（不阻塞调用方）；落盘顺序仍与盖章顺序一致（盖章序 = 链序 = 磁盘序）。</summary>
     [Fact]
-    public async Task AppendSync_waits_for_in_flight_AppendAsync_and_the_chain_stays_intact()
+    public async Task AppendSync_does_not_wait_for_in_flight_AppendAsync_and_the_chain_stays_intact()
     {
         var store = new BlockingFirstMessageStore();
         var facts = SessionFacts.Create(store, "w1", "k", null);
@@ -713,13 +714,16 @@ public class FactSerializationTests
         }, CancellationToken.None);
         await store.Entered.WaitAsync(TimeSpan.FromSeconds(5));
 
+        // 在飞条目（first）已盖章、已进索引：leaf 就是它。
+        var inFlightId = facts.Index.LeafId;
+
+        // 同步调用直接返回（旧模型在追加门上等这条在飞追加，会卡死到兜底超时而失败）。
         var syncTask = Task.Run(() => facts.AppendSync(new ThinkingLevelChangeEntry { ThinkingLevel = "high" }));
-        await Task.Delay(100);
-        Assert.False(syncTask.IsCompleted);   // 等追加门，不抢跑
+        var sync = await syncTask.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(inFlightId, sync.ParentId);   // 在飞条目已在索引里、leaf = first
 
         store.Release();
         var first = await firstTask.WaitAsync(TimeSpan.FromSeconds(5));
-        var sync = await syncTask.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(first.Id, sync.ParentId);
 
         var third = await facts.AppendAsync(new MessageEntry
@@ -730,7 +734,14 @@ public class FactSerializationTests
 
         var path = facts.Index.Path;
         Assert.Equal(new[] { first.Id, sync.Id, third.Id }, path.Select(e => e.Id).ToArray());
+
         await facts.FlushAsync(CancellationToken.None);
+        var persisted = store.Entries
+            .OfType<SessionEntry>()
+            .Where(e => e is MessageEntry || e is ThinkingLevelChangeEntry)
+            .Select(e => e.Id)
+            .ToArray();
+        Assert.Equal(new[] { first.Id, sync.Id, third.Id }, persisted);
     }
 
     /// <summary>阻塞型 store：第一条 <c>UserMessage("first")</c> 的 <see cref="ISessionStore.AppendAsync"/> 卡在闸门上，
