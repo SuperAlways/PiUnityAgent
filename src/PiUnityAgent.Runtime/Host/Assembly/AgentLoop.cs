@@ -177,6 +177,8 @@ internal sealed class AgentLoop : IDisposable
     /// <param name="cacheWarmNowTicks">预热时钟接缝（spec §4.5）：<c>null</c> → <see cref="Stopwatch.GetTimestamp()"/>。</param>
     /// <param name="crashLog">崩溃日志（spec §4.8.2）：<c>SessionHost</c> 经工厂传入同一实例；<c>null</c> = 自建 <c>new CrashLog(host.Files)</c>
     /// （直接构造 loop 的单测不必改）。</param>
+    /// <param name="artifacts">工具结果 artifact 仓库（P6 spec §4.9）：工厂提前造好、与内置 <c>read</c> 共用同一实例；
+    /// <c>null</c> = 自建 <c>new ArtifactStore(host.Files, facts.Store?.Location)</c>（直接构造 loop 的单测不必改）。</param>
     /// <remarks>
     /// <para><b>参数从 <c>ModelOptions?</c> 换成整份 <see cref="AgentSessionOptions"/></b>（spec §7.12）：本段要的不止模型，
     /// 还有 <c>SystemPrompt</c> 与 <c>ThinkingLevel</c>——再开两个参数只会让装配链多两处"传什么"。</para>
@@ -199,7 +201,8 @@ internal sealed class AgentLoop : IDisposable
         Func<TimeSpan, CancellationToken, Task>? retryDelay = null,
         Func<TimeSpan, CancellationToken, Task>? cacheWarmDelay = null,
         Func<long>? cacheWarmNowTicks = null,
-        CrashLog? crashLog = null)
+        CrashLog? crashLog = null,
+        ArtifactStore? artifacts = null)
     {
         if (options is null) throw new ArgumentNullException(nameof(options));
         if (state is null) throw new ArgumentNullException(nameof(state));
@@ -239,7 +242,7 @@ internal sealed class AgentLoop : IDisposable
         // P5.6 装配（spec §4.11 / §4.13）：工具结果闸门（host.Files 落 artifact）与压缩编排（三回调指回本类）。
         // Compactor 依赖 _model，必须在它之后建。
         var resolvedHost = host ?? throw new ArgumentNullException(nameof(host));
-        _artifacts = new ArtifactStore(resolvedHost.Files, facts.Store?.Location);
+        _artifacts = artifacts ?? new ArtifactStore(resolvedHost.Files, facts.Store?.Location);
         // 崩溃日志（P5.8 spec §4.8.2）：工厂传同一实例；直接构造 loop 未传时自建一份（同一 host.Files 的 crashes.json）。
         _crashLog = crashLog ?? new CrashLog(resolvedHost.Files);
         _resultGate = new ResultGate(new ToolResultGate(_artifacts), facts);

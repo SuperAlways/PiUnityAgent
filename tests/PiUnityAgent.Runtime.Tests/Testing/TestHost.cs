@@ -119,19 +119,21 @@ public sealed class FixedSnapshotSource : ISnapshotSource
 /// <see cref="ImmediateMainThread"/> / <see cref="FixedSnapshotSource"/> 同住 <c>PiUnityAgent.Runtime.Tests</c>
 /// （文件在 <c>Testing/</c> 子目录，命名空间不跟着进子层），后续 task 的测试直接 <c>new TestHost()</c>，不靠 using。</para>
 /// </remarks>
-public sealed class TestHost : IPiUnityHost
+public sealed class TestHost : IPiUnityHost, IWorkspaceRootSource
 {
-    /// <summary>四个件都可注入；不传就是默认的内存实现。</summary>
+    /// <summary>四样件都可注入；不传就是默认的内存实现。<paramref name="workspaceRoot"/> 是 P6 的可选工作区根（默认 <c>null</c> = 不注册内置五工具）。</summary>
     public TestHost(
         IFileStore? files = null,
         ILlmTransport? transport = null,
         IMainThread? main = null,
-        ISnapshotSource? snapshot = null)
+        ISnapshotSource? snapshot = null,
+        string? workspaceRoot = null)
     {
         Files = files ?? new MemoryFileStore();
         Transport = transport ?? new FakeLlmTransport();
         MainThread = main ?? new ImmediateMainThread();
         Snapshot = snapshot ?? new FixedSnapshotSource();
+        WorkspaceRoot = workspaceRoot;
     }
 
     /// <inheritdoc />
@@ -145,4 +147,7 @@ public sealed class TestHost : IPiUnityHost
 
     /// <inheritdoc />
     public ISnapshotSource Snapshot { get; }
+
+    /// <summary>P6 可选工作区根（<see cref="IWorkspaceRootSource"/>）：默认 <c>null</c> → 会话不注册内置五工具。</summary>
+    public string? WorkspaceRoot { get; }
 }

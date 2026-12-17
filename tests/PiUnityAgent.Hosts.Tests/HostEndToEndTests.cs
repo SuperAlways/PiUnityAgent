@@ -195,12 +195,17 @@ public class HostEndToEndTests
             var assistant = Assert.Single(session.Messages.OfType<AssistantMessage>());
             Assert.Equal("你好，道友", TextOf(assistant));
 
-            // entry 落盘（GetRecentEntries 的 Message 类）：user + assistant 两条
+            // entry 落盘（GetRecentEntries 的 Message 类）：P6 起 Net8Host 实现 IWorkspaceRootSource → 会话注册内置五工具，
+            // Core 的 DeclareToolChanges 在首轮前先落一条工具声明 SystemMessage（Content 空、ToolsAdded = 五件），其后 user + assistant。
             var messageEntries = session.GetRecentEntries(50, new[] { EntryKind.Message }).OfType<MessageEntry>().ToList();
-            Assert.Equal(2, messageEntries.Count);
-            var firstUser = Assert.IsType<UserMessage>(messageEntries[0].Message);
+            Assert.Equal(3, messageEntries.Count);
+            var toolDeclaration = Assert.IsType<SystemMessage>(messageEntries[0].Message);
+            Assert.Equal(
+                new[] { "read", "ls", "grep", "find", "write" },
+                toolDeclaration.ToolsAdded!.Select(t => t.Name).ToArray());
+            var firstUser = Assert.IsType<UserMessage>(messageEntries[1].Message);
             Assert.Equal("hi", TextOf(firstUser));
-            var secondAssistant = Assert.IsType<AssistantMessage>(messageEntries[1].Message);
+            var secondAssistant = Assert.IsType<AssistantMessage>(messageEntries[2].Message);
             Assert.Equal("你好，道友", TextOf(secondAssistant));
 
             // 终态 partial 为 null

@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using PiUnityAgent.Runtime.Contracts;
 using PiUnityAgent.Runtime.Events;
 using PiUnityAgent.Runtime.Host.Assembly;
+using PiUnityAgent.Runtime.Host.Assembly.BuiltinTools;
 using PiUnityAgent.Runtime.Types;
 
 namespace PiUnityAgent.Runtime.Host;
@@ -125,13 +126,22 @@ internal static class AgentSessionFactory
             var context = new ContextAssembler(facts, options.Resources);
             created.Add(context);
 
-            // "tools" —— 18 §二 第 ④ 步：内置 5 个文件工具（28 v1.4）归 P6（39 §三之三），P5.5 不内置、这里传空；合并规则（D-045：同名原位覆盖）在 ToolRegistry 里。
+            // P6 spec §4.9：ArtifactStore 提前到工厂造一份——read（artifact://）与 loop（工具结果闸门）共用同一实例。
+            // 不新增 trace 步骤名：九步顺序（store / events / session / context / tools / guards / loop / extensions / agent）仍是契约。
+            var artifacts = new ArtifactStore(host.Files, store?.Location);
+
+            // "tools" —— 18 §二 第 ④ 步：内置 5 个文件工具（28 v1.4，P6 spec §4.9）；合并规则（D-045：同名原位覆盖）在 ToolRegistry 里。
+            // 宿主可选实现 IWorkspaceRootSource 给 /work 物理根；不实现或根为空 → 不注册内置工具（既有宿主与测试零改动）。
             // guards 是第 ④' 步的列表（只是列表、没有可 Dispose 的东西，不进 created），但 ToolRegistry 的 ctor 要它，
             // 所以在这里先算；"guards" 的 trace 仍记在它自己的位置上（名字与顺序不变）。
             trace?.Step("tools");
             var guards = options.Guards ?? Array.Empty<IToolGuard>();
+            var workspaceRoot = (host as IWorkspaceRootSource)?.WorkspaceRoot;
+            IReadOnlyList<ITool> builtin = string.IsNullOrEmpty(workspaceRoot)
+                ? Array.Empty<ITool>()
+                : BuiltinTools.Create(workspaceRoot!, worldId, options.Resources, artifacts, options.CommandRunner);
             // 域 B 主线程编组（P5.9 spec §4.4）：宿主的主线程通道传进注册表；工厂路径恒传（生产里 IMainThread 恒非 null）。
-            var tools = new ToolRegistry(Array.Empty<ITool>(), options.Tools, facts, state, events, guards, key, host.MainThread);
+            var tools = new ToolRegistry(builtin, options.Tools, facts, state, events, guards, key, host.MainThread);
             created.Add(tools);
 
             // "guards" —— 18 §二 第 ④' 步：必须在 tools 之后、loop 之前（它挂在工具执行点上）。
@@ -150,7 +160,7 @@ internal static class AgentSessionFactory
 
             trace?.Step("loop");
             var loop = new AgentLoop(
-                facts, context, tools, guards, options, host, events, runtime, state, settings, crashLog: crashes);
+                facts, context, tools, guards, options, host, events, runtime, state, settings, crashLog: crashes, artifacts: artifacts);
             created.Add(loop);
 
             // 注入通道接线（P5.8 spec §4.6 / §7.2-22）：ToolContext.InjectMessageAsync → ToolRegistry → loop.InjectMessageAsync。
