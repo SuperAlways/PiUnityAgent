@@ -84,7 +84,11 @@ internal static class SessionRotation
             }
 
             var src = await files.ReadAllTextAsync(location, ct).ConfigureAwait(false);
-            if (src is null) return false;
+            if (src is null)
+            {
+                facts.ReportDiagnostic("会话轮转失败：读取主档失败");
+                return false;
+            }
 
             await files.WriteAllTextAsync(archiveRel, src, ct).ConfigureAwait(false);
 
@@ -93,6 +97,7 @@ internal static class SessionRotation
             if (!ArchiveMatchesSource(src, back))
             {
                 await TryDeleteArchiveAsync(files, archiveRel).ConfigureAwait(false);
+                facts.ReportDiagnostic("会话轮转失败：归档校验失败");
                 return false;   // 主文件未动
             }
 
@@ -106,6 +111,7 @@ internal static class SessionRotation
             }
             catch
             {
+                facts.ReportDiagnostic("会话轮转失败：删除主档失败");
                 return false;   // 删主档失败：归档保留、主文件仍在
             }
 
@@ -119,11 +125,12 @@ internal static class SessionRotation
                 await TryDeleteArchiveAsync(files, archiveRel).ConfigureAwait(false);
             throw;
         }
-        catch
+        catch (Exception ex)
         {
             if (!mainDeleted && archiveRel is not null)
                 await TryDeleteArchiveAsync(files, archiveRel).ConfigureAwait(false);
-            return false;   // 不阻断打开（spec §4.12-4）
+            facts.ReportDiagnostic("会话轮转失败：异常：" + ex.GetType().Name);
+            return false;   // 不阻断打开（spec §4.12-4）；失败记诊断（只记类型名，不记正文）
         }
     }
 

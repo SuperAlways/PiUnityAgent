@@ -155,6 +155,20 @@ public sealed class EncryptedCredentialStoreTests
         }
     }
 
+    [Fact]
+    public async Task duplicate_keys_in_auth_json_do_not_escape_constructor_and_read_as_empty()
+    {
+        using var dir = new TempWorkspace();
+        var path = Path.Combine(dir.Root, "auth.json");
+        // 手改出重复键：JsonNode.Parse 会抛 ArgumentException（不是 JsonException）。
+        File.WriteAllText(path, "{\"version\":1,\"credentials\":{\"deepseek\":\"AAAA\",\"deepseek\":\"BBBB\"}}");
+
+        var store = new EncryptedCredentialStore(path, new TestSecretProtector());
+
+        Assert.Empty(await store.ListAsync(null));
+        Assert.Null(await store.ReadAsync("deepseek", null));
+    }
+
     /// <summary>没有加密能力的保护器：两个方法恒 <c>null</c>（复现「Protect 失败 → 只内存」）。</summary>
     private sealed class NullProtector : ISecretProtector
     {

@@ -165,54 +165,64 @@ internal sealed class EncryptedCredentialStore : CredentialStore
         {
             root = JsonNode.Parse(text);
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException || ex is ArgumentException)
         {
-            return;   // 非法 JSON → 当空继续
+            // 非法 JSON / 手改出重复键（ArgumentException）→ 当空继续（构造绝不抛）。
+            return;
         }
 
-        if (root is not JsonObject rootObject) return;   // 非对象 → 当空继续
-        if (!rootObject.TryGetPropertyValue("credentials", out var credentialsNode) || credentialsNode is null) return;
-        if (credentialsNode is not JsonObject credentials) return;
-
-        foreach (var pair in credentials)
+        try
         {
-            // 每条：外层 base64 解 → Unprotect → JSON 解。任一步失败 / 返回 null → 跳过该条（= 无此凭据）。
-            if (pair.Value is not JsonValue value || !value.TryGetValue<string>(out var outer)) continue;
+            if (root is not JsonObject rootObject) return;   // 非对象 → 当空继续
+            if (!rootObject.TryGetPropertyValue("credentials", out var credentialsNode) || credentialsNode is null) return;
+            if (credentialsNode is not JsonObject credentials) return;
 
-            byte[] bytes;
-            try
+            foreach (var pair in credentials)
             {
-                bytes = Convert.FromBase64String(outer);
-            }
-            catch (FormatException)
-            {
-                continue;
-            }
+                // 每条：外层 base64 解 → Unprotect → JSON 解。任一步失败 / 返回 null → 跳过该条（= 无此凭据）。
+                if (pair.Value is not JsonValue value || !value.TryGetValue<string>(out var outer)) continue;
 
-            string? protectedText;
-            try
-            {
-                protectedText = _protector.Unprotect(Encoding.UTF8.GetString(bytes));
-            }
-            catch
-            {
-                // 保护器约定不抛；真抛了也只当「解不开」处理，不拖垮载入。
-                protectedText = null;
-            }
-            if (protectedText is null) continue;
+                byte[] bytes;
+                try
+                {
+                    bytes = Convert.FromBase64String(outer);
+                }
+                catch (FormatException)
+                {
+                    continue;
+                }
 
-            Credential? credential;
-            try
-            {
-                credential = ParseCredential(JsonNode.Parse(protectedText));
-            }
-            catch (JsonException)
-            {
-                continue;
-            }
-            if (credential is null) continue;   // 未知 type / 坏结构
+                string? protectedText;
+                try
+                {
+                    protectedText = _protector.Unprotect(Encoding.UTF8.GetString(bytes));
+                }
+                catch
+                {
+                    // 保护器约定不抛；真抛了也只当「解不开」处理，不拖垮载入。
+                    protectedText = null;
+                }
+                if (protectedText is null) continue;
 
-            _credentials[pair.Key] = credential;
+                Credential? credential;
+                try
+                {
+                    credential = ParseCredential(JsonNode.Parse(protectedText));
+                }
+                catch (Exception ex) when (ex is JsonException || ex is ArgumentException)
+                {
+                    continue;
+                }
+                if (credential is null) continue;   // 未知 type / 坏结构
+
+                _credentials[pair.Key] = credential;
+            }
+        }
+        catch (Exception ex) when (ex is JsonException || ex is ArgumentException)
+        {
+            // JsonObject 的字典是惰性建的：重复键在第一次取属性 / 枚举时才抛 ArgumentException。
+            // 整份当空继续，构造绝不抛（凭据缺失比启动崩掉好）。
+            _credentials.Clear();
         }
     }
 

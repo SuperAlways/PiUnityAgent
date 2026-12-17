@@ -200,6 +200,11 @@ public sealed class SessionHost : ISessionHost, IFramePump
                     _host.Files, $"World_{_worldId}/sessions/{JsonlSessionStore.Sanitize(key)}.jsonl"),
             };
 
+            // 门在手，本方法全程持门：_live 的唯一写者就是这里，所以"建之前不在表里"的判定没有竞态。
+            // 轮转只对**新建条目**触发：已 live 的会话直接返回，不读档 / 不删主档 / 不 ResetAfterRotation——
+            // 否则同 key 每次 GetOrCreateSessionAsync 在 >32 MB 时都会（mod 每轮都调）把正在跑的会话清空或撞上在飞 Append。
+            var createdNew = !_live.ContainsKey(key);
+
             // ExecutionAndPublication 是 Lazy 的默认模式，写出来是为了钉住"只初始化一次"：
             // 换成 PublicationOnly 就等于允许造两个（第二次覆盖第一次），正是本成员要防的。
             // 捕获的是 opts 不是 normalized：Lazy 的 lambda 可能在"建条目"很久之后才执行（并发下排队），
@@ -224,11 +229,11 @@ public sealed class SessionHost : ISessionHost, IFramePump
                 throw;   // 异常原样上抛：换类型会盖掉"哪一步装配坏了"。
             }
 
-            // P6 轮转（spec §4.12）：装配完成后若宿主给了工作区根且主档超阈值 → 先归档校验再删主档、换新段。
-            // 进程级 Gate 串行（同一主档的归档命名不能两个会话同时抢）；轮转失败不阻断打开（非取消异常吞掉），
+            // P6 轮转（spec §4.12）：**仅新建条目**在装配完成后若宿主给了工作区根且主档超阈值 → 先归档校验再删主档、换新段。
+            // 进程级 Gate 串行（同一主档的归档命名不能两个会话同时抢）；轮转失败不阻断打开（非取消异常吞掉并记诊断），
             // 取消（ct 已取消 / 轮转中被取消）按取消语义透传。会话已在 _live、文件未动（SessionRotation 保证）。
             var root = (_host as IWorkspaceRootSource)?.WorkspaceRoot;
-            if (!string.IsNullOrEmpty(root) && session is AgentSession concrete)
+            if (createdNew && !string.IsNullOrEmpty(root) && session is AgentSession concrete)
             {
                 await SessionRotation.Gate.WaitAsync(ct).ConfigureAwait(false);
                 try
@@ -241,9 +246,10 @@ public sealed class SessionHost : ISessionHost, IFramePump
                     {
                         throw;   // 取消照常上抛（归档已清理 / 主档未动）
                     }
-                    catch
+                    catch (Exception ex)
                     {
-                        // 轮转异常不阻断打开（spec §4.12-4）：会话照常返回，主档与索引保持原样。
+                        // 轮转异常不阻断打开（spec §4.12-4），但失败要对作者可见：只记异常类型名，不记正文。
+                        concrete.Facts.ReportDiagnostic("会话轮转失败：异常：" + ex.GetType().Name);
                     }
                 }
                 finally

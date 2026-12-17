@@ -16,7 +16,7 @@ using PiUnityAgent.Runtime.Types;
 namespace PiUnityAgent.Runtime.Host.Assembly;
 
 // 六步里的第 ④ 步（18 §二）：ToolRegistry(DefaultTools, options.Tools) 的落点。
-// 本阶段 builtin 传 Array.Empty<ITool>()（内置 5 个文件工具 = 28 v1.4，归 P6——39 §三之三）；内部件，不进公共 API。
+// P6 起 builtin 传内置五件文件工具（28 v1.4——39 §三之三；宿主未实现 IWorkspaceRootSource 时传空表）；内部件，不进公共 API。
 
 /// <summary>工具册（<c>18</c> §二 第 ④ 步：<c>new ToolRegistry(DefaultTools, options.Tools)</c>）。</summary>
 /// <remarks>
@@ -109,7 +109,7 @@ internal sealed class ToolRegistry : IDisposable
     private bool _disposed;
 
     /// <summary>合并 <paramref name="builtin"/> 与 <paramref name="user"/> 并登记全部注册项为初始 active。</summary>
-    /// <param name="builtin">内置工具（在前；本阶段传空表）。</param>
+    /// <param name="builtin">内置工具（在前；工厂第 ④ 步传内置五工具，宿主未实现 <c>IWorkspaceRootSource</c> 时传空表）。</param>
     /// <param name="user">用户工具（<c>options.Tools</c>；同名原位覆盖内置，仅 user 有的追加）。</param>
     /// <param name="facts">事实底座（未注册名诊断的落点）。</param>
     /// <param name="state">会话状态（<c>ActiveToolNames</c> / <c>CurrentTool</c> / 用量的落点；装配链提前造好，与 <see cref="AgentLoop"/> 共用一份）。</param>

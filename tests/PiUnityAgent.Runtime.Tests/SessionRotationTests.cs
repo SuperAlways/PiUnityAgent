@@ -118,6 +118,12 @@ public sealed class SessionRotationTests
         Assert.Equal(before, File.ReadAllText(mainPath));            // 主文件内容原样
         Assert.Equal(sessionBefore, facts.SessionId);                // 没有换段
         Assert.Empty(await files.ListFilesAsync(SessionsDir, "k.*.archive.jsonl", ct));   // 无残留归档
+
+        // 轮转失败记诊断（spec §4.12）：文案带失败原因，且不含会话正文。
+        var failure = Assert.Single(facts.Diagnostics, d => d.Message.Contains("会话轮转失败"));
+        Assert.Contains("校验失败", failure.Message);
+        Assert.DoesNotContain("u1", failure.Message);
+        Assert.DoesNotContain("u2", failure.Message);
     }
 
     /// <summary>T28（阈值不触发）：<c>&lt;= threshold</c> 不轮转、不产生归档。</summary>
@@ -189,6 +195,56 @@ public sealed class SessionRotationTests
         var archiveLines = Lines(File.ReadAllText(archivePath));
         var archivedHeader = Assert.IsType<SessionHeader>(EntrySerializer.TryDeserialize(archiveLines[0], out _));
         Assert.Equal(oldHeaderId, archivedHeader.Id);
+    }
+
+    /// <summary>T28c：已 live 的会话再次 <see cref="SessionHost.GetOrCreateSessionAsync"/> 直接返回同一对象，不再轮转。</summary>
+    [Fact]
+    public async Task already_live_session_is_returned_without_rotating_again()
+    {
+        var ct = CancellationToken.None;
+        using var ws = new TempWorkspace();
+        var files = new DiskFileStore(ws.Root);
+        const string oldHeaderId = "0123abcd";
+
+        var header = new SessionHeader
+        {
+            Version = 1,
+            Id = oldHeaderId,
+            WorldId = "w1",
+            Key = "k",
+            CreatedAtUtcTicks = 1764000000000L,
+        };
+        var big = new CustomEntry
+        {
+            Id = "aaaaaaaa",
+            ParentId = oldHeaderId,
+            CustomType = "p6.big",
+            Data = new string('x', 33 * 1024 * 1024),
+        };
+        await files.AppendLineAsync(SessionRel, EntrySerializer.Serialize(header), ct);
+        await files.AppendLineAsync(SessionRel, EntrySerializer.Serialize(big), ct);
+
+        var host = new TestHost(files: files, workspaceRoot: ws.Root);
+        await using var sh = new SessionHost(host, new PiSettings(), "w1");
+        var options = new AgentSessionOptions("k", "", Array.Empty<ITool>());
+        var session = await sh.GetOrCreateSessionAsync("k", options, ct);
+        Assert.True(File.Exists(ArchivePath(ws, 1)));
+
+        var concrete = Assert.IsType<AgentSession>(session);
+        var sessionId = concrete.Facts.SessionId;
+
+        // 再写一条超过阈值的大消息并落盘：主档再次 >32 MB（修复前第二次 GetOrCreate 会把它又轮转掉）。
+        await concrete.Facts.AppendAsync(User(new string('y', 33 * 1024 * 1024)), ct);
+        await concrete.Facts.FlushAsync(ct);
+        Assert.True(File.Exists(MainPath(ws)));
+        Assert.True(new FileInfo(MainPath(ws)).Length > SessionRotation.RotationThresholdBytes);
+
+        var again = await sh.GetOrCreateSessionAsync("k", options, ct);
+
+        Assert.Same(session, again);
+        Assert.Equal(sessionId, concrete.Facts.SessionId);
+        Assert.True(File.Exists(MainPath(ws)));
+        Assert.False(File.Exists(ArchivePath(ws, 2)));
     }
 
     /// <summary>T29：历史分页先主档后归档（旧→新 = k.1 → … → k.n → 主档；Backward 反向翻）。</summary>
