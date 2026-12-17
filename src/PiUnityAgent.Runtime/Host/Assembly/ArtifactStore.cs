@@ -11,7 +11,7 @@ using PiUnityAgent.Runtime.Contracts;
 namespace PiUnityAgent.Runtime.Host.Assembly;
 
 // 工具结果全文的 artifact 仓库（36 §6.1 / spec §4.11 · §7.13，T44 / T45）。
-// 框架内置实现，不进注册面：IArtifactStore 不在 8 个实现面接口里（36 §6.1「不给注册面」）。
+// 框架内置实现，不进注册面：IArtifactStore 不在 9 个实现面接口里（36 §6.1「不给注册面」）。
 //
 // 五条不能改错的规则：
 //  ① 内容寻址：id = SHA256(UTF8(存下来的 text)) 的前 16 位小写 hex（前 8 字节 → 手工 "x2" 拼：

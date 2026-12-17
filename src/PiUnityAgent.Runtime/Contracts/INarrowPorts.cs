@@ -9,7 +9,7 @@ namespace PiUnityAgent.Runtime.Contracts;
 // 四个窄接口（37，A7 收口）：把 Ai 的全量门面削成"不给 mod 递刀"的最小面。
 // 判据：D-085 密钥不出 Runtime / 19 A.5b 的三条边界 / 28 §4.0 的提示词注入场景；纪律：只削不加。
 // 成员数：IModelCatalog 4 / ICredentialStore 4 / IModelCatalogAdmin 4 / ILlmGateway 1 = 13（37 §十）。
-// 它们不在"8 个实现面接口"里——是能力成员的类型，不是 mod 实现的 seam（37 §十一）。
+// 它们不在"9 个实现面接口"里——是能力成员的类型，不是 mod 实现的 seam（37 §十一）。
 
 /// <summary>模型目录的只读面（37 §三，4 成员）。</summary>
 public interface IModelCatalog

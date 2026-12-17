@@ -332,7 +332,8 @@ public sealed class WriteToolTests
             {
                 var result = await WriteAsync(tool, "/work/race.md", content);
                 Assert.False(result.IsError, TextOf(result));
-                var read = File.ReadAllText(full, Encoding.UTF8);
+                // 读也排进同一条单文件队列：另一写者可能正在 File.Replace 同一目标，队外裸读在 Windows 上会偶发共享冲突。
+                var read = await FileMutationQueue.RunAsync(full, () => Task.FromResult(File.ReadAllText(full, Encoding.UTF8)));
                 Assert.Equal(1024, read.Length);
             }
         }

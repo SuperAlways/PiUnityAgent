@@ -9,7 +9,7 @@ namespace PiUnityAgent.Runtime.Host;
 /// <summary>宿主可自愿实现的存档根来源：给内置文件工具的 <c>/work/</c> 段提供物理落点。</summary>
 /// <remarks>
 /// <para><c>WorkspaceRoot</c> 是存档根的绝对路径（<see cref="IFileStore"/> 相对路径的 0），与
-/// <see cref="RootedFileStore.RootDirectory"/> 同值；<c>SessionHost</c> 建会话时读一次，按
+/// <c>RootedFileStore.RootDirectory</c> 同值；<c>SessionHost</c> 建会话时读一次，按
 /// <c>&lt;WorkspaceRoot&gt;/World_&lt;worldId&gt;/work</c> 定位 <c>/work</c>。</para>
 /// <para><b>不实现时的语义</b>：宿主不实现本接口，或 <see cref="WorkspaceRoot"/> 返回 <c>null</c> / 空串
 /// → 该会话<b>不注册内置文件工具</b>（没有物理工作区就不给模型文件读写面）。

@@ -128,7 +128,7 @@ public interface IExactToolRepeatPolicy
 /// <para><b>四条硬规则</b>：① 内容哈希做 ID（同内容存两次不重复；元数据以第一次为准）；② 只存文本
 /// （<c>ImageContent</c> 已是 base64 且有 5MB 上限）；③ 有界流式读（读大文件不影响别的）；④ 线程安全
 /// （<c>AfterToolCall</c> 在并发 thunk 里跑）。</para>
-/// <para>它不在 8 个实现面接口里——是框架闸门的配套，mod 不需要替换（<c>29</c> §九）。</para>
+/// <para>它不在 9 个实现面接口里——是框架闸门的配套，mod 不需要替换（<c>29</c> §九）。</para>
 /// </remarks>
 public interface IArtifactStore
 {

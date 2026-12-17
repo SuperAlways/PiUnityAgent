@@ -111,10 +111,11 @@ public sealed class FixedSnapshotSource : ISnapshotSource
     }
 }
 
-/// <summary><see cref="IPiUnityHost"/> 的测试实现：四样环境能力各给一个内存版。</summary>
+/// <summary><see cref="IPiUnityHost"/> 的测试实现：五样环境能力各给一个内存版（多一个可选 <see cref="WorkspaceRoot"/>）。</summary>
 /// <remarks>
-/// <para><b>四个属性，没有别的</b>：调用序列的记录归 <c>AssemblyTrace</c>（后续 task），不在这里开 <c>Log</c>——
-/// 一个口子不是四个（<c>24-b</c> §五 / spec §4.5）。</para>
+/// <para><b>五个属性，没有别的</b>：前四个是 <see cref="IPiUnityHost"/> 的四样环境能力，第五个 <see cref="WorkspaceRoot"/>
+/// 是 P6 的可选宿主接缝 <see cref="IWorkspaceRootSource"/>（默认 <c>null</c> → 会话不注册内置五工具）。调用序列的记录归
+/// <c>AssemblyTrace</c>（后续 task），不在这里开 <c>Log</c>——一个口子不是四个（<c>24-b</c> §五 / spec §4.5）。</para>
 /// <para><b>命名空间</b>：本类型与 <see cref="MemoryFileStore"/> / <see cref="FakeLlmTransport"/> /
 /// <see cref="ImmediateMainThread"/> / <see cref="FixedSnapshotSource"/> 同住 <c>PiUnityAgent.Runtime.Tests</c>
 /// （文件在 <c>Testing/</c> 子目录，命名空间不跟着进子层），后续 task 的测试直接 <c>new TestHost()</c>，不靠 using。</para>
