@@ -80,24 +80,24 @@ internal static class BuiltinArgs
     }
 }
 
-/// <summary>内置工具的统一构造入口（P6 spec §4.9）：工厂第 ④ 步只调这一个方法，不逐个 new。</summary>
+/// <summary>内置工具的统一构造入口（P6 spec §4.9 / §4.10）：工厂第 ④ 步只调这一个方法，不逐个 new。</summary>
 /// <remarks>
-/// <para><b>顺序固定</b>：<c>read</c> → <c>ls</c> → <c>grep</c> → <c>find</c> → <c>write</c>——目录序即注册序，
-/// 用户工具同名时在原位覆盖（<see cref="ToolRegistry"/> 的合并规则，D-045），其余项位置不变。</para>
+/// <para><b>顺序固定</b>：<c>read</c> → <c>ls</c> → <c>grep</c> → <c>find</c> → <c>write</c>（配了 runner 时末尾追加 <c>run_command</c>）——
+/// 目录序即注册序，用户工具同名时在原位覆盖（<see cref="ToolRegistry"/> 的合并规则，D-045），其余项位置不变。</para>
 /// <para><b>共用一份 <see cref="WorkspacePathResolver"/> 与 <see cref="IArtifactStore"/></b>：前者持
 /// <c>&lt;workspaceRoot&gt;/World_&lt;worldId&gt;/work</c>（<c>/work</c> 物理根）与 <c>/skills</c> / <c>/lore</c> 资源根；
 /// 后者供 <c>read</c> 读 <c>artifact://</c>，同一实例也交给 <see cref="AgentLoop"/>（结果闸门与 <c>read</c> 看到同一份仓库）。</para>
-/// <para><b><paramref name="commandRunner"/> 本 task 先不消费</b>：Task 13 才在末尾追加 <c>run_command</c>；
-/// 现阶段传什么都保持 5 件。</para>
+/// <para><b><paramref name="commandRunner"/> 为 <c>null</c> 不注册 <c>run_command</c></b>（5 件）；非 <c>null</c> 在末尾加
+/// <see cref="RunCommandTool"/>（6 件）——没有命令系统的会话，模型看不到这个工具。</para>
 /// </remarks>
 internal static class BuiltinTools
 {
-    /// <summary>造出固定顺序的内置五工具。</summary>
+    /// <summary>造出固定顺序的内置五工具；配了 <paramref name="commandRunner"/> 时末尾多一件 <c>run_command</c>。</summary>
     /// <param name="workspaceRoot">存档根绝对路径（宿主 <see cref="IWorkspaceRootSource.WorkspaceRoot"/>）。</param>
     /// <param name="worldId">当前存档 id（<c>/work</c> 定位到 <c>World_&lt;worldId&gt;</c> 下）。</param>
     /// <param name="resources"><c>/skills</c> / <c>/lore</c> 的资源根来源；<c>null</c> = 只有 <c>/work</c> 可解析。</param>
     /// <param name="artifacts"><c>read</c> 的 <c>artifact://</c> 仓库（与 loop 的闸门共用同一实例）。</param>
-    /// <param name="commandRunner">命令系统接缝；本 task 预留，尚未注册 <c>run_command</c>。</param>
+    /// <param name="commandRunner">命令系统接缝；<c>null</c> = 不注册 <c>run_command</c>，非 <c>null</c> = 末尾追加 <c>RunCommandTool</c>。</param>
     internal static IReadOnlyList<ITool> Create(
         string workspaceRoot,
         string worldId,
@@ -105,10 +105,8 @@ internal static class BuiltinTools
         IArtifactStore artifacts,
         ICommandRunner? commandRunner = null)
     {
-        _ = commandRunner;   // Task 13：非 null 时在末尾追加 RunCommandTool。
-
         var resolver = new WorkspacePathResolver(workspaceRoot, worldId, resources?.Roots);
-        return new ITool[]
+        var builtin = new List<ITool>
         {
             new ReadTool(resolver, artifacts),
             new LsTool(resolver),
@@ -116,5 +114,11 @@ internal static class BuiltinTools
             new FindTool(resolver),
             new WriteTool(resolver),
         };
+        if (commandRunner != null)
+        {
+            builtin.Add(new RunCommandTool(commandRunner));
+        }
+
+        return builtin;
     }
 }
