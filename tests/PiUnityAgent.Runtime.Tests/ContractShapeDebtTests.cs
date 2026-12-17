@@ -416,7 +416,8 @@ public sealed class ContractShapeDebtTests
     }
 
     // D-279：零 class 只对 P5.0 成立（P5.1 起要写 SessionHost / AgentSession）。到期改写为
-    // "Runtime 里不许出现 8 个 mod 实现面的实现"（D-280；P5.9 加第 8 个 IMainThreadTool，空标记接口）。
+    // "Runtime 里不许出现 9 个 mod 实现面的实现"（D-280；P5.9 加第 8 个 IMainThreadTool，空标记接口；
+    // P6.3 加第 9 个 ICommandRunner——mod 接命令系统，框架只用不实现）。
     // 这条的语义是保护 mod 的活不被搬进框架。
     [Fact]
     public void F2_no_mod_implementation_surface_is_implemented_here()
@@ -426,7 +427,7 @@ public sealed class ContractShapeDebtTests
             typeof(ITool), typeof(IToolGuard), typeof(IContextSection),
             typeof(ICompactionStrategy), typeof(IPromptTemplate),
             typeof(IExactToolRepeatPolicy), typeof(IExtension),
-            typeof(IMainThreadTool),
+            typeof(IMainThreadTool), typeof(ICommandRunner),
         };
         var offenders = typeof(IAgentSession).Assembly.GetTypes()
             .Where(t => t.IsClass && !t.IsAbstract)
@@ -437,7 +438,7 @@ public sealed class ContractShapeDebtTests
         Assert.Empty(offenders);
     }
 
-    // 白名单只有一条：其余七个实现面继续留给 mod；往这里加名字要先改这条断言（P5.9：7 → 8 个实现面）。
+    // 白名单只有一条：其余八个实现面继续留给 mod；往这里加名字要先改这条断言（P5.9：7 → 8；P6.3：8 → 9 个实现面）。
     [Fact]
     public void F2_whitelist_contains_only_the_framework_default_strategy()
     {
@@ -446,7 +447,7 @@ public sealed class ContractShapeDebtTests
             typeof(ITool), typeof(IToolGuard), typeof(IContextSection),
             typeof(ICompactionStrategy), typeof(IPromptTemplate),
             typeof(IExactToolRepeatPolicy), typeof(IExtension),
-            typeof(IMainThreadTool),
+            typeof(IMainThreadTool), typeof(ICommandRunner),
         };
         var implementers = typeof(IAgentSession).Assembly.GetTypes()
             .Where(t => t.IsClass && !t.IsAbstract)

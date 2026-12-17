@@ -9,25 +9,27 @@ using PiUnityAgent.Runtime.Types;
 
 namespace PiUnityAgent.Runtime.Host;
 
-// 装配输入：单会话的 options（18 §二 L216-232，3 个位置参数 + 8 个 init 属性 = 11 字段）
+// 装配输入：单会话的 options（18 §二 L216-232，3 个位置参数 + 9 个 init 属性 = 12 字段；第 12 个是 P6.3 的 CommandRunner）
 // + 每 mod root 一份的 PiSettings（18 §PiSettings；P5.8 起 5 字段，含 RetryPolicy——TODO #53 关）
 // + 健康阈值 HealthPolicy（18 / 19 §B.6.10；P5.8 起 4 字段，"失败上限"与"重启上限"按 TODO #52 裁决拆开）
 // + 会话存储的实现面 ISessionStore（P5.2 定的 6 个成员，spec §4.3）。
 // 默认值口径（spec §4.2 / D-274）：禁 required；非空 string = string.Empty；"没指定"用 null——18 §二 L232：
 // `null` 表达"这个 mod 没有"，空实现表达"有但是空的"；前者能被框架分辨并填默认值，后者不能。
 
-/// <summary>单会话的装配输入（18 §二 L216-232，<b>3 个位置参数 + 8 个 init 属性 = 11 字段</b>，D-269①）。</summary>
+/// <summary>单会话的装配输入（18 §二 L216-232，<b>3 个位置参数 + 9 个 init 属性 = 12 字段</b>，D-269①；第 12 个 <see cref="CommandRunner"/> 是 P6.3 spec §5 加的）。</summary>
 /// <remarks>
 /// <para><b>只有三个必填是位置参数</b>（18 §二）：<c>required</c> 是 C# 11，mod 的代码在 Unity 内置编译器（C# 9）里编，
 /// 编不过；位置参数同样由编译器检查"<b>三个必填</b> + 顺序"，而且是 C# 9 就有。</para>
-/// <para><b>八个可选是 <c>init</c> 属性，不是位置参数</b>：mod 只写自己关心的那一项——
-/// <c>new AgentSessionOptions(key, prompt, tools) { DisplayName = "药老" }</c>，不必给其余七项补位。</para>
+/// <para><b>九个可选是 <c>init</c> 属性，不是位置参数</b>：mod 只写自己关心的那一项——
+/// <c>new AgentSessionOptions(key, prompt, tools) { DisplayName = "药老" }</c>，不必给其余八项补位。</para>
 /// <para><b>可选值用 <c>null</c> 而不是空实现</b>（18 §二 L232）：<c>null</c> 表达"这个 mod 没有"，空实现表达"有但是空的"——
 /// 前者能被框架分辨并填默认值，后者不能。所以 <see cref="SaveRoot"/> 是 <c>string?</c>（<c>null</c> = 默认目录），
 /// <b>不是</b> <c>""</c>——空串是一个"合法的根目录参数"，不是"没指定"。</para>
 /// <para><b><see cref="DisplayName"/> 是第 11 个字段</b>（D-269①）：<c>18</c> 的十字段原缺它，而 <c>24</c> §3.1 把静态显示名归 R3。
 /// <b>不能从 <see cref="SessionKey"/> 派生</b>：<c>SessionKey</c> 的形态是框架定的（<c>20</c> §10.2），拿它派生显示名等于
 /// 把存储约定变成 UI 契约。</para>
+/// <para><b><see cref="CommandRunner"/> 是第 12 个字段</b>（P6.3 spec §5）：<see cref="ICommandRunner"/> 是第 9 个 mod 实现面，
+/// 由 mod 交进会话、框架只用不实现；<c>null</c> = 没有命令系统 → 不注册内置 <c>run_command</c>。</para>
 /// </remarks>
 public sealed record AgentSessionOptions(
     // —— 1–3 必填：位置参数，编译器检查 ——
@@ -35,7 +37,7 @@ public sealed record AgentSessionOptions(
     string SystemPrompt,                               // 2  人设正文，不是路径
     IReadOnlyList<ITool> Tools)                        // 3  与内置 5 个合并，同名覆盖（D-045；内置 5 个 = 28 v1.4，归 P6，39 §三之三）
 {
-    // —— 4–11 可选：init 属性，null = 不指定（18 §二）——
+    // —— 4–12 可选：init 属性，null = 不指定（18 §二）——
 
     /// <summary>模型策略（默认模型 + 权威 + 生成参数 + 恢复策略）；<c>null</c> = 用全局默认模型。</summary>
     public ModelOptions? Model { get; init; }
@@ -61,11 +63,19 @@ public sealed record AgentSessionOptions(
     /// <summary>给人看的名字（"药老"，不是 <c>yaolao/chat</c>）；<c>null</c> = UI 用 <see cref="SessionKey"/> 末段兜底。</summary>
     public string? DisplayName { get; init; }
 
+    /// <summary>命令系统（P6.3 spec §5）；<c>null</c> = 没有命令系统 → 不注册内置 <c>run_command</c> 工具。</summary>
+    /// <remarks>
+    /// <para>与 <see cref="Resources"/> / <see cref="Guards"/> / <see cref="Extensions"/> 同类的实现面 seam：
+    /// 由 mod 交进会话，框架只用不实现（<see cref="ICommandRunner"/> 是第 9 个 mod 实现面）。</para>
+    /// <para><b><c>null</c> 不注册 <c>run_command</c></b>（不是注册了再报错）：没有命令系统的会话，模型不该看到这个工具。</para>
+    /// </remarks>
+    public ICommandRunner? CommandRunner { get; init; }
+
     /// <summary>`options == null` 时的最小配置（P5.1 spec §4.6）：`SessionKey = key`、空系统提示、无自定义工具。</summary>
     /// <remarks>
     /// <para><b>归一化落在本类型，不在调用方</b>：结果就是一份 <see cref="AgentSessionOptions"/>，形状由本类型定义；
     /// <c>SessionHost</c>（P5.1 Task 6）只写 <c>options ?? AgentSessionOptions.Minimal(key)</c>，不必知道"最小"长什么样。</para>
-    /// <para><b>"最小" = 只给三个必填</b>（spec §4.6）：八个 <c>init</c> 属性一个不指定——<c>null</c> 表达"这个 mod 没有"，
+    /// <para><b>"最小" = 只给三个必填</b>（spec §4.6）：九个 <c>init</c> 属性一个不指定——<c>null</c> 表达"这个 mod 没有"，
     /// 由使用方填默认（模型用全局默认模型、<see cref="SaveRoot"/> 用默认目录）。</para>
     /// <para><b>系统提示给空串、不给 <c>null</c></b>：<see cref="SystemPrompt"/> 是非空字段（18 §二 L216-232），
     /// 空串是"没有人设"；给 <c>null</c> 会让下游多一条"人设为 null"的分支。</para>

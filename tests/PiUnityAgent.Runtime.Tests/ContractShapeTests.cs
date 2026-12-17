@@ -231,26 +231,32 @@ public sealed class ContractShapeTests
         Assert.Empty(missing);
     }
 
-    // —— Task 8：Host 层（options 3 位置 + 8 init = 11 字段 / ISessionHost 5 / 4 属性 / 4 子接口）——
+    // —— Task 8：Host 层（options 3 位置 + 9 init = 12 字段 / ISessionHost 5 / 4 属性 / 4 子接口）——
 
-    // 只有三个必填是位置参数（18 §二 L216-232）：可选八项是 init 属性，mod 只写自己关心的那一项。
+    // 只有三个必填是位置参数（18 §二 L216-232）：可选九项是 init 属性，mod 只写自己关心的那一项。
     [Fact] public void AgentSessionOptions_has_3_positional_parameters()
         => Assert.Equal(3, typeof(AgentSessionOptions).GetConstructors().Single()
             .GetParameters().Length);
 
-    // 3 位置参数（SessionKey / SystemPrompt / Tools）+ 8 个 init 属性 = 11 字段。
-    // 位置参数同样生成 get/init 属性，所以 11 是全部字段、8 是"可选的那八个"——两个数都要钉住，
+    // 3 位置参数（SessionKey / SystemPrompt / Tools）+ 9 个 init 属性 = 12 字段（P6.3 加第 12 个 CommandRunner，spec §5）。
+    // 位置参数同样生成 get/init 属性，所以 12 是全部字段、9 是"可选的那九个"——两个数都要钉住，
     // 只钉 3 的话把某个 init 属性换成第 4 个位置参数仍然全绿（那就又回到"补位"的坏形状）。
     [Fact]
-    public void AgentSessionOptions_has_11_fields_total()
+    public void AgentSessionOptions_has_12_fields_total()
     {
         var props = typeof(AgentSessionOptions).GetProperties(BindingFlags.Public | BindingFlags.Instance)
             .Where(p => p.SetMethod is not null).ToArray();
-        Assert.Equal(11, props.Length);                    // 1–11 全部
-        Assert.Equal(8, props.Select(p => p.Name)
-            .Except(new[] { "SessionKey", "SystemPrompt", "Tools" }).Count());   // 4–11
+        Assert.Equal(12, props.Length);                    // 1–12 全部
+        Assert.Equal(9, props.Select(p => p.Name)
+            .Except(new[] { "SessionKey", "SystemPrompt", "Tools" }).Count());   // 4–12
         Assert.Contains(props, p => p.Name == "DisplayName");
         Assert.Equal(typeof(string), props.Single(p => p.Name == "DisplayName").PropertyType);
+
+        // 第 12 个是 ICommandRunner?（P6.3 spec §4.10 / §5）：null = 没有命令系统 → 不注册 run_command。
+        // ICommandRunner 与 ICommandRunner? 的 PropertyType 都是 ICommandRunner——可空性要读 nullability 元数据。
+        var commandRunner = props.Single(p => p.Name == "CommandRunner");
+        Assert.Equal(typeof(ICommandRunner), commandRunner.PropertyType);
+        Assert.Equal(NullabilityState.Nullable, new NullabilityInfoContext().Create(commandRunner).ReadState);
     }
 
     // 可选项的"没指定"是 null，不是空串（18 §二 L232）——PropertyType 对 string 与 string? 都是 string，
