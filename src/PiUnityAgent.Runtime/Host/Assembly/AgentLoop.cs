@@ -282,10 +282,17 @@ internal sealed class AgentLoop : IDisposable
     /// <summary>崩溃日志（spec §4.8.2；Task 12 的 <c>BuildDiagnosticsAsync</c> 经 <c>AgentSession → 本属性</c> 读）。</summary>
     internal CrashLog CrashLog => _crashLog;
 
+    /// <summary>宿主给的存档根（P6 <see cref="IWorkspaceRootSource"/>）；不实现 / 未给 → <c>null</c>（无物理工作区）。</summary>
+    /// <remarks>轮转（<see cref="SessionRotation"/>）、健康 / 诊断的 64 MB 提示与内置工具共用同一个来源；宿主没实现就是 <c>null</c>。</remarks>
+    internal string? WorkspaceRoot => (_host as IWorkspaceRootSource)?.WorkspaceRoot;
+
     /// <summary>标会话级 <c>crashDetectedAtOpen</c>（spec §4.8.1 / §7.2-27）：工厂在 <c>CrashDetected</c> 命中同 key 记录时调；会话期内保持。</summary>
     internal void MarkCrashDetectedAtOpen() => _crashDetectedAtOpen = true;
 
     /// <summary>健康报告（spec §4.8.1；<c>AgentSession.GetHealthAsync</c> 的转发目标）：<c>ct</c> 只取消等待。</summary>
+    /// <remarks>P6 spec §4.12：主档 &gt; <see cref="SessionRotation.WarnThresholdBytes"/> 时把提示片段拼进 <see cref="HealthReport.Detail"/>
+    /// （已有 Detail 用 <c>"; "</c> 接在后面）；<see cref="HealthReport.Verdict"/> / <see cref="HealthReport.Issue"/> 不动——
+    /// 轮转是维护提示，不是健康故障。</remarks>
     /// <exception cref="ObjectDisposedException">loop 已 <see cref="Dispose"/>。</exception>
     internal Task<HealthReport> GetHealthAsync(CancellationToken ct)
     {
@@ -294,7 +301,11 @@ internal sealed class AgentLoop : IDisposable
 
         var facts = _facts ?? throw new ObjectDisposedException(nameof(AgentLoop));
         var dispatcher = _dispatcher ?? throw new ObjectDisposedException(nameof(AgentLoop));
-        return Task.FromResult(_supervisor.GetHealth(facts, dispatcher));
+        var report = _supervisor.GetHealth(facts, dispatcher);
+        var warn = SessionRotation.SessionFileSizeWarning(WorkspaceRoot, facts);
+        if (warn is not null)
+            report = report with { Detail = string.IsNullOrEmpty(report.Detail) ? warn : report.Detail + "; " + warn };
+        return Task.FromResult(report);
     }
 
     /// <summary>崩溃记录（spec §4.8.2；<c>AgentSession.GetCrashesAsync</c> 的转发目标）：读 <c>crashes.json</c>，旧 → 新。</summary>

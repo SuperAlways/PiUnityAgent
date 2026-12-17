@@ -1,5 +1,5 @@
 using System;
-using System.Linq;
+using System.Collections.Generic;
 using System.Text;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -41,9 +41,15 @@ internal static class DiagnosticsBuilder
     /// <param name="context">上下文装配件（资源目录诊断）。</param>
     /// <param name="crashLog">崩溃日志（<c>crashes.json</c>）。</param>
     /// <param name="ct">取消：只检查入口（读操作本身短）。</param>
+    /// <param name="workspaceRoot">宿主给的存档根（P6 可选 <see cref="IWorkspaceRootSource"/>）；<c>null</c> / 空 = 不做主档体积提示。</param>
     /// <exception cref="OperationCanceledException"><paramref name="ct"/> 已取消。</exception>
     internal static async Task<Diagnostics> BuildAsync(
-        SessionFacts facts, SessionState state, ContextAssembler context, CrashLog crashLog, CancellationToken ct)
+        SessionFacts facts,
+        SessionState state,
+        ContextAssembler context,
+        CrashLog crashLog,
+        CancellationToken ct,
+        string? workspaceRoot = null)
     {
         if (facts is null) throw new ArgumentNullException(nameof(facts));
         if (state is null) throw new ArgumentNullException(nameof(state));
@@ -71,7 +77,15 @@ internal static class DiagnosticsBuilder
 
         var crashes = await crashLog.ReadAsync(ct).ConfigureAwait(false);
         var catalog = await context.GetCatalogAsync(ct).ConfigureAwait(false);
-        var resourceDiagnostics = catalog.Diagnostics.Concat(facts.Diagnostics).ToArray();
+        var diagnostics = new List<ResourceDiagnostic>();
+        diagnostics.AddRange(catalog.Diagnostics);
+        diagnostics.AddRange(facts.Diagnostics);
+
+        // P6 spec §4.12：主档超过警示阈值 → 末尾追加一条 ResourceDiagnostic(Warning)（不阻断、不改其它诊断）。
+        var warn = SessionRotation.SessionFileSizeWarning(workspaceRoot, facts);
+        if (warn is not null)
+            diagnostics.Add(new ResourceDiagnostic(facts.SessionFile ?? string.Empty, warn, DiagnosticSeverity.Warning));
+        var resourceDiagnostics = diagnostics.ToArray();
         var counts = Quarantine.Count(facts);
         var snapshots = ContextSnapshotRecorder.ReadRecent(facts, RecentSnapshotLimit);
 

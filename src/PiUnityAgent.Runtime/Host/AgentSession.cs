@@ -444,7 +444,7 @@ public sealed class AgentSession : IAgentSession
     {
         _loop.ThrowIfDisposed();
         ct.ThrowIfCancellationRequested();
-        return DiagnosticsBuilder.BuildAsync(_facts, _loop.State, _context, _loop.CrashLog, ct);
+        return DiagnosticsBuilder.BuildAsync(_facts, _loop.State, _context, _loop.CrashLog, ct, _loop.WorkspaceRoot);
     }
 
     /// <inheritdoc />

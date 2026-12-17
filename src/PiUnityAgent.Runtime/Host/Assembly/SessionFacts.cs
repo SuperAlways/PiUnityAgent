@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
 using PiUnityAgent.Ai.Types;
@@ -189,6 +190,29 @@ internal sealed class SessionFacts : IDisposable
         }
 
         ReadSkippedLineDiagnostics();
+    }
+
+    /// <summary>轮转换段（P6 spec §4.12）：主档已归档校验并删除之后，把内存状态重置为一个全新的段。</summary>
+    /// <remarks>
+    /// <para><b>为什么在这里而不是 <c>SessionRotation</c></b>：<c>_sessionId</c> / <c>_header</c> / <c>_index</c> /
+    /// <c>_headerWritten</c> / <c>_pendingSetup</c> 全部是 <see cref="SessionFacts"/> 的私有状态，且必须与
+    /// <see cref="_orderGate"/> 的锁序一致——只有本类知道怎么安全地换。</para>
+    /// <para><b>换什么</b>：新 <see cref="SessionId"/> + 新 <see cref="Header"/>（旧 header 已随归档封存）、空索引、
+    /// <c>_headerWritten = false</c>（下次首条对话重新懒创建主档）、清空 <see cref="_pendingSetup"/> 与恢复计数。
+    /// <see cref="_stampSeq"/> 不复位（只增不减，写链上的序号语义不变）。</para>
+    /// </remarks>
+    internal void ResetAfterRotation()
+    {
+        lock (_orderGate)
+        {
+            _sessionId = Guid.NewGuid().ToString("N");
+            _header = NewHeader();
+            _index = new EntryIndex(Array.Empty<SessionEntry>());
+            _headerWritten = false;
+            _pendingSetup.Clear();
+        }
+
+        Volatile.Write(ref _restoredEntryCount, 0);
     }
 
     /// <summary>构造时给的那份 store（可为 <c>null</c>）；<see cref="Dispose"/> 之后恒为 <c>null</c>。</summary>
@@ -545,6 +569,11 @@ internal sealed class SessionFacts : IDisposable
     /// <para><b>Roles / SearchText 只对 <see cref="MessageEntry"/> 生效</b>：其他 kind 不受影响（否则一开搜索，
     /// 压缩记录与分叉摘要全部消失，UI 会以为会话被清空了）。<c>SearchText</c> 走
     /// <see cref="EntrySerializer.ExtractText"/> 且忽略大小写（<c>OrdinalIgnoreCase</c>：不随机器区域变）。</para>
+    /// <para><b>P6 轮转分页（归档 <c>&lt;name&gt;.&lt;n&gt;.archive.jsonl</c>）</b>：段序（旧→新）= 归档 <c>n</c> 小→大
+    /// （<c>k.1</c> 是最早归档的一段，<c>n</c> 越大越新）→ 主档（当前 <c>_index.Path</c>）。每段内部仍是该段的
+    /// 当前分支（旧→新）。<c>Backward</c> 从主档往最新归档（<c>n</c> 大）再往最旧归档（<c>n</c> 小）翻；
+    /// <c>Forward</c> 从最旧归档根端往新翻。归档按需读（游标在主档 / 主档够翻时不碰归档文件）；
+    /// 游标先在主档分支找，再按 <c>n</c> 降序在各归档分支找。</para>
     /// <para><b><see cref="MessageRole"/> 只有 4 档</b>（User / Assistant / ToolResult / Custom），<b>没有 System</b>：
     /// 一旦给了 <c>Roles</c>，<see cref="SystemMessage"/> 条目就筛不中——它的角色在枚举里没有对应值。
     /// 要系统消息就不要传 <c>Roles</c>。</para>
@@ -552,72 +581,112 @@ internal sealed class SessionFacts : IDisposable
     /// <exception cref="ArgumentNullException"><paramref name="q"/> 为 <c>null</c>。</exception>
     /// <exception cref="ArgumentException"><see cref="HistoryQuery.Cursor"/> 指向的条目不在<b>当前分支</b>上
     /// （含被放弃的分支、被丢掉的孤立条目、别的会话的 id）。</exception>
-    internal Task<HistoryPage> HistoryAsync(HistoryQuery q, CancellationToken ct)
+    internal async Task<HistoryPage> HistoryAsync(HistoryQuery q, CancellationToken ct)
     {
         if (q is null) throw new ArgumentNullException(nameof(q));
         ct.ThrowIfCancellationRequested();
 
-        // Path 每次 get 都重走父链（索引有意不缓存），所以取一次快照——遍历一份会变的列表，
-        // "数第 n 条"和"写第 n 条"就会对不上。
-        var branch = _index.Path;
-
-        // Kinds 由索引判（它才有类型模式的 11 路判别），拿回 id 集合，再与分支求交。
-        var kindOk = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var entry in q.Kinds is null ? _index.Tail(int.MaxValue, null) : _index.Tail(int.MaxValue, q.Kinds))
-            kindOk.Add(entry.Id);
-
-        var wanted = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var entry in branch)
-        {
-            if (!kindOk.Contains(entry.Id)) continue;
-            if (!Matches(q, entry)) continue;
-
-            wanted.Add(entry.Id);
-        }
-
         var limit = q.Limit <= 0 ? 1 : q.Limit;   // §4.6：<= 0 视为 1；不设上限（都在内存里）
         var backward = q.Direction == HistoryDirection.Backward;
 
-        var cursor = backward ? branch.Count : -1;   // Cursor == null：Backward 从 leaf 端、Forward 从根端
-        if (q.Cursor is not null)
+        // 段序（旧→新）：归档 n 小→大 → 主档。k.1 是最早归档的一段（第一次轮转写出的那份），n 越大内容越新。
+        var segments = new List<HistorySegment>();
+        var files = _files;
+        var location = _store?.Location;
+        if (files is not null && !string.IsNullOrEmpty(location))
         {
-            cursor = -1;
-            for (var i = 0; i < branch.Count; i++)
+            var slash = location!.LastIndexOf('/');
+            var dir = slash >= 0 ? location.Substring(0, slash) : string.Empty;
+            var fileName = slash >= 0 ? location.Substring(slash + 1) : location;
+            var stem = fileName.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase)
+                ? fileName.Substring(0, fileName.Length - ".jsonl".Length)
+                : fileName;
+
+            var listed = await files.ListFilesAsync(dir, stem + ".*.archive.jsonl", ct).ConfigureAwait(false);
+            var archives = new List<(int N, string Rel)>();
+            foreach (var rel in listed)
             {
-                if (!string.Equals(branch[i].Id, q.Cursor, StringComparison.Ordinal)) continue;
-                cursor = i;
-                break;
+                var n = ParseArchiveIndex(rel, stem);
+                if (n is int value) archives.Add((value, rel));
             }
 
-            // 游标不在当前分支上 = 调用方拿了一个被放弃分支 / 孤立条目 / 别的会话的 id：
-            // 继续翻只会给出无关的一页，明确抛出来比静默瞎翻便宜。
-            if (cursor < 0)
-                throw new ArgumentException("游标指向的条目不在当前分支上：" + q.Cursor, nameof(q));
+            archives.Sort((a, b) => a.N.CompareTo(b.N));   // 旧→新：n 小（最早归档）在前
+            foreach (var archive in archives) segments.Add(HistorySegment.Archive(files, archive.Rel));
         }
 
-        var picked = new List<SessionEntry>(limit < branch.Count ? limit : branch.Count);
+        // Path 每次 get 都重走父链（索引有意不缓存），所以取一次快照——遍历一份会变的列表，
+        // "数第 n 条"和"写第 n 条"就会对不上。
+        var mainIndex = _index;
+        segments.Add(HistorySegment.Main(mainIndex, mainIndex.Path));
+
+        // 起点：Cursor == null → Backward 从主档 leaf 端（主档空则自然落到最新归档尾端）、Forward 从最旧段根端。
+        var startSegment = backward ? segments.Count - 1 : 0;
+        var startPosition = 0;
+        var fromTail = q.Cursor is null;
+
+        if (q.Cursor is not null)
+        {
+            // 游标定位：先主档（最后一段），找不到再按 n 降序（最新归档 → 最旧归档）逐段找。
+            var foundSegment = -1;
+            var foundPosition = -1;
+            for (var s = segments.Count - 1; s >= 0 && foundSegment < 0; s--)
+            {
+                var branch = await segments[s].GetBranchAsync(ct).ConfigureAwait(false);
+                for (var i = 0; i < branch.Count; i++)
+                {
+                    if (!string.Equals(branch[i].Id, q.Cursor, StringComparison.Ordinal)) continue;
+                    foundSegment = s;
+                    foundPosition = i;
+                    break;
+                }
+            }
+
+            // 游标不在任何一段的当前分支上 = 调用方拿了一个被放弃分支 / 孤立条目 / 别的会话的 id：
+            // 继续翻只会给出无关的一页，明确抛出来比静默瞎翻便宜。
+            if (foundSegment < 0)
+                throw new ArgumentException("游标指向的条目不在当前分支上：" + q.Cursor, nameof(q));
+
+            startSegment = foundSegment;
+            startPosition = backward ? foundPosition - 1 : foundPosition + 1;
+        }
+
+        var picked = new List<SessionEntry>(limit);
         var hasMore = false;
 
         if (backward)
         {
-            for (var i = cursor - 1; i >= 0; i--)
+            for (var s = startSegment; s >= 0 && !hasMore; s--)
             {
-                if (!wanted.Contains(branch[i].Id)) continue;
-                if (picked.Count == limit) { hasMore = true; break; }
+                var branch = await segments[s].GetBranchAsync(ct).ConfigureAwait(false);
+                var wanted = await segments[s].GetWantedAsync(q, ct).ConfigureAwait(false);
 
-                picked.Add(branch[i]);
+                var from = s == startSegment && !fromTail ? startPosition : branch.Count - 1;
+                for (var i = from; i >= 0; i--)
+                {
+                    if (!wanted.Contains(branch[i].Id)) continue;
+                    if (picked.Count == limit) { hasMore = true; break; }
+
+                    picked.Add(branch[i]);
+                }
             }
 
             picked.Reverse();   // 取的时候是新→旧，交出去要旧→新
         }
         else
         {
-            for (var i = cursor + 1; i < branch.Count; i++)
+            for (var s = startSegment; s < segments.Count && !hasMore; s++)
             {
-                if (!wanted.Contains(branch[i].Id)) continue;
-                if (picked.Count == limit) { hasMore = true; break; }
+                var branch = await segments[s].GetBranchAsync(ct).ConfigureAwait(false);
+                var wanted = await segments[s].GetWantedAsync(q, ct).ConfigureAwait(false);
 
-                picked.Add(branch[i]);
+                var from = s == startSegment ? startPosition : 0;
+                for (var i = from; i < branch.Count; i++)
+                {
+                    if (!wanted.Contains(branch[i].Id)) continue;
+                    if (picked.Count == limit) { hasMore = true; break; }
+
+                    picked.Add(branch[i]);
+                }
             }
         }
 
@@ -627,7 +696,115 @@ internal sealed class SessionFacts : IDisposable
             ? null
             : backward ? picked[0].Id : picked[picked.Count - 1].Id;
 
-        return Task.FromResult(new HistoryPage(picked, nextCursor, hasMore));
+        return new HistoryPage(picked, nextCursor, hasMore);
+    }
+
+    /// <summary>从一个归档文件名里解析轮转序号 <c>n</c>（<c>&lt;stem&gt;.&lt;n&gt;.archive.jsonl</c>，只认正整数）；解析不出 → <c>null</c>。</summary>
+    private static int? ParseArchiveIndex(string relativePath, string stem)
+    {
+        if (string.IsNullOrEmpty(relativePath)) return null;
+
+        var slash = relativePath.LastIndexOf('/');
+        var name = slash >= 0 ? relativePath.Substring(slash + 1) : relativePath;
+        const string suffix = ".archive.jsonl";
+        if (name.Length <= suffix.Length || !name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) return null;
+
+        var core = name.Substring(0, name.Length - suffix.Length);   // <stem>.<n>
+        var prefix = stem + ".";
+        if (core.Length <= prefix.Length || !core.StartsWith(prefix, StringComparison.Ordinal)) return null;
+
+        var digits = core.Substring(prefix.Length);
+        foreach (var c in digits)
+        {
+            if (c < '0' || c > '9') return null;
+        }
+
+        if (!int.TryParse(digits, NumberStyles.None, CultureInfo.InvariantCulture, out var n) || n <= 0) return null;
+        return n;
+    }
+
+    /// <summary>历史分页的一段（归档或主档）：归档按需读（只有翻到 / 找游标 / 判 <c>HasMore</c> 才读文件）。</summary>
+    private sealed class HistorySegment
+    {
+        private readonly IFileStore? _files;
+        private readonly string? _archiveRel;
+        private bool _loadAttempted;
+        private EntryIndex? _index;
+        private IReadOnlyList<SessionEntry> _branch;
+        private HashSet<string>? _wanted;
+
+        private HistorySegment(
+            IFileStore? files, string? archiveRel, bool loaded, EntryIndex? index, IReadOnlyList<SessionEntry> branch)
+        {
+            _files = files;
+            _archiveRel = archiveRel;
+            _loadAttempted = loaded;
+            _index = index;
+            _branch = branch;
+        }
+
+        /// <summary>主档段：分支是调用方在入口处取的 <see cref="EntryIndex.Path"/> 快照（旧→新）。</summary>
+        internal static HistorySegment Main(EntryIndex index, IReadOnlyList<SessionEntry> branch)
+            => new HistorySegment(null, null, loaded: true, index, branch);
+
+        /// <summary>归档段：第一次被用到时才读文件、解析、建索引。</summary>
+        internal static HistorySegment Archive(IFileStore files, string archiveRel)
+            => new HistorySegment(files, archiveRel, loaded: false, null, Array.Empty<SessionEntry>());
+
+        /// <summary>该段当前分支（旧→新）：归档尚未加载则先加载（文件不存在 / 读失败? 只有不存在 → 空段）。</summary>
+        internal async Task<IReadOnlyList<SessionEntry>> GetBranchAsync(CancellationToken ct)
+        {
+            await EnsureLoadedAsync(ct).ConfigureAwait(false);
+            return _branch;
+        }
+
+        /// <summary>该段对 <paramref name="q"/> 过滤后留下的条目 id 集（Kinds 交给该段索引的 <see cref="EntryIndex.Tail"/>，Roles / SearchText 走 <see cref="Matches"/>）。</summary>
+        internal async Task<HashSet<string>> GetWantedAsync(HistoryQuery q, CancellationToken ct)
+        {
+            if (_wanted is not null) return _wanted;
+
+            var index = await EnsureLoadedAsync(ct).ConfigureAwait(false);
+            var wanted = new HashSet<string>(StringComparer.Ordinal);
+            if (index is not null)
+            {
+                // Kinds 由索引判（它才有类型模式的 11 路判别），拿回 id 集合，再与分支求交。
+                var kindOk = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var entry in q.Kinds is null ? index.Tail(int.MaxValue, null) : index.Tail(int.MaxValue, q.Kinds))
+                    kindOk.Add(entry.Id);
+
+                foreach (var entry in _branch)
+                {
+                    if (!kindOk.Contains(entry.Id)) continue;
+                    if (!Matches(q, entry)) continue;
+
+                    wanted.Add(entry.Id);
+                }
+            }
+
+            _wanted = wanted;
+            return wanted;
+        }
+
+        private async Task<EntryIndex?> EnsureLoadedAsync(CancellationToken ct)
+        {
+            if (_loadAttempted) return _index;
+            _loadAttempted = true;
+
+            var text = await _files!.ReadAllTextAsync(_archiveRel!, ct).ConfigureAwait(false);
+            if (text is null) return null;   // 归档文件不见了：当空段处理（不让整页翻不出来）
+
+            var entries = new List<SessionEntry>();
+            foreach (var raw in text.Split('\n'))
+            {
+                var line = raw.Length > 0 && raw[raw.Length - 1] == '\r' ? raw.Substring(0, raw.Length - 1) : raw;
+                if (line.Length == 0) continue;
+                if (EntrySerializer.TryDeserialize(line, out _) is SessionEntry entry) entries.Add(entry);
+            }
+
+            _index = new EntryIndex(entries);
+            _branch = _index.Path;
+            return _index;
+        }
     }
 
     /// <summary>导出当前分支成一份<b>新文件</b>，返回写出的相对路径（spec §4.8）。</summary>

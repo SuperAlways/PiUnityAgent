@@ -210,9 +210,10 @@ public sealed class SessionHost : ISessionHost, IFramePump
                     () => AgentSessionFactory.BuildAsync(k, opts, _worldId, _host, _trace, ct, _models, _settings, _crashLog),
                     LazyThreadSafetyMode.ExecutionAndPublication));
 
+            IAgentSession session;
             try
             {
-                return await entry.Value.ConfigureAwait(false);
+                session = await entry.Value.ConfigureAwait(false);
             }
             catch
             {
@@ -222,6 +223,36 @@ public sealed class SessionHost : ISessionHost, IFramePump
                 _live.TryRemove(key, out _);
                 throw;   // 异常原样上抛：换类型会盖掉"哪一步装配坏了"。
             }
+
+            // P6 轮转（spec §4.12）：装配完成后若宿主给了工作区根且主档超阈值 → 先归档校验再删主档、换新段。
+            // 进程级 Gate 串行（同一主档的归档命名不能两个会话同时抢）；轮转失败不阻断打开（非取消异常吞掉），
+            // 取消（ct 已取消 / 轮转中被取消）按取消语义透传。会话已在 _live、文件未动（SessionRotation 保证）。
+            var root = (_host as IWorkspaceRootSource)?.WorkspaceRoot;
+            if (!string.IsNullOrEmpty(root) && session is AgentSession concrete)
+            {
+                await SessionRotation.Gate.WaitAsync(ct).ConfigureAwait(false);
+                try
+                {
+                    try
+                    {
+                        await SessionRotation.RotateIfNeededAsync(root!, _host.Files, concrete.Facts, ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;   // 取消照常上抛（归档已清理 / 主档未动）
+                    }
+                    catch
+                    {
+                        // 轮转异常不阻断打开（spec §4.12-4）：会话照常返回，主档与索引保持原样。
+                    }
+                }
+                finally
+                {
+                    SessionRotation.Gate.Release();
+                }
+            }
+
+            return session;
         }
         finally
         {
