@@ -448,15 +448,82 @@ internal sealed class ModelRuntime : IModelPort, IVirtualModelPort, IModelCatalo
     }
 
     /// <inheritdoc />
-    /// <remarks>失败一律收进 <c>ModelsRefreshResult.Errors</c>（<c>Ai.Providers.Models.RefreshAsync</c> 的设计），
-    /// 本方法不抛；未知 provider 是空操作。</remarks>
-    public async Task RefreshModelsAsync(string? providerId, CancellationToken ct)
+    /// <remarks>
+    /// <para>未知 provider 或不支持模型列表（非 <c>IRefreshableProvider</c>）先于联网返回单条 <c>Unsupported</c> outcome。
+    /// 联网经 <c>Models.RefreshAsync</c>（注入宿主传输 <see cref="_host"/>.<c>Transport.SendAsync</c>），失败一律映射进
+    /// <see cref="ModelRefreshOutcome"/>（<c>Errors</c> → <c>Failed</c>，<c>Skipped</c> → <c>NoCredential</c>，
+    /// <c>Refreshed</c> → <c>Ok</c> + 本次拉取的 chat 清单）。</para>
+    /// <para><b>取消抛 <see cref="OperationCanceledException"/></b>：既覆盖调用方取消，也覆盖 <c>Aborted=true</c>
+    /// 但 <paramref name="ct"/> 未取消（内部 OCE）的情形。</para>
+    /// </remarks>
+    public async Task<ModelRefreshResult> RefreshModelsAsync(string? providerId, CancellationToken ct)
     {
-        await _models.RefreshAsync(new ModelsRefreshOptions
+        ct.ThrowIfCancellationRequested();
+
+        if (providerId is not null)
+        {
+            var provider = _models.GetProvider(providerId);
+            if (provider is null)
+            {
+                return new ModelRefreshResult(new[]
+                {
+                    new ModelRefreshOutcome(providerId, ModelRefreshStatus.Unsupported, Array.Empty<ModelInfo>(),
+                        $"Unknown provider: {providerId}"),
+                });
+            }
+            if (provider is not IRefreshableProvider)
+            {
+                return new ModelRefreshResult(new[]
+                {
+                    new ModelRefreshOutcome(providerId, ModelRefreshStatus.Unsupported, Array.Empty<ModelInfo>(),
+                        $"Provider \"{providerId}\" does not support model listing."),
+                });
+            }
+        }
+
+        var result = await _models.RefreshAsync(new ModelsRefreshOptions
         {
             Providers = providerId is null ? null : new[] { providerId },
+            Fetch = _host.Transport.SendAsync,
             CancellationToken = ct,
         }).ConfigureAwait(false);
+
+        if (result.Aborted || ct.IsCancellationRequested)
+        {
+            ct.ThrowIfCancellationRequested();
+            throw new OperationCanceledException("Model refresh aborted.", ct);
+        }
+
+        // IRefreshableProvider 不继承 IProvider（无 Id）：按 provider 顺序过滤再取 Id（保持遍历序）。
+        var targets = providerId is not null
+            ? new[] { providerId }
+            : _models.GetProviders().Where(provider => provider is IRefreshableProvider).Select(provider => provider.Id).ToArray();
+
+        var outcomes = new List<ModelRefreshOutcome>(targets.Length);
+        foreach (var id in targets)
+        {
+            if (result.Errors.TryGetValue(id, out var error))
+            {
+                outcomes.Add(new ModelRefreshOutcome(id, ModelRefreshStatus.Failed,
+                    Array.Empty<ModelInfo>(), error.Message));
+            }
+            else if (result.Skipped.Contains(id, StringComparer.Ordinal))
+            {
+                outcomes.Add(new ModelRefreshOutcome(id, ModelRefreshStatus.NoCredential,
+                    Array.Empty<ModelInfo>(), $"No credential configured for provider \"{id}\"."));
+            }
+            else if (result.Refreshed.TryGetValue(id, out var fetched))
+            {
+                var models = fetched.OfType<Model>().Select(ModelMapping.ToModelInfo).ToList();
+                outcomes.Add(new ModelRefreshOutcome(id, ModelRefreshStatus.Ok, models, null));
+            }
+            else
+            {
+                outcomes.Add(new ModelRefreshOutcome(id, ModelRefreshStatus.Ok,
+                    Array.Empty<ModelInfo>(), null));
+            }
+        }
+        return new ModelRefreshResult(outcomes);
     }
 
     /// <inheritdoc />

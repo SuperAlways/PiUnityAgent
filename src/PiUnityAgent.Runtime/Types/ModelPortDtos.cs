@@ -1,10 +1,12 @@
 using System;
+using System.Collections.Generic;
 
 namespace PiUnityAgent.Runtime.Types;
 
-// 四个窄接口（Contracts/INarrowPorts.cs）的值依赖：ProviderInfo / CustomProvider / LlmGatewayOptions。
+// 四个窄接口（Contracts/INarrowPorts.cs）的值依赖：ProviderInfo / CustomProvider / LlmGatewayOptions；
+// 以及 IModelCatalogAdmin.RefreshModelsAsync 的结果 DTO：ModelRefreshStatus / ModelRefreshResult / ModelRefreshOutcome。
 // 出处：37 §三（ProviderInfo）/ §四（LlmGatewayOptions）/ §六（CustomProvider）；AuthScheme 是枚举，在 Enums.cs。
-// 默认值口径（spec §4.2 / D-274）：禁 required；本文件零 null!（三个类型全由调用方给值，没有"空值无效"的成员）。
+// 默认值口径（spec §4.2 / D-274）：禁 required；输入类型零 null!（三个类型全由调用方给值，没有"空值无效"的成员）。
 
 /// <summary>自定义 provider 支持的消息格式 / 协议取值（<see cref="CustomProvider.Api"/>）。</summary>
 public static class CustomProviderApis
@@ -65,3 +67,20 @@ public sealed record LlmGatewayOptions
     /// <summary>响应体字节上限；<c>null</c> = 框架默认。</summary>
     public int? MaxResponseBytes { get; init; }
 }
+
+/// <summary>单个厂商的模型列表刷新状态（IModelCatalogAdmin.RefreshModelsAsync 的 outcome）。</summary>
+public enum ModelRefreshStatus
+{
+    Ok,
+    NoCredential,   // 未配置凭据且不支持匿名刷新
+    Unsupported,    // provider 不存在，或不支持模型列表
+    Failed,         // 网络 / HTTP 非 2xx / 解析 / 鉴权等失败
+}
+
+public sealed record ModelRefreshResult(IReadOnlyList<ModelRefreshOutcome> Providers);
+
+public sealed record ModelRefreshOutcome(
+    string ProviderId,
+    ModelRefreshStatus Status,
+    IReadOnlyList<ModelInfo> Models,
+    string? Error);

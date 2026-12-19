@@ -60,8 +60,14 @@ public interface IModelCatalogAdmin
     /// <summary><paramref name="modelId"/> = <c>null</c> → 删整个 provider。</summary>
     bool RemoveCustom(string providerId, string? modelId);
 
-    /// <summary>联网拉 <c>{baseUrl}/models</c>；失败不抛（保留缓存 + 产一条 diagnostic）。<c>null</c> = 全部厂商。</summary>
-    Task RefreshModelsAsync(string? providerId, CancellationToken ct);
+    /// <summary>联网拉 <c>{baseUrl}/models</c> 并返回每厂商 outcome；<c>null</c> = 全部厂商。</summary>
+    /// <remarks>
+    /// <para><c>Models</c> 只含本次拉取到的模型（不含静态目录）；非 <c>Ok</c> 时为空。</para>
+    /// <para><b>失败不抛</b>：网络 / HTTP / 解析 / 鉴权等失败映射进 <see cref="ModelRefreshOutcome"/>（<c>Status = Failed</c>）；
+    /// 未知 provider 或不支持模型列表 → <c>Unsupported</c>；无凭据且不支持匿名刷新 → <c>NoCredential</c>。
+    /// <b>取消抛 <see cref="System.OperationCanceledException"/></b>。</para>
+    /// </remarks>
+    Task<ModelRefreshResult> RefreshModelsAsync(string? providerId, CancellationToken ct);
 }
 
 /// <summary>mod 在扩展里自己发一次 LLM 请求的旁路入口（37 §四，1 成员）。</summary>

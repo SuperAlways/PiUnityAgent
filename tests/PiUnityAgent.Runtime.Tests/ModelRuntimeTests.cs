@@ -339,11 +339,180 @@ public sealed class ModelRuntimeTests
         Assert.False(rt.Providers.Single(p => p.Name == "acme").SupportsModelListing);
     }
 
+    private static ProviderAuth RefreshKeyAuth() => new()
+    {
+        ApiKey = new ApiKeyAuth
+        {
+            Name = "test-key",
+            Resolve = (_, _) => Task.FromResult<AuthResult?>(
+                new AuthResult(new ModelAuth { ApiKey = "sk-test" }, null, "test-key")),
+        },
+    };
+
+    private static ProviderAuth RefreshNoCredentialAuth() => new()
+    {
+        ApiKey = new ApiKeyAuth
+        {
+            Name = "none",
+            Resolve = (_, _) => Task.FromResult<AuthResult?>(null),
+        },
+    };
+
+    private static IProvider ListingProvider(
+        string id,
+        Func<RefreshModelsContext, Task<IReadOnlyList<ProviderModel>>> fetchModels,
+        ProviderAuth? auth = null)
+        => ProviderFactory.Create(new CreateProviderOptions
+        {
+            Id = id,
+            BaseUrl = "https://" + id + ".test/v1",
+            Auth = auth ?? RefreshKeyAuth(),
+            Models = new ProviderModel[]
+            {
+                new Model
+                {
+                    Id = "static", Name = "static", Api = "openai-completions",
+                    Provider = id, BaseUrl = "https://" + id + ".test/v1",
+                },
+            },
+            FetchModels = fetchModels,
+            Api = OpenAiCompletions.Streams(),
+        });
+
     [Fact]
-    public async Task RefreshModelsAsync_does_not_throw_for_unknown_provider()
+    public async Task RefreshModelsAsync_unknown_provider_returns_unsupported_outcome()
     {
         var rt = TestModelRuntime.Create();
-        Assert.Null(await Record.ExceptionAsync(() => rt.RefreshModelsAsync("nope", CancellationToken.None)));
+        var result = await rt.RefreshModelsAsync("nope", CancellationToken.None);
+        var outcome = Assert.Single(result.Providers);
+        Assert.Equal("nope", outcome.ProviderId);
+        Assert.Equal(ModelRefreshStatus.Unsupported, outcome.Status);
+        Assert.Contains("Unknown provider", outcome.Error);
+        Assert.Empty(outcome.Models);
+    }
+
+    [Fact]
+    public async Task RefreshModelsAsync_non_refreshable_provider_returns_unsupported_outcome()
+    {
+        var rt = TestModelRuntime.Create();
+        rt.UpsertCustomProvider(new CustomProvider("acme", "Acme", "https://acme.test/v1", AuthScheme.Bearer, null));
+        var result = await rt.RefreshModelsAsync("acme", CancellationToken.None);
+        var outcome = Assert.Single(result.Providers);
+        Assert.Equal(ModelRefreshStatus.Unsupported, outcome.Status);
+        Assert.Contains("does not support model listing", outcome.Error);
+    }
+
+    [Fact]
+    public async Task RefreshModelsAsync_returns_only_fetched_models_with_ok_status()
+    {
+        var transport = new FakeLlmTransport();
+        transport.Enqueue(new FakeResponse(200, "{\"data\":[{\"id\":\"fresh\"}]}"));
+        var rt = TestModelRuntime.Create(host: new TestHost(transport: transport));
+        rt.Models.SetProvider(ListingProvider("acme", async context =>
+        {
+            await using var response = await context.Fetch!(
+                new FetchRequest("GET", "https://acme.test/v1/models", new FetchHeaders(), default),
+                null, context.CancellationToken);
+            Assert.Equal(200, response.StatusCode);
+            return new ProviderModel[]
+            {
+                new Model
+                {
+                    Id = "fresh", Name = "fresh", Api = "openai-completions",
+                    Provider = "acme", BaseUrl = "https://acme.test/v1",
+                },
+            };
+        }));
+
+        var result = await rt.RefreshModelsAsync("acme", CancellationToken.None);
+
+        var outcome = Assert.Single(result.Providers);
+        Assert.Equal(ModelRefreshStatus.Ok, outcome.Status);
+        Assert.Null(outcome.Error);
+        var model = Assert.Single(outcome.Models);
+        Assert.Equal("fresh", model.Ref.ModelId);
+        Assert.DoesNotContain(outcome.Models, m => m.Ref.ModelId == "static");
+        Assert.NotNull(rt.Resolve(new ModelRef("acme", "fresh")));
+        Assert.NotNull(transport.LastRequest);
+    }
+
+    [Fact]
+    public async Task RefreshModelsAsync_reports_no_credential_for_keyed_provider_without_key()
+    {
+        var transport = new FakeLlmTransport();
+        var rt = TestModelRuntime.Create(host: new TestHost(transport: transport));
+        var fetchCalls = 0;
+        rt.Models.SetProvider(ListingProvider("acme", _ =>
+        {
+            fetchCalls++;
+            return Task.FromResult<IReadOnlyList<ProviderModel>>(Array.Empty<ProviderModel>());
+        }, auth: RefreshNoCredentialAuth()));
+
+        var result = await rt.RefreshModelsAsync("acme", CancellationToken.None);
+
+        var outcome = Assert.Single(result.Providers);
+        Assert.Equal(ModelRefreshStatus.NoCredential, outcome.Status);
+        Assert.Contains("No credential", outcome.Error);
+        Assert.Empty(outcome.Models);
+        Assert.Equal(0, fetchCalls);
+        Assert.Null(transport.LastRequest);
+    }
+
+    [Fact]
+    public async Task RefreshModelsAsync_reports_failed_with_error_message()
+    {
+        var rt = TestModelRuntime.Create();
+        rt.Models.SetProvider(ListingProvider("acme", _ =>
+            throw new ModelsError(ModelsErrorCode.Provider, "list endpoint failed")));
+
+        var result = await rt.RefreshModelsAsync("acme", CancellationToken.None);
+
+        var outcome = Assert.Single(result.Providers);
+        Assert.Equal(ModelRefreshStatus.Failed, outcome.Status);
+        Assert.Contains("list endpoint failed", outcome.Error);
+        Assert.Empty(outcome.Models);
+    }
+
+    [Fact]
+    public async Task RefreshModelsAsync_all_lists_every_refreshable_provider()
+    {
+        var rt = TestModelRuntime.Create();
+        rt.Models.SetProvider(ListingProvider("p1", _ =>
+            Task.FromResult<IReadOnlyList<ProviderModel>>(Array.Empty<ProviderModel>())));
+        rt.Models.SetProvider(ListingProvider("p2", _ =>
+            Task.FromResult<IReadOnlyList<ProviderModel>>(Array.Empty<ProviderModel>()),
+            auth: RefreshNoCredentialAuth()));
+
+        var result = await rt.RefreshModelsAsync(null, CancellationToken.None);
+
+        Assert.Equal(2, result.Providers.Count);
+        Assert.Contains(result.Providers, o => o.ProviderId == "p1" && o.Status == ModelRefreshStatus.Ok);
+        Assert.Contains(result.Providers, o => o.ProviderId == "p2" && o.Status == ModelRefreshStatus.NoCredential);
+    }
+
+    [Fact]
+    public async Task RefreshModelsAsync_throws_operation_cancelled_when_ct_cancelled()
+    {
+        var rt = TestModelRuntime.Create();
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => rt.RefreshModelsAsync("acme", cts.Token));
+    }
+
+    [Fact]
+    public async Task RefreshModelsAsync_throws_when_cancelled_during_fetch()
+    {
+        using var cts = new CancellationTokenSource();
+        var rt = TestModelRuntime.Create();
+        rt.Models.SetProvider(ListingProvider("acme", _ =>
+        {
+            cts.Cancel();
+            return Task.FromResult<IReadOnlyList<ProviderModel>>(Array.Empty<ProviderModel>());
+        }));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => rt.RefreshModelsAsync("acme", cts.Token));
     }
 
     private static ModelRuntime GatewayRuntime(FakeLlmTransport transport, out FakeLlmTransport captured)
