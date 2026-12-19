@@ -58,8 +58,38 @@ public class ProviderModelListingTests
     [Fact]
     public void Missing_api_key_throws_Auth_ModelsError()
     {
-        var ex = Assert.Throws<ModelsError>(() => ProviderModelListing.BearerHeaders(null, "demo"));
+        var ex = Assert.Throws<ModelsError>(() => ProviderModelListing.BearerHeaders((string?)null, "demo"));
         Assert.Equal(ModelsErrorCode.Auth, ex.Code);
+        Assert.Contains("missing API key", ex.Message);
+    }
+
+    [Fact]
+    public void OAuth_credential_throws_precise_Auth_error_for_required_headers_but_optional_bearer_stays_anonymous()
+    {
+        var context = Context(null, "demo", "https://demo.test/v1", new OAuthCredential
+        {
+            RefreshToken = "refresh-token",
+            AccessToken = "access-token",
+            ExpiresAt = DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeMilliseconds(),
+        });
+
+        var builders = new Func<FetchHeaders>[]
+        {
+            () => ProviderModelListing.BearerHeaders(context, "demo"),
+            () => ProviderModelListing.AnthropicHeaders(context, "demo"),
+            () => ProviderModelListing.GoogleHeaders(context, "demo"),
+        };
+        foreach (var build in builders)
+        {
+            var ex = Assert.Throws<ModelsError>(build);
+            Assert.Equal(ModelsErrorCode.Auth, ex.Code);
+            Assert.Contains("requires an API key", ex.Message);
+            Assert.Contains("OAuth credentials are not supported", ex.Message);
+            Assert.DoesNotContain("missing API key", ex.Message);
+        }
+
+        var optional = ProviderModelListing.OptionalBearerHeaders(ProviderModelListing.ApiKeyOf(context));
+        Assert.False(optional.ContainsKey("authorization"));
     }
 
     [Fact]

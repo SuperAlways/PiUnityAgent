@@ -52,7 +52,7 @@ internal static class ProviderModelListing
     private static readonly ConcurrentDictionary<string, Lazy<IReadOnlyDictionary<string, Model>>> StaticCatalogCache =
         new(StringComparer.Ordinal);
 
-    /// <summary>从刷新上下文取 API key；非 <see cref="ApiKeyCredential"/> 或无 key 返回 null。</summary>
+    /// <summary>从刷新上下文取 API key；非 <see cref="ApiKeyCredential"/> 或无 key 返回 null（OAuth 凭据不算 key）。</summary>
     public static string? ApiKeyOf(RefreshModelsContext context)
         => (context.Credential as ApiKeyCredential)?.Key;
 
@@ -66,27 +66,48 @@ internal static class ProviderModelListing
 
     /// <summary>accept + Bearer authorization；缺 key 抛 <see cref="ModelsErrorCode.Auth"/>。</summary>
     public static FetchHeaders BearerHeaders(string? apiKey, string providerId)
+        => BearerHeaders(apiKey, providerId, credential: null);
+
+    /// <summary>按刷新上下文构建 Bearer 头；OAuth 凭据抛"仅支持 API key"的 Auth 错。</summary>
+    public static FetchHeaders BearerHeaders(RefreshModelsContext context, string providerId)
+        => BearerHeaders(ApiKeyOf(context), providerId, context.Credential);
+
+    /// <summary>accept + <c>x-api-key</c> + <c>anthropic-version</c>；缺 key 抛 Auth。</summary>
+    public static FetchHeaders AnthropicHeaders(string? apiKey, string providerId)
+        => AnthropicHeaders(apiKey, providerId, credential: null);
+
+    /// <summary>按刷新上下文构建 Anthropic 头；OAuth 凭据抛"仅支持 API key"的 Auth 错。</summary>
+    public static FetchHeaders AnthropicHeaders(RefreshModelsContext context, string providerId)
+        => AnthropicHeaders(ApiKeyOf(context), providerId, context.Credential);
+
+    /// <summary>accept + <c>x-goog-api-key</c>；缺 key 抛 Auth。</summary>
+    public static FetchHeaders GoogleHeaders(string? apiKey, string providerId)
+        => GoogleHeaders(apiKey, providerId, credential: null);
+
+    /// <summary>按刷新上下文构建 Google 头；OAuth 凭据抛"仅支持 API key"的 Auth 错。</summary>
+    public static FetchHeaders GoogleHeaders(RefreshModelsContext context, string providerId)
+        => GoogleHeaders(ApiKeyOf(context), providerId, context.Credential);
+
+    private static FetchHeaders BearerHeaders(string? apiKey, string providerId, Credential? credential)
     {
-        var key = RequireApiKey(apiKey, providerId);
+        var key = RequireApiKey(apiKey, providerId, credential);
         var headers = JsonHeaders();
         headers["authorization"] = $"Bearer {key}";
         return headers;
     }
 
-    /// <summary>accept + <c>x-api-key</c> + <c>anthropic-version</c>；缺 key 抛 Auth。</summary>
-    public static FetchHeaders AnthropicHeaders(string? apiKey, string providerId)
+    private static FetchHeaders AnthropicHeaders(string? apiKey, string providerId, Credential? credential)
     {
-        var key = RequireApiKey(apiKey, providerId);
+        var key = RequireApiKey(apiKey, providerId, credential);
         var headers = JsonHeaders();
         headers["x-api-key"] = key;
         headers["anthropic-version"] = "2023-06-01";
         return headers;
     }
 
-    /// <summary>accept + <c>x-goog-api-key</c>；缺 key 抛 Auth。</summary>
-    public static FetchHeaders GoogleHeaders(string? apiKey, string providerId)
+    private static FetchHeaders GoogleHeaders(string? apiKey, string providerId, Credential? credential)
     {
-        var key = RequireApiKey(apiKey, providerId);
+        var key = RequireApiKey(apiKey, providerId, credential);
         var headers = JsonHeaders();
         headers["x-goog-api-key"] = key;
         return headers;
@@ -114,21 +135,28 @@ internal static class ProviderModelListing
         if (response.StatusCode < 200 || response.StatusCode >= 300)
         {
             var snippet = await ReadErrorSnippetAsync(response.Body).ConfigureAwait(false);
-            throw new ModelsError(
-                ModelsErrorCode.Provider,
-                $"{providerId} models list: HTTP {response.StatusCode} {snippet}");
+            var detail = snippet.Length == 0
+                ? $"{providerId} models list: HTTP {response.StatusCode}"
+                : $"{providerId} models list: HTTP {response.StatusCode} {snippet}";
+            throw new ModelsError(ModelsErrorCode.Provider, detail);
+        }
+
+        string body;
+        using (var reader = new StreamReader(response.Body, Encoding.UTF8))
+        {
+            body = await reader.ReadToEndAsync().ConfigureAwait(false);
         }
 
         try
         {
-            return JsonNode.Parse(response.Body)
+            return JsonNode.Parse(body)
                 ?? throw new ModelsError(
                     ModelsErrorCode.Provider, $"{providerId} models list: invalid JSON");
         }
-        catch (JsonException)
+        catch (JsonException ex)
         {
             throw new ModelsError(
-                ModelsErrorCode.Provider, $"{providerId} models list: invalid JSON");
+                ModelsErrorCode.Provider, $"{providerId} models list: invalid JSON", ex);
         }
     }
 
@@ -176,7 +204,7 @@ internal static class ProviderModelListing
         return new Model
         {
             Id = id,
-            Name = displayName ?? id,
+            Name = string.IsNullOrEmpty(displayName) ? id : displayName,
             Api = defaultApi,
             Provider = providerId,
             BaseUrl = context.BaseUrl ?? string.Empty,
@@ -241,6 +269,7 @@ internal static class ProviderModelListing
         var firstUrl = CombineUrl(context, providerId, "/v1/models?limit=1000");
         var url = firstUrl;
         var models = new List<ProviderModel>();
+        string? previousLastId = null;
         for (var page = 0; page < MaxPages; page++)
         {
             var root = await GetJsonAsync(context, providerId, url, headers).ConfigureAwait(false);
@@ -264,6 +293,8 @@ internal static class ProviderModelListing
             var hasMore = GetBool(rootObject, "has_more") == true;
             var lastId = GetString(rootObject, "last_id");
             if (!hasMore || string.IsNullOrEmpty(lastId)) break;
+            if (string.Equals(lastId, previousLastId, StringComparison.Ordinal)) break;
+            previousLastId = lastId;
             url = firstUrl + "&after_id=" + Uri.EscapeDataString(lastId!);
         }
         return models;
@@ -283,6 +314,7 @@ internal static class ProviderModelListing
         var firstUrl = CombineUrl(context, providerId, "/models?pageSize=1000");
         var url = firstUrl;
         var models = new List<ProviderModel>();
+        string? previousPageToken = null;
         for (var page = 0; page < MaxPages; page++)
         {
             var root = await GetJsonAsync(context, providerId, url, headers).ConfigureAwait(false);
@@ -308,6 +340,8 @@ internal static class ProviderModelListing
 
             var nextPageToken = GetString(rootObject, "nextPageToken");
             if (string.IsNullOrEmpty(nextPageToken)) break;
+            if (string.Equals(nextPageToken, previousPageToken, StringComparison.Ordinal)) break;
+            previousPageToken = nextPageToken;
             url = firstUrl + "&pageToken=" + Uri.EscapeDataString(nextPageToken!);
         }
         return models;
@@ -429,13 +463,16 @@ internal static class ProviderModelListing
         return index;
     }
 
-    private static string RequireApiKey(string? apiKey, string providerId)
+    private static string RequireApiKey(string? apiKey, string providerId, Credential? credential)
     {
-        if (string.IsNullOrEmpty(apiKey))
+        if (!string.IsNullOrEmpty(apiKey)) return apiKey!;
+        if (credential is OAuthCredential)
         {
-            throw new ModelsError(ModelsErrorCode.Auth, $"{providerId}: missing API key");
+            throw new ModelsError(
+                ModelsErrorCode.Auth,
+                $"{providerId} model listing requires an API key; OAuth credentials are not supported.");
         }
-        return apiKey!;
+        throw new ModelsError(ModelsErrorCode.Auth, $"{providerId}: missing API key");
     }
 
     private static async Task<string> ReadErrorSnippetAsync(Stream body)

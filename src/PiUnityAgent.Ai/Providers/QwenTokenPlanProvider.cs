@@ -22,7 +22,7 @@ public static class QwenTokenPlanProvider
         Models = ModelCatalog.GetChatModels("qwen-token-plan"),
         FetchModels = ctx => ProviderModelListing.FetchOpenAiCompatibleAsync(
             ctx, "qwen-token-plan", "/models",
-            ProviderModelListing.BearerHeaders(ProviderModelListing.ApiKeyOf(ctx), "qwen-token-plan"),
+            ProviderModelListing.BearerHeaders(ctx, "qwen-token-plan"),
             defaultApi: "openai-completions"),
         Api = OpenAiCompletions.Streams(),
     });
@@ -39,7 +39,7 @@ public static class QwenTokenPlanProvider
         Models = ModelCatalog.GetChatModels("qwen-token-plan-cn"),
         FetchModels = ctx => ProviderModelListing.FetchOpenAiCompatibleAsync(
             ctx, "qwen-token-plan-cn", "/models",
-            ProviderModelListing.BearerHeaders(ProviderModelListing.ApiKeyOf(ctx), "qwen-token-plan-cn"),
+            ProviderModelListing.BearerHeaders(ctx, "qwen-token-plan-cn"),
             defaultApi: "openai-completions"),
         Api = OpenAiCompletions.Streams(),
     });
@@ -56,7 +56,7 @@ public static class QwenTokenPlanProvider
         Models = ModelCatalog.GetChatModels("qwen-token-plan-individual"),
         FetchModels = ctx => ProviderModelListing.FetchOpenAiCompatibleAsync(
             ctx, "qwen-token-plan-individual", "/models",
-            ProviderModelListing.BearerHeaders(ProviderModelListing.ApiKeyOf(ctx), "qwen-token-plan-individual"),
+            ProviderModelListing.BearerHeaders(ctx, "qwen-token-plan-individual"),
             defaultApi: "openai-completions"),
         Api = OpenAiCompletions.Streams(),
     });

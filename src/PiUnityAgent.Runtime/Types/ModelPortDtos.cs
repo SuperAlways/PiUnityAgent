@@ -77,8 +77,10 @@ public enum ModelRefreshStatus
     Failed,         // 网络 / HTTP 非 2xx / 解析 / 鉴权等失败
 }
 
+/// <summary><c>IModelCatalogAdmin.RefreshModelsAsync</c> 的结果：每个目标厂商一条 <see cref="ModelRefreshOutcome"/>。</summary>
 public sealed record ModelRefreshResult(IReadOnlyList<ModelRefreshOutcome> Providers);
 
+/// <summary>单个厂商的模型列表刷新结果：状态、本次拉取的模型清单与失败消息。</summary>
 public sealed record ModelRefreshOutcome(
     string ProviderId,
     ModelRefreshStatus Status,

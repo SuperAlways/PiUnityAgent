@@ -19,7 +19,7 @@ public static class MinimaxProvider
         Models = ModelCatalog.GetChatModels("minimax"),
         FetchModels = ctx => ProviderModelListing.FetchAnthropicAsync(
             ctx, "minimax",
-            ProviderModelListing.AnthropicHeaders(ProviderModelListing.ApiKeyOf(ctx), "minimax")),
+            ProviderModelListing.AnthropicHeaders(ctx, "minimax")),
         Api = AnthropicMessages.Streams(),
     });
 
@@ -35,7 +35,7 @@ public static class MinimaxProvider
         Models = ModelCatalog.GetChatModels("minimax-cn"),
         FetchModels = ctx => ProviderModelListing.FetchAnthropicAsync(
             ctx, "minimax-cn",
-            ProviderModelListing.AnthropicHeaders(ProviderModelListing.ApiKeyOf(ctx), "minimax-cn")),
+            ProviderModelListing.AnthropicHeaders(ctx, "minimax-cn")),
         Api = AnthropicMessages.Streams(),
     });
 }

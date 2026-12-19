@@ -23,7 +23,7 @@ public static class FireworksProvider
         Models = ModelCatalog.GetChatModels("fireworks"),
         FetchModels = ctx => ProviderModelListing.FetchOpenAiCompatibleAsync(
             ctx, "fireworks", "/v1/models",
-            ProviderModelListing.BearerHeaders(ProviderModelListing.ApiKeyOf(ctx), "fireworks"),
+            ProviderModelListing.BearerHeaders(ctx, "fireworks"),
             defaultApi: "openai-completions"),
         ApiByApi = new Dictionary<string, ProviderStreams>
         {

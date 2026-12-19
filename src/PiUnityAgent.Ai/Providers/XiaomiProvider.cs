@@ -19,7 +19,7 @@ public static class XiaomiProvider
         Models = ModelCatalog.GetChatModels("xiaomi"),
         FetchModels = ctx => ProviderModelListing.FetchOpenAiCompatibleAsync(
             ctx, "xiaomi", "/models",
-            ProviderModelListing.BearerHeaders(ProviderModelListing.ApiKeyOf(ctx), "xiaomi"),
+            ProviderModelListing.BearerHeaders(ctx, "xiaomi"),
             defaultApi: "openai-completions"),
         Api = OpenAiCompletions.Streams(),
     });

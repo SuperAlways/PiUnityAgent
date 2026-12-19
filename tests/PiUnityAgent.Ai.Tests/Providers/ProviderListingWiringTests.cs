@@ -98,4 +98,37 @@ public class ProviderListingWiringTests
                 break;
         }
     }
+
+    [Fact]
+    public async Task Anthropic_oauth_credential_reports_that_listing_requires_an_api_key()
+    {
+        var credentials = new InMemoryCredentialStore();
+        await credentials.ModifyAsync(
+            "anthropic",
+            _ => Task.FromResult<Credential?>(new OAuthCredential
+            {
+                RefreshToken = "refresh-token",
+                AccessToken = "access-token",
+                ExpiresAt = DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeMilliseconds(),
+            }));
+        var fetch = new MockFetch();
+        var models = new Models(new CreateModelsOptions { Credentials = credentials });
+        models.SetProvider(AnthropicProvider.Create(oauthFetch: fetch.Fetch));
+
+        var result = await models.RefreshAsync(new ModelsRefreshOptions
+        {
+            AllowNetwork = true,
+            Providers = new[] { "anthropic" },
+            Fetch = fetch.Fetch,
+        });
+
+        Assert.False(result.Aborted);
+        Assert.DoesNotContain("anthropic", result.Skipped);
+        var error = Assert.IsType<ModelsError>(Assert.Single(result.Errors).Value);
+        Assert.Equal(ModelsErrorCode.Auth, error.Code);
+        Assert.Contains("requires an API key", error.Message);
+        Assert.Contains("OAuth credentials are not supported", error.Message);
+        Assert.DoesNotContain("missing API key", error.Message);
+        Assert.Equal(0, fetch.CallCount);
+    }
 }

@@ -308,6 +308,61 @@ public sealed class ModelRuntimeTests
     }
 
     [Fact]
+    public async Task Custom_provider_anthropic_protocol_maps_api_and_streams_to_messages_endpoint()
+    {
+        var sse = """
+        event: message_start
+        data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-x","usage":{"input_tokens":4,"output_tokens":1}}}
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"pong"}}
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":0}
+
+        event: message_delta
+        data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
+
+        event: message_stop
+        data: {"type":"message_stop"}
+
+        """;
+        var transport = new FakeLlmTransport();
+        var response = new FakeResponse(200, sse);
+        response.Headers["content-type"] = "text/event-stream";
+        transport.Enqueue(response);
+
+        var rt = TestModelRuntime.Create(host: new TestHost(transport: transport));
+        rt.UpsertCustomProvider(new CustomProvider(
+            "acme-a", "Acme A", "https://acme.test", AuthScheme.ApiKeyHeader, "x-api-key")
+        {
+            Api = CustomProviderApis.AnthropicMessages,
+        });
+        var info = new ModelInfo(new ModelRef("acme-a", "claude-x"), "Claude X", 100000, 8192, true,
+            new[] { ThinkingLevel.Low, ThinkingLevel.Medium, ThinkingLevel.High, ThinkingLevel.XHigh, ThinkingLevel.Max },
+            true, false, null);
+        rt.UpsertCustomModel("acme-a", info);
+        await rt.SetApiKeyAsync("acme-a", "sk-ant", CancellationToken.None);
+
+        var model = rt.Models.GetModel("acme-a", "claude-x");
+        Assert.NotNull(model);
+        Assert.Equal(CustomProviderApis.AnthropicMessages, model!.Api);
+        Assert.Equal("max", model.ThinkingLevelMap![ModelThinkingLevel.Max]);
+        Assert.Equal("xhigh", model.ThinkingLevelMap[ModelThinkingLevel.XHigh]);
+
+        var final = await rt.Stream(model, Ping, new SimpleStreamOptions()).WaitForDoneAsync();
+
+        Assert.Equal("pong", string.Concat(final.Content.OfType<TextContent>().Select(t => t.Text)));
+        Assert.Equal("POST", transport.LastRequest!.Method);
+        Assert.Equal("https://acme.test/v1/messages", transport.LastRequest.Url);
+        Assert.Equal("sk-ant", transport.LastRequest.Headers["x-api-key"]);
+        Assert.Equal("2023-06-01", transport.LastRequest.Headers["anthropic-version"]);
+    }
+
+    [Fact]
     public void Custom_provider_rejects_unknown_api_and_google_non_bearer_scheme()
     {
         var rt = TestModelRuntime.Create();
@@ -500,6 +555,7 @@ public sealed class ModelRuntimeTests
         var result = await rt.RefreshModelsAsync(null, CancellationToken.None);
 
         Assert.Equal(2, result.Providers.Count);
+        Assert.Equal(new[] { "p1", "p2" }, result.Providers.Select(o => o.ProviderId));
         Assert.Contains(result.Providers, o => o.ProviderId == "p1" && o.Status == ModelRefreshStatus.Ok);
         Assert.Contains(result.Providers, o => o.ProviderId == "p2" && o.Status == ModelRefreshStatus.NoCredential);
     }

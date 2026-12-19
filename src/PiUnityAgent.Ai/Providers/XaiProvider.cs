@@ -19,7 +19,7 @@ public static class XaiProvider
         Models = ModelCatalog.GetChatModels("xai"),
         FetchModels = ctx => ProviderModelListing.FetchOpenAiCompatibleAsync(
             ctx, "xai", "/models",
-            ProviderModelListing.BearerHeaders(ProviderModelListing.ApiKeyOf(ctx), "xai"),
+            ProviderModelListing.BearerHeaders(ctx, "xai"),
             defaultApi: "openai-responses"),
         Api = OpenAiResponses.Streams(),
     });

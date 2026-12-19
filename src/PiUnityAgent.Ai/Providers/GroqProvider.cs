@@ -19,7 +19,7 @@ public static class GroqProvider
         Models = ModelCatalog.GetChatModels("groq"),
         FetchModels = ctx => ProviderModelListing.FetchOpenAiCompatibleAsync(
             ctx, "groq", "/models",
-            ProviderModelListing.BearerHeaders(ProviderModelListing.ApiKeyOf(ctx), "groq"),
+            ProviderModelListing.BearerHeaders(ctx, "groq"),
             defaultApi: "openai-completions"),
         Api = OpenAiCompletions.Streams(),
     });

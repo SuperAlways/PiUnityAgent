@@ -553,7 +553,7 @@ public enum RetryKind { ModelRequest, Compaction, BranchSummary }
 
 ### 4.6 窄接口 DTO（`37` §三 / §六；2026-12-19 增补）
 
-**出处**：`src/PiUnityAgent.Runtime/Types/ModelPortDtos.cs`。**v1.13 改动**：`ProviderInfo` 增 `SupportsModelListing`；`CustomProvider` 增 `Api` + `CustomProviderApis`；新增 `ModelRefreshStatus` / `ModelRefreshResult` / `ModelRefreshOutcome`。下面的形状与代码逐字一致：
+**出处**：`src/PiUnityAgent.Runtime/Types/ModelPortDtos.cs`。**v1.13 改动**：`ProviderInfo` 增 `SupportsModelListing`；`CustomProvider` 增 `Api` + `CustomProviderApis`；新增 `ModelRefreshStatus` / `ModelRefreshResult` / `ModelRefreshOutcome`。下面的代码摘录与源文件一致（为节省篇幅，略去 XML 文档注释 `<summary>` / `<remarks>`，且不含不在本节范围的 `LlmGatewayOptions`；完整定义见源文件）：
 
 ```csharp
 /// <summary>目录里的一个厂商条目（37 §三，4 字段 + 能力位）。</summary>

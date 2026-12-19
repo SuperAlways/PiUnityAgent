@@ -19,7 +19,7 @@ public static class GoogleProvider
         Models = ModelCatalog.GetChatModels("google"),
         FetchModels = ctx => ProviderModelListing.FetchGoogleAsync(
             ctx, "google",
-            ProviderModelListing.GoogleHeaders(ProviderModelListing.ApiKeyOf(ctx), "google")),
+            ProviderModelListing.GoogleHeaders(ctx, "google")),
         Api = GoogleGenerativeAi.Streams(),
     });
 }

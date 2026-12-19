@@ -42,7 +42,7 @@ public static class AnthropicProvider
         Models = ModelCatalog.GetChatModels("anthropic"),
         FetchModels = ctx => ProviderModelListing.FetchAnthropicAsync(
             ctx, "anthropic",
-            ProviderModelListing.AnthropicHeaders(ProviderModelListing.ApiKeyOf(ctx), "anthropic")),
+            ProviderModelListing.AnthropicHeaders(ctx, "anthropic")),
         Api = AnthropicMessages.Streams(),
     });
 

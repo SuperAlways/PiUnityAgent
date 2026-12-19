@@ -19,7 +19,7 @@ public static class DeepseekProvider
         Models = ModelCatalog.GetChatModels("deepseek"),
         FetchModels = ctx => ProviderModelListing.FetchOpenAiCompatibleAsync(
             ctx, "deepseek", "/models",
-            ProviderModelListing.BearerHeaders(ProviderModelListing.ApiKeyOf(ctx), "deepseek"),
+            ProviderModelListing.BearerHeaders(ctx, "deepseek"),
             defaultApi: "openai-completions"),
         Api = OpenAiCompletions.Streams(),
     });
