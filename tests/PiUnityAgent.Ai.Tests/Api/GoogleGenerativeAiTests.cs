@@ -1263,6 +1263,58 @@ public class GoogleGenerativeAiTests
     }
 
     [Fact]
+    public async Task StreamSimple_Normalizes_Max_And_Unknown_Thinking_Mapping()
+    {
+        var maxModel = CreateLevelModel() with
+        {
+            ThinkingLevelMap = new Dictionary<ModelThinkingLevel, string?>
+            {
+                [ModelThinkingLevel.Off] = null,
+                [ModelThinkingLevel.Minimal] = "minimal",
+                [ModelThinkingLevel.Low] = "low",
+                [ModelThinkingLevel.Medium] = "medium",
+                [ModelThinkingLevel.High] = "high",
+                [ModelThinkingLevel.XHigh] = "xhigh",
+                [ModelThinkingLevel.Max] = "max",
+            },
+        };
+        var fetch = new MockFetch();
+        fetch.EnqueueText(Sse(Chunk(finishReason: "STOP")), headers: SseHeaders());
+        _ = await CollectAsync(GoogleGenerativeAi.StreamSimple(
+            maxModel, Context(UserMsg("hi")), new SimpleStreamOptions
+            {
+                ApiKey = "k", Fetch = fetch.Fetch, Reasoning = ThinkingLevel.Max,
+            }));
+        Assert.Equal(
+            "XHIGH",
+            Body(fetch)["generationConfig"]!["thinkingConfig"]!["thinkingLevel"]!.GetValue<string>());
+
+        var unknownModel = CreateLevelModel() with
+        {
+            ThinkingLevelMap = new Dictionary<ModelThinkingLevel, string?>
+            {
+                [ModelThinkingLevel.Off] = null,
+                [ModelThinkingLevel.Minimal] = "minimal",
+                [ModelThinkingLevel.Low] = "low",
+                [ModelThinkingLevel.Medium] = "medium",
+                [ModelThinkingLevel.High] = "ultra",
+                [ModelThinkingLevel.XHigh] = null,
+                [ModelThinkingLevel.Max] = null,
+            },
+        };
+        var unknownFetch = new MockFetch();
+        unknownFetch.EnqueueText(Sse(Chunk(finishReason: "STOP")), headers: SseHeaders());
+        _ = await CollectAsync(GoogleGenerativeAi.StreamSimple(
+            unknownModel, Context(UserMsg("hi")), new SimpleStreamOptions
+            {
+                ApiKey = "k", Fetch = unknownFetch.Fetch, Reasoning = ThinkingLevel.High,
+            }));
+        Assert.Equal(
+            "HIGH",
+            Body(unknownFetch)["generationConfig"]!["thinkingConfig"]!["thinkingLevel"]!.GetValue<string>());
+    }
+
+    [Fact]
     public async Task StreamSimple_Passes_ToolChoice_And_Hooks()
     {
         var fetch = new MockFetch();

@@ -1439,21 +1439,32 @@ public static class GoogleGenerativeAi
         };
 
     /// <summary>
-    /// 解析模型档位映射为标准 Google 档位（minimal/low/medium/high/xhigh）；
-    /// 映射到其它值（含 off/max）按 pi 抛 Unsupported（终态 Error）。
+    /// 解析模型档位映射为标准 Google 档位（minimal/low/medium/high/xhigh）：不再抛 Unsupported；
+    /// <c>max</c> 归一到 <c>xhigh</c>；未知映射值按请求档位归一（<see cref="FloorGoogleLevel"/>）。
     /// </summary>
     private static string ResolveGoogleThinkingLevel(Model model, ModelThinkingLevel level)
     {
-        var mapped = model.ThinkingLevelMap is { } map && map.TryGetValue(level, out var value)
-            ? value
-            : null;
-        var resolved = mapped is not null ? mapped.ToLowerInvariant() : WireLevelName(level);
-        return resolved is "minimal" or "low" or "medium" or "high" or "xhigh"
-            ? resolved
-            : throw new InvalidOperationException(
-                $"Unsupported Google thinking level mapping for {model.Provider}/{model.Id}: "
-                + $"{WireLevelName(level)} -> {mapped ?? "null"}");
+        var mapped = model.ThinkingLevelMap is { } map && map.TryGetValue(level, out var value) ? value : null;
+        var resolved = (mapped ?? WireLevelName(level)).ToLowerInvariant();
+        return resolved switch
+        {
+            "minimal" or "low" or "medium" or "high" or "xhigh" => resolved,
+            "max" => "xhigh",
+            _ => FloorGoogleLevel(level),
+        };
     }
+
+    /// <summary>未知映射值兜底：忽略映射，按请求档位归一到 Google 支持的档位。</summary>
+    private static string FloorGoogleLevel(ModelThinkingLevel level)
+        => level switch
+        {
+            ModelThinkingLevel.Minimal => "minimal",
+            ModelThinkingLevel.Low => "low",
+            ModelThinkingLevel.Medium => "medium",
+            ModelThinkingLevel.High => "high",
+            ModelThinkingLevel.Off => "minimal",
+            _ => "xhigh",
+        };
 
     /// <summary>pi 档位 → Google 离散档位；xhigh 是 Google 的新档位，max 仍无 wire 值。</summary>
     private static ThinkingLevel ParseGoogleLevel(string level)
@@ -1467,7 +1478,7 @@ public static class GoogleGenerativeAi
             _ => throw new InvalidOperationException($"unknown level: {level}"),
         };
 
-    /// <summary>pi 档位 → Google wire 档位（大写）；max 无 Google wire 值，按 Unsupported 终态。</summary>
+    /// <summary>pi 档位 → Google wire 档位（大写）；max 兜底为 XHIGH（与 max→xhigh 归一一致），其余未知值仍抛。</summary>
     private static string ToGoogleSdkThinkingLevel(ThinkingLevel level)
         => level switch
         {
@@ -1476,6 +1487,7 @@ public static class GoogleGenerativeAi
             ThinkingLevel.Medium => "MEDIUM",
             ThinkingLevel.High => "HIGH",
             ThinkingLevel.XHigh => "XHIGH",
+            ThinkingLevel.Max => "XHIGH",
             _ => throw new InvalidOperationException($"Unsupported Google thinking level: {level}"),
         };
 
