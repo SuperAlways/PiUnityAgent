@@ -17,6 +17,10 @@ public static class OpenAiProvider
             ApiKey = AuthHelpers.EnvApiKeyAuth("OpenAI API key", new[] { "OPENAI_API_KEY" }),
         },
         Models = ModelCatalog.GetChatModels("openai"),
+        FetchModels = ctx => ProviderModelListing.FetchOpenAiCompatibleAsync(
+            ctx, "openai", "/models",
+            ProviderModelListing.BearerHeaders(ProviderModelListing.ApiKeyOf(ctx), "openai"),
+            defaultApi: "openai-responses"),
         Api = OpenAiResponses.Streams(),
     });
 }

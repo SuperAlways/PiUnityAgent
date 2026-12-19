@@ -36,6 +36,10 @@ public static class OpenRouterProvider
                     loginLabel: "Sign in with OpenRouter"),
         },
         Models = ModelCatalog.GetChatModels("openrouter"),
+        FetchModels = ctx => ProviderModelListing.FetchOpenRouterAsync(
+            ctx, "openrouter",
+            ProviderModelListing.OptionalBearerHeaders(ProviderModelListing.ApiKeyOf(ctx))),
+        AllowAnonymousRefresh = true,
         ApiByApi = new Dictionary<string, ProviderStreams>
         {
             ["anthropic-messages"] = AnthropicMessages.Streams(),

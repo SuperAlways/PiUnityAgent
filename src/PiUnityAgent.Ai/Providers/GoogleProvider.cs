@@ -17,6 +17,9 @@ public static class GoogleProvider
             ApiKey = AuthHelpers.EnvApiKeyAuth("Gemini API key", new[] { "GEMINI_API_KEY" }),
         },
         Models = ModelCatalog.GetChatModels("google"),
+        FetchModels = ctx => ProviderModelListing.FetchGoogleAsync(
+            ctx, "google",
+            ProviderModelListing.GoogleHeaders(ProviderModelListing.ApiKeyOf(ctx), "google")),
         Api = GoogleGenerativeAi.Streams(),
     });
 }

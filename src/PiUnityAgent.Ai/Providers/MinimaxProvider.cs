@@ -17,6 +17,9 @@ public static class MinimaxProvider
             ApiKey = AuthHelpers.EnvApiKeyAuth("MiniMax API key", new[] { "MINIMAX_API_KEY" }),
         },
         Models = ModelCatalog.GetChatModels("minimax"),
+        FetchModels = ctx => ProviderModelListing.FetchAnthropicAsync(
+            ctx, "minimax",
+            ProviderModelListing.AnthropicHeaders(ProviderModelListing.ApiKeyOf(ctx), "minimax")),
         Api = AnthropicMessages.Streams(),
     });
 
@@ -30,6 +33,9 @@ public static class MinimaxProvider
             ApiKey = AuthHelpers.EnvApiKeyAuth("MiniMax CN API key", new[] { "MINIMAX_CN_API_KEY" }),
         },
         Models = ModelCatalog.GetChatModels("minimax-cn"),
+        FetchModels = ctx => ProviderModelListing.FetchAnthropicAsync(
+            ctx, "minimax-cn",
+            ProviderModelListing.AnthropicHeaders(ProviderModelListing.ApiKeyOf(ctx), "minimax-cn")),
         Api = AnthropicMessages.Streams(),
     });
 }

@@ -40,6 +40,9 @@ public static class AnthropicProvider
                     isSubscription: true),
         },
         Models = ModelCatalog.GetChatModels("anthropic"),
+        FetchModels = ctx => ProviderModelListing.FetchAnthropicAsync(
+            ctx, "anthropic",
+            ProviderModelListing.AnthropicHeaders(ProviderModelListing.ApiKeyOf(ctx), "anthropic")),
         Api = AnthropicMessages.Streams(),
     });
 

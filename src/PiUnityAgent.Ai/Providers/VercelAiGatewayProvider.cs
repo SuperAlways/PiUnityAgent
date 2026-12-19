@@ -20,6 +20,10 @@ public static class VercelAiGatewayProvider
             ApiKey = AuthHelpers.EnvApiKeyAuth("Vercel AI Gateway API key", new[] { "AI_GATEWAY_API_KEY" }),
         },
         Models = ModelCatalog.GetChatModels("vercel-ai-gateway"),
+        FetchModels = ctx => ProviderModelListing.FetchVercelAsync(
+            ctx, "vercel-ai-gateway",
+            ProviderModelListing.OptionalBearerHeaders(ProviderModelListing.ApiKeyOf(ctx))),
+        AllowAnonymousRefresh = true,
         Api = AnthropicMessages.Streams(),
     });
 }

@@ -17,6 +17,10 @@ public static class DeepseekProvider
             ApiKey = AuthHelpers.EnvApiKeyAuth("DeepSeek API key", new[] { "DEEPSEEK_API_KEY" }),
         },
         Models = ModelCatalog.GetChatModels("deepseek"),
+        FetchModels = ctx => ProviderModelListing.FetchOpenAiCompatibleAsync(
+            ctx, "deepseek", "/models",
+            ProviderModelListing.BearerHeaders(ProviderModelListing.ApiKeyOf(ctx), "deepseek"),
+            defaultApi: "openai-completions"),
         Api = OpenAiCompletions.Streams(),
     });
 }

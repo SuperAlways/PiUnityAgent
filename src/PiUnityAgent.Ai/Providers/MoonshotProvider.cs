@@ -17,6 +17,10 @@ public static class MoonshotProvider
             ApiKey = AuthHelpers.EnvApiKeyAuth("Moonshot AI API key", new[] { "MOONSHOT_API_KEY" }),
         },
         Models = ModelCatalog.GetChatModels("moonshotai"),
+        FetchModels = ctx => ProviderModelListing.FetchOpenAiCompatibleAsync(
+            ctx, "moonshotai", "/models",
+            ProviderModelListing.BearerHeaders(ProviderModelListing.ApiKeyOf(ctx), "moonshotai"),
+            defaultApi: "openai-completions"),
         Api = OpenAiCompletions.Streams(),
     });
 
@@ -30,6 +34,10 @@ public static class MoonshotProvider
             ApiKey = AuthHelpers.EnvApiKeyAuth("Moonshot AI API key", new[] { "MOONSHOT_API_KEY" }),
         },
         Models = ModelCatalog.GetChatModels("moonshotai-cn"),
+        FetchModels = ctx => ProviderModelListing.FetchOpenAiCompatibleAsync(
+            ctx, "moonshotai-cn", "/models",
+            ProviderModelListing.BearerHeaders(ProviderModelListing.ApiKeyOf(ctx), "moonshotai-cn"),
+            defaultApi: "openai-completions"),
         Api = OpenAiCompletions.Streams(),
     });
 }

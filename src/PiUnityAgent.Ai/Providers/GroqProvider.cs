@@ -17,6 +17,10 @@ public static class GroqProvider
             ApiKey = AuthHelpers.EnvApiKeyAuth("Groq API key", new[] { "GROQ_API_KEY" }),
         },
         Models = ModelCatalog.GetChatModels("groq"),
+        FetchModels = ctx => ProviderModelListing.FetchOpenAiCompatibleAsync(
+            ctx, "groq", "/models",
+            ProviderModelListing.BearerHeaders(ProviderModelListing.ApiKeyOf(ctx), "groq"),
+            defaultApi: "openai-completions"),
         Api = OpenAiCompletions.Streams(),
     });
 }

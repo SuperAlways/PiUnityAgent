@@ -21,6 +21,10 @@ public static class FireworksProvider
             ApiKey = AuthHelpers.EnvApiKeyAuth("Fireworks API key", new[] { "FIREWORKS_API_KEY" }),
         },
         Models = ModelCatalog.GetChatModels("fireworks"),
+        FetchModels = ctx => ProviderModelListing.FetchOpenAiCompatibleAsync(
+            ctx, "fireworks", "/v1/models",
+            ProviderModelListing.BearerHeaders(ProviderModelListing.ApiKeyOf(ctx), "fireworks"),
+            defaultApi: "openai-completions"),
         ApiByApi = new Dictionary<string, ProviderStreams>
         {
             ["anthropic-messages"] = AnthropicMessages.Streams(),

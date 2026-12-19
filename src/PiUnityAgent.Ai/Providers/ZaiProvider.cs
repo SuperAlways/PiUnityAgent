@@ -17,6 +17,10 @@ public static class ZaiProvider
             ApiKey = AuthHelpers.EnvApiKeyAuth("Z.AI API key", new[] { "ZAI_API_KEY" }),
         },
         Models = ModelCatalog.GetChatModels("zai"),
+        FetchModels = ctx => ProviderModelListing.FetchOpenAiCompatibleAsync(
+            ctx, "zai", "/models",
+            ProviderModelListing.BearerHeaders(ProviderModelListing.ApiKeyOf(ctx), "zai"),
+            defaultApi: "openai-completions"),
         Api = OpenAiCompletions.Streams(),
     });
 
@@ -30,6 +34,10 @@ public static class ZaiProvider
             ApiKey = AuthHelpers.EnvApiKeyAuth("Z.AI Coding CN API key", new[] { "ZAI_CODING_CN_API_KEY" }),
         },
         Models = ModelCatalog.GetChatModels("zai-coding-cn"),
+        FetchModels = ctx => ProviderModelListing.FetchOpenAiCompatibleAsync(
+            ctx, "zai-coding-cn", "/models",
+            ProviderModelListing.BearerHeaders(ProviderModelListing.ApiKeyOf(ctx), "zai-coding-cn"),
+            defaultApi: "openai-completions"),
         Api = OpenAiCompletions.Streams(),
     });
 }

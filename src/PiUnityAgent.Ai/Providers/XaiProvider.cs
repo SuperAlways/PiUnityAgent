@@ -17,6 +17,10 @@ public static class XaiProvider
             ApiKey = AuthHelpers.EnvApiKeyAuth("xAI API key", new[] { "XAI_API_KEY" }),
         },
         Models = ModelCatalog.GetChatModels("xai"),
+        FetchModels = ctx => ProviderModelListing.FetchOpenAiCompatibleAsync(
+            ctx, "xai", "/models",
+            ProviderModelListing.BearerHeaders(ProviderModelListing.ApiKeyOf(ctx), "xai"),
+            defaultApi: "openai-responses"),
         Api = OpenAiResponses.Streams(),
     });
 }

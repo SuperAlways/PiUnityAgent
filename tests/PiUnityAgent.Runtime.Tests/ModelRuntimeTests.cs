@@ -186,6 +186,20 @@ public sealed class ModelRuntimeTests
     }
 
     [Fact]
+    public void Built_in_providers_report_model_listing_support()
+    {
+        var rt = TestModelRuntime.Create(registerBuiltIns: true);
+        var expected = new HashSet<string>
+        {
+            "openai", "anthropic", "deepseek", "google", "groq", "fireworks", "minimax", "moonshotai",
+            "openrouter", "qwen-token-plan", "vercel-ai-gateway", "xai", "xiaomi", "zai",
+        };
+        var listing = rt.Providers.Where(p => !p.IsCustom && p.SupportsModelListing)
+            .Select(p => p.Name).ToHashSet();
+        Assert.Empty(expected.Except(listing));
+    }
+
+    [Fact]
     public async Task GetModels_does_not_filter_credentials_but_GetAvailable_does()
     {
         var rt = TestModelRuntime.Create(registerBuiltIns: true);
