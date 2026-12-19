@@ -1,6 +1,6 @@
 # 24-b · DTO 汇总：被 55 行签名引用的全部类型（2026-12-13）
 
-> **状态**：**v1.12（2026-12-17，P6 收口）**。**v1.12 改动**：§4.3 新增 **`CommandContext`**（`string SessionKey`）/ **`CommandRunResult`**（`string Output` / `bool IsError = false`）；§4.4 补 **`ICommandRunner`**（1 成员 `RunAsync`——**mod 实现面 8 → 9**）与 **两个宿主可选接口**（`IWorkspaceRootSource` 1 属性 `string? WorkspaceRoot` / `ISecretProtector` 2 成员 `Protect` / `Unprotect`；不是 mod 实现面、不挂 `IPiUnityHost`）；`AgentSessionOptions` **11 → 12**（+ `CommandRunner`，字段账写在 `18` §二）；§七 计数行同步（mod 实现面 9 / 宿主可选接口 5 / `AgentSessionOptions` 12）。**v1.11 改动**：§4.4 补 **`IMainThreadTool`**（空标记接口，0 成员——**mod 实现面 7 → 8**；`ITool` 8 成员 / `ToolInfo` 11 字段 / `IToolContext` 8 成员一字不动）+ **三个宿主可选接口注记**（`IFramePump` 1 成员 / `IFramePumpHost` 2 成员 / `IWorldGenerationSource` 1 属性——不是 mod 实现面、不挂在 `IPiUnityHost` 上，四子接口仍 8/1/3/1）；§4.3 `ToolInfo.RunsOnMainThread` 生产口径改 `tool is IMainThreadTool`；`VirtualModelDefinition.Route` 已由 `VirtualModelRouter.RouteAsync` 调用（P5.9 虚拟路由）；§五 / §七 计数行同步（不新增对外成员 / 事件 / entry 种类）。**v1.10 改动**：三处已批准的公共形状补字段 + 一处挂账关账——§3.4 `AgentStatus` 第 **33** 存值 `CacheWarmingStatus? CacheWarming`（`null` = Off / 未启用；形状锁 `A1` / `A2` 33 字段 + `A4` 可空性）；§4.1 `CustomMessageEntry` 第 6 字段 `bool? ExcludeFromContext`（`true` → 投影跳过；形状锁 `G1`）；§五 `Diagnostics` 从挂账改为 **8 字段**（`TODO` #36 关；形状锁 `D1` 改写）；§4.3 `RetryPolicy.RetryOn` 防御性复制（`init` 复制进数组、`null` → 空集，形状不变）。**不新增对外成员 / 事件 / entry 种类**。**v1.9（2026-12-16，P5.7 收口）**。**v1.9 改动**：**不 reshape**；§4.3 补 P5.7 口径旁注——`ExtensionInfo` 字段口径 = 类型名 / 程序集版本 / `RegisterTool` 调用次数（`19` B.6.7、`35` §7.10），`CommandInfo.IsExpand` 命令 `false` / 模板 `true`，`ResourceCatalog.Prompts` 仍 `ResourceItem`（`TODO` #51 关账）。**v1.8（2026-12-15，P5.6 收口）**。**v1.8 改动**：§二 地雷 4 与 §五 的 `ContextPreview` 从「挂账（`TODO` #39）」改为 **4 字段定义**（`TODO` #39 关，**D-306**）——`(string SystemPrompt, IReadOnlyList<Message> Messages, IReadOnlyList<ToolInfo> Tools, IReadOnlyList<SectionUsage> Sections)`；`Messages` 不含 system（`[SystemMessage(SystemPrompt), ..Messages]` 才是请求 messages，工具声明 `SystemMessage{ToolsAdded}` 除外）；形状锁 `ContractShapeDebtTests.D1_ContextPreview_has_exactly_four_fields_and_Diagnostics_stays_empty`。**v1.7（2026-12-14，P5.3 Task 1）**。**v1.7 改动**：补两个漏抄的可观测载体（**D-285**）——§3.4 的 `AgentStatus` 加第 **32** 个存值 `DroppedEventCount`（`int`，`21` §7.3）；§4.3 的 `HealthIssue` 加第 **7** 个值 `EventBacklog`（**追加在末尾**，不插中间——枚举值与本文书写顺序绑定）。`21` §7.3 早就要求「丢事件必须可观测」，P5.0 按本文冻结时漏了这两个载体。
+> **状态**：**v1.13（2026-12-19，模型协议透传与动态模型目录）**。**v1.13 改动**：§4.6 新增窄接口 DTO 形状（与 `src/PiUnityAgent.Runtime/Types/ModelPortDtos.cs` 逐字一致）——`ProviderInfo` 增 `SupportsModelListing`（`init`，默认 `false`）；`CustomProvider` 增 `Api`（`init`，默认 `openai-completions`）+ `CustomProviderApis`（三协议常量与 `IsSupported`）；`ModelRefreshStatus` / `ModelRefreshResult` / `ModelRefreshOutcome`（`IModelCatalogAdmin.RefreshModelsAsync` 返回 `Task<ModelRefreshResult>`，成员数仍 4；`Models` 只含本次拉取的 chat 模型）；§4.3 表后加指针；§七 计数说明（55 成员 / 24 事件 / 11 entry / mod 实现面 9 不变）。**v1.12（2026-12-17，P6 收口）**。**v1.12 改动**：§4.3 新增 **`CommandContext`**（`string SessionKey`）/ **`CommandRunResult`**（`string Output` / `bool IsError = false`）；§4.4 补 **`ICommandRunner`**（1 成员 `RunAsync`——**mod 实现面 8 → 9**）与 **两个宿主可选接口**（`IWorkspaceRootSource` 1 属性 `string? WorkspaceRoot` / `ISecretProtector` 2 成员 `Protect` / `Unprotect`；不是 mod 实现面、不挂 `IPiUnityHost`）；`AgentSessionOptions` **11 → 12**（+ `CommandRunner`，字段账写在 `18` §二）；§七 计数行同步（mod 实现面 9 / 宿主可选接口 5 / `AgentSessionOptions` 12）。**v1.11 改动**：§4.4 补 **`IMainThreadTool`**（空标记接口，0 成员——**mod 实现面 7 → 8**；`ITool` 8 成员 / `ToolInfo` 11 字段 / `IToolContext` 8 成员一字不动）+ **三个宿主可选接口注记**（`IFramePump` 1 成员 / `IFramePumpHost` 2 成员 / `IWorldGenerationSource` 1 属性——不是 mod 实现面、不挂在 `IPiUnityHost` 上，四子接口仍 8/1/3/1）；§4.3 `ToolInfo.RunsOnMainThread` 生产口径改 `tool is IMainThreadTool`；`VirtualModelDefinition.Route` 已由 `VirtualModelRouter.RouteAsync` 调用（P5.9 虚拟路由）；§五 / §七 计数行同步（不新增对外成员 / 事件 / entry 种类）。**v1.10 改动**：三处已批准的公共形状补字段 + 一处挂账关账——§3.4 `AgentStatus` 第 **33** 存值 `CacheWarmingStatus? CacheWarming`（`null` = Off / 未启用；形状锁 `A1` / `A2` 33 字段 + `A4` 可空性）；§4.1 `CustomMessageEntry` 第 6 字段 `bool? ExcludeFromContext`（`true` → 投影跳过；形状锁 `G1`）；§五 `Diagnostics` 从挂账改为 **8 字段**（`TODO` #36 关；形状锁 `D1` 改写）；§4.3 `RetryPolicy.RetryOn` 防御性复制（`init` 复制进数组、`null` → 空集，形状不变）。**不新增对外成员 / 事件 / entry 种类**。**v1.9（2026-12-16，P5.7 收口）**。**v1.9 改动**：**不 reshape**；§4.3 补 P5.7 口径旁注——`ExtensionInfo` 字段口径 = 类型名 / 程序集版本 / `RegisterTool` 调用次数（`19` B.6.7、`35` §7.10），`CommandInfo.IsExpand` 命令 `false` / 模板 `true`，`ResourceCatalog.Prompts` 仍 `ResourceItem`（`TODO` #51 关账）。**v1.8（2026-12-15，P5.6 收口）**。**v1.8 改动**：§二 地雷 4 与 §五 的 `ContextPreview` 从「挂账（`TODO` #39）」改为 **4 字段定义**（`TODO` #39 关，**D-306**）——`(string SystemPrompt, IReadOnlyList<Message> Messages, IReadOnlyList<ToolInfo> Tools, IReadOnlyList<SectionUsage> Sections)`；`Messages` 不含 system（`[SystemMessage(SystemPrompt), ..Messages]` 才是请求 messages，工具声明 `SystemMessage{ToolsAdded}` 除外）；形状锁 `ContractShapeDebtTests.D1_ContextPreview_has_exactly_four_fields_and_Diagnostics_stays_empty`。**v1.7（2026-12-14，P5.3 Task 1）**。**v1.7 改动**：补两个漏抄的可观测载体（**D-285**）——§3.4 的 `AgentStatus` 加第 **32** 个存值 `DroppedEventCount`（`int`，`21` §7.3）；§4.3 的 `HealthIssue` 加第 **7** 个值 `EventBacklog`（**追加在末尾**，不插中间——枚举值与本文书写顺序绑定）。`21` §7.3 早就要求「丢事件必须可观测」，P5.0 按本文冻结时漏了这两个载体。
 > **v1.6（2026-12-14，P5.2 开工前）**。**v1.6 改动**：§4.1 的 `SessionInfoEntry` 把「`ParentId` 可空**恒 null**」改成「可空，**实现写当前 leaf**」，`Path` 与投影都按 `EntryKind.SessionInfo` 跳过（**D-282**）——恒 null 会让它是末条时 `leafId` 落在它身上、`Path` 只剩自己，**改名后重开游戏历史全丢**。另：§三 的 `TODO` #40 行同步。
 > **v1.5（2026-12-13，P5.1 开工前）**。**v1.5 改动**：§4.4 的标题与正文按 **D-280** 拆开——"8 个实现面类型 = 6 接口 + 2 record"，"mod 实现面 = 7 个"。原写"这 8 个是 mod 实现的"把 record 也算成了实现面。**v1.4（2026-12-13，P5.0 收口）**。**v1.4 改动**：§4.1 的 `SessionInfoEntry` 裁决按 **D-268⑦** 回改——原写"state-only 不带 `ParentId`"（D-241），现为"继承 `SessionEntry` + `ParentId` 可空恒 null + 投影按 `EntryKind` 跳过"，`TODO` #40 关账；§三 的"净变化 27→29"补时代注（D-267① 后是 31）。原状态行：**v1.3（2026-12-13，A6 收口；v1.2 补 `ResourceErrorCount`=int 与 `ToolInfo`=11 字段；v1.3 改 `ITool`=8 成员并澄清"8 个实现面"）**。本文是 `24` 的第二次交付——`24-a`（骨架表：名字 / 签名 / 面 / 层 / 形态 / 委托目标）+ **本文 `24-b`**（被签名引用的类型的形状）。
 > **性质**：**冻结**。P5 实现期照抄本文；本文写错的字段就是代码里写错的字段。
@@ -516,6 +516,8 @@ public enum RetryKind { ModelRequest, Compaction, BranchSummary }
 | `QueuedTrigger` | `IAgentTrigger Trigger` / `QueueSlot Slot` / `long EnqueuedAtUtcTicks` | `23` L754 |
 | `ContextEditReplacement` | `required JsonNode Content` | 源码 |
 
+> **v1.13 指针（2026-12-19）**：窄接口 DTO（`ProviderInfo` / `CustomProvider` / `CustomProviderApis` / `ModelRefreshStatus` / `ModelRefreshResult` / `ModelRefreshOutcome`）的完整形状见 **§4.6**。
+
 > **P5.7 口径旁注（2026-12-16，不 reshape）**：`ExtensionInfo` 字段口径 = `Name` = 扩展类型名 / `Version` = 程序集版本 / `ToolCount` = 成功 `RegisterTool` 调用次数（`19` B.6.7、`35` §7.10）；`CommandInfo.IsExpand`：`RegisterCommand` 的 `false`、`RegisterPromptTemplate` 的 `true`；`ResourceCatalog.Prompts` **仍 `ResourceItem`**（`SourcePath = IPromptTemplate.SourceId`、`ModelVisible = true`），不改成带正文的 `PromptTemplate`（`TODO` #51 以此关账）。
 
 **`HealthIssue` 的七个值**（`19` B.6.10 的六个 + `21` §7.3 的第七个，**书写顺序即枚举值**）：`None` / `NoHeartbeat` / `MainThreadBlocked` / `RepeatedFailure` / `UnresolvedQuarantine` / `CrashDetected` / `EventBacklog`。**`EventBacklog` 只能追加在末尾**——插中间会改掉已有成员的枚举值（**D-285**，`ContractShapeTests.cs` 旁的 `EventDispatchTests.HealthIssue_has_EventBacklog_as_its_last_value` 钉住这一条）。
@@ -548,6 +550,79 @@ public enum RetryKind { ModelRequest, Compaction, BranchSummary }
 `IExactToolRepeatPolicy`（3 成员）/ `ModelContextSnapshot`（5 字段）/ `IArtifactStore`（3 成员）/ `ArtifactMeta`（5 字段）/ `ToolFailureCode`（3 个取值）。
 
 **形状都在 `36` 里**，本文只登记位置。
+
+### 4.6 窄接口 DTO（`37` §三 / §六；2026-12-19 增补）
+
+**出处**：`src/PiUnityAgent.Runtime/Types/ModelPortDtos.cs`。**v1.13 改动**：`ProviderInfo` 增 `SupportsModelListing`；`CustomProvider` 增 `Api` + `CustomProviderApis`；新增 `ModelRefreshStatus` / `ModelRefreshResult` / `ModelRefreshOutcome`。下面的形状与代码逐字一致：
+
+```csharp
+/// <summary>目录里的一个厂商条目（37 §三，4 字段 + 能力位）。</summary>
+public sealed record ProviderInfo(
+    string Name,
+    string DisplayName,
+    string? DefaultBaseUrl,
+    bool IsCustom)
+{
+    /// <summary>该厂商是否支持联网拉取模型列表（实现 <c>IRefreshableProvider</c>）。</summary>
+    public bool SupportsModelListing { get; init; }
+}
+
+public sealed record CustomProvider(
+    string Name,
+    string DisplayName,
+    string BaseUrl,
+    AuthScheme Scheme,
+    string? ApiKeyHeaderName)
+{
+    /// <summary>消息格式 / 协议；默认 openai-completions。取值见 <see cref="CustomProviderApis"/>。</summary>
+    public string Api { get; init; } = CustomProviderApis.OpenAiCompletions;
+}
+
+/// <summary>自定义 provider 支持的消息格式 / 协议取值（<see cref="CustomProvider.Api"/>）。</summary>
+public static class CustomProviderApis
+{
+    /// <summary>OpenAI Chat Completions 兼容（默认）。</summary>
+    public const string OpenAiCompletions = "openai-completions";
+
+    /// <summary>Anthropic Messages。</summary>
+    public const string AnthropicMessages = "anthropic-messages";
+
+    /// <summary>Google Generative AI（Gemini）。</summary>
+    public const string GoogleGenerativeAi = "google-generative-ai";
+
+    /// <summary><paramref name="api"/> 是否三种受支持协议之一。</summary>
+    public static bool IsSupported(string? api)
+        => api is OpenAiCompletions or AnthropicMessages or GoogleGenerativeAi;
+}
+
+/// <summary>单个厂商的模型列表刷新状态（IModelCatalogAdmin.RefreshModelsAsync 的 outcome）。</summary>
+public enum ModelRefreshStatus
+{
+    Ok,
+    NoCredential,   // 未配置凭据且不支持匿名刷新
+    Unsupported,    // provider 不存在，或不支持模型列表
+    Failed,         // 网络 / HTTP 非 2xx / 解析 / 鉴权等失败
+}
+
+public sealed record ModelRefreshResult(IReadOnlyList<ModelRefreshOutcome> Providers);
+
+public sealed record ModelRefreshOutcome(
+    string ProviderId,
+    ModelRefreshStatus Status,
+    IReadOnlyList<ModelInfo> Models,
+    string? Error);
+```
+
+| 类型 | 字段 / 值 | 默认 / 备注 |
+|---|---|---|
+| `ProviderInfo` | `Name` / `DisplayName` / `DefaultBaseUrl` / `IsCustom` + `SupportsModelListing`（`init`） | `SupportsModelListing` 默认 `false`；14 家内置 provider 为 `true`（`provider is IRefreshableProvider`），自定义条目为 `false` |
+| `CustomProvider` | `Name` / `DisplayName` / `BaseUrl` / `Scheme` / `ApiKeyHeaderName` + `Api`（`init`） | `Api` 默认 `CustomProviderApis.OpenAiCompletions`（`"openai-completions"`）；旧 5 参构造源码兼容 |
+| `CustomProviderApis` | `OpenAiCompletions` / `AnthropicMessages` / `GoogleGenerativeAi` / `IsSupported(string? api)` | 取值：`openai-completions` / `anthropic-messages` / `google-generative-ai`；`ModelRuntime.UpsertCustomProvider` 对非法 `Api` 或「`google-generative-ai` + `Scheme != AuthScheme.Bearer`」抛 `ArgumentException` |
+| `ModelRefreshStatus` | `Ok` / `NoCredential` / `Unsupported` / `Failed` | 枚举顺序即所列 |
+| `ModelRefreshResult` | `IReadOnlyList<ModelRefreshOutcome> Providers` | `IModelCatalogAdmin.RefreshModelsAsync` 的返回类型（成员数仍 4） |
+| `ModelRefreshOutcome` | `ProviderId` / `Status` / `Models` / `Error` | `Models` 只含本次拉取的 chat 模型（不含静态目录；非 `Ok` 时为空）；`Failed` 时 `Error` = 异常消息 |
+
+**`RefreshModelsAsync` 口径**（`37` §六）：失败进 outcome（不抛）、取消抛 `OperationCanceledException`；未知 provider → `Unsupported` + `Unknown provider: <id>`；非 `IRefreshableProvider` → `Unsupported` + `Provider "<id>" does not support model listing.`；无凭据且不支持匿名刷新 → `NoCredential` + `No credential configured for provider "<id>".`。
 
 ---
 
@@ -595,6 +670,8 @@ public enum RetryKind { ModelRequest, Compaction, BranchSummary }
 | **零形状类型** | 3 → **8 个**，其中 **5 个本文定了**（`ModelRef` + 4 个拦截点），**3 个挂账/转出**；另补 **5 个只给取值没给类型的枚举**（§4.2.1）。（**v1.8 注**：`ContextPreview` 已由 P5.6 定稿 4 字段（D-306），`SessionKey` 已判为 `string`（D-256）；只剩 `Diagnostics` 仍挂 `TODO` #36）。（**v1.10 注**：`Diagnostics` 已由 P5.8 定稿 8 字段，**`TODO` #36 关**；零形状类型清零） |
 
 **新增决策 D-234 ~ D-241**（8 条）；**新增 `TODO` #39 ~ #43**（5 条）。
+
+> **v1.13 注（2026-12-19，模型协议透传与动态模型目录）**：§4.6 增补窄接口 DTO——`CustomProvider.Api` / `CustomProviderApis`、`ProviderInfo.SupportsModelListing`、`ModelRefreshResult` / `ModelRefreshOutcome` / `ModelRefreshStatus`（D-412 ~ D-415）。**55 个对外成员 / 24 种事件 / 11 种 entry / mod 实现面 9 / 四个窄接口 13 成员全部不变**。
 
 ---
 
