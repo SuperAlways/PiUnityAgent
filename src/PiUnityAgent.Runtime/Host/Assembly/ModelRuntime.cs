@@ -351,6 +351,9 @@ internal sealed class ModelRuntime : IModelPort, IVirtualModelPort, IModelCatalo
                         MaxTokens = 1,
                         CancellationToken = ct,
                         Fetch = _host.Transport.SendAsync,
+                        // 探测也是一次独立会话：带上一次性 SessionId，OpenCode 系接口才会附带 x-opencode-session
+                        // （否则 TestAsync 在 opencode.ai 主机上会被 400 MissingSessionID 拒绝；真实聊天由 AgentLoop 传入会话 id）。
+                        SessionId = "probe-" + Guid.NewGuid().ToString("N"),
                     }).ConfigureAwait(false);
 
                 var ok = assistant.StopReason != StopReason.Error;
