@@ -9,6 +9,9 @@ namespace PiUnityAgent.Ai.Providers;
 /// <summary>动态目录刷新；不用默认接口方法。</summary>
 public interface IRefreshableProvider
 {
+    /// <summary>无凭据时是否仍可联网刷新（公开模型列表的厂商）。</summary>
+    bool AllowsAnonymousRefresh { get; }
+
     Task RefreshModelsAsync(RefreshModelsContext context);
 }
 

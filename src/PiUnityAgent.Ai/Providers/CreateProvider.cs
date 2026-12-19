@@ -17,6 +17,7 @@ public sealed record CreateProviderOptions
     public required IReadOnlyList<ProviderModel> Models { get; init; }
 
     public Func<RefreshModelsContext, Task<IReadOnlyList<ProviderModel>>>? FetchModels { get; init; }
+    public bool AllowAnonymousRefresh { get; init; }
     public Func<IReadOnlyList<Model>, Credential?, IReadOnlyList<Model>>? FilterModels { get; init; }
     public Func<IReadOnlyList<ProviderModel>, Credential?, IReadOnlyList<ProviderModel>>? FilterAllModels { get; init; }
 

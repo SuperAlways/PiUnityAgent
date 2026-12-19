@@ -73,7 +73,8 @@ public class S4RefreshTests
         string id,
         Func<RefreshModelsContext, Task<IReadOnlyList<ProviderModel>>>? fetchModels = null,
         IReadOnlyList<ProviderModel>? models = null,
-        ProviderAuth? auth = null)
+        ProviderAuth? auth = null,
+        bool allowAnonymous = false)
         => new()
         {
             Id = id,
@@ -81,6 +82,7 @@ public class S4RefreshTests
             Models = models ?? new ProviderModel[] { Chat("static", id) },
             Api = Streams(),
             FetchModels = fetchModels,
+            AllowAnonymousRefresh = allowAnonymous,
         };
 
     private static IReadOnlyList<ProviderModel> NoModels() => Array.Empty<ProviderModel>();
@@ -115,6 +117,18 @@ public class S4RefreshTests
         var provider = ProviderFactory.Create(Options("p1"));
 
         Assert.IsNotAssignableFrom<IRefreshableProvider>(provider);
+    }
+
+    [Fact]
+    public void Factory_Reports_AllowsAnonymousRefresh()
+    {
+        var plain = Assert.IsAssignableFrom<IRefreshableProvider>(
+            ProviderFactory.Create(Options("p1", fetchModels: _ => Task.FromResult(NoModels()))));
+        Assert.False(plain.AllowsAnonymousRefresh);
+
+        var anonymous = Assert.IsAssignableFrom<IRefreshableProvider>(
+            ProviderFactory.Create(Options("p2", fetchModels: _ => Task.FromResult(NoModels()), allowAnonymous: true)));
+        Assert.True(anonymous.AllowsAnonymousRefresh);
     }
 
     [Fact]
@@ -389,6 +403,7 @@ public class S4RefreshTests
         public IAssistantMessageEventStream StreamSimple(Model model, TranscriptContext context, SimpleStreamOptions? options)
             => inner.StreamSimple(model, context, options);
 
+        public bool AllowsAnonymousRefresh => false;
         public Task RefreshModelsAsync(RefreshModelsContext context) => refresh(context);
     }
 }

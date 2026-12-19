@@ -176,6 +176,8 @@ public static class ProviderFactory
 
         public override IReadOnlyList<ProviderModel> GetAllModels() => Overlay();
 
+        public bool AllowsAnonymousRefresh => _options.AllowAnonymousRefresh;
+
         public async Task RefreshModelsAsync(RefreshModelsContext context)
         {
             // a. 恢复存储的动态目录：只取本 provider 的条目（pi models.ts:1132-1135）。
