@@ -296,4 +296,79 @@ public class ProviderModelListingTests
         Assert.Equal("https://ai-gateway.vercel.sh/v1/models", fetch.Requests[0].Url);
         Assert.False(fetch.Requests[0].Headers.ContainsKey("authorization"));
     }
+
+    [Fact]
+    public async Task FetchOpenRouter_clamps_negative_and_overflow_pricing_to_zero()
+    {
+        var fetch = new MockFetch();
+        fetch.EnqueueText("""
+        {"data":[
+          {"id":"openrouter/pareto-router","name":"Pareto Router",
+           "pricing":{"prompt":"-1","completion":"-1"}},
+          {"id":"acme/overflow","name":"Overflow",
+           "pricing":{"prompt":"1e308","completion":1e308}},
+          {"id":"acme/positive","name":"Positive",
+           "pricing":{"prompt":0.000001,"completion":"0.000002"}}
+        ]}
+        """);
+        var context = Context(fetch.Fetch, "openrouter", "https://openrouter.ai/api/v1");
+
+        var models = await ProviderModelListing.FetchOpenRouterAsync(
+            context, "openrouter", ProviderModelListing.OptionalBearerHeaders(null));
+
+        Assert.Equal(3, models.Count);
+        var negative = Assert.IsType<Model>(models[0]);
+        Assert.Equal(0.0, negative.Cost.Input);
+        Assert.Equal(0.0, negative.Cost.Output);
+        var overflow = Assert.IsType<Model>(models[1]);
+        Assert.Equal(0.0, overflow.Cost.Input);
+        Assert.Equal(0.0, overflow.Cost.Output);
+        var positive = Assert.IsType<Model>(models[2]);
+        Assert.Equal(1.0, positive.Cost.Input, 6);
+        Assert.Equal(2.0, positive.Cost.Output, 6);
+    }
+
+    [Fact]
+    public async Task FetchVercel_maps_tokens_for_non_static_language_model()
+    {
+        var fetch = new MockFetch();
+        fetch.EnqueueText("""
+        {"data":[
+          {"id":"acme/chat-alpha","name":"Acme Chat Alpha","type":"language",
+           "context_window":123456,"max_tokens":4321}
+        ]}
+        """);
+        var context = Context(fetch.Fetch, "vercel-ai-gateway", "https://ai-gateway.vercel.sh");
+
+        var models = await ProviderModelListing.FetchVercelAsync(
+            context, "vercel-ai-gateway", ProviderModelListing.OptionalBearerHeaders(null));
+
+        var model = Assert.IsType<Model>(Assert.Single(models));
+        Assert.Equal("acme/chat-alpha", model.Id);
+        Assert.Equal("Acme Chat Alpha", model.Name);
+        Assert.Equal("anthropic-messages", model.Api);
+        Assert.Equal(123456, model.ContextWindow);
+        Assert.Equal(4321, model.MaxTokens);
+    }
+
+    [Fact]
+    public async Task FetchVercel_filters_non_language_types_by_type_field()
+    {
+        var fetch = new MockFetch();
+        fetch.EnqueueText("""
+        {"data":[
+          {"id":"acme/chat-typed","name":"Typed Chat","type":"chat","context_window":100000,"max_tokens":8000},
+          {"id":"acme/chat-untyped","name":"Untyped Chat","context_window":100000,"max_tokens":8000},
+          {"id":"acme/chat-kept","name":"Kept Chat","type":"language","context_window":100000,"max_tokens":8000}
+        ]}
+        """);
+        var context = Context(fetch.Fetch, "vercel-ai-gateway", "https://ai-gateway.vercel.sh");
+
+        var models = await ProviderModelListing.FetchVercelAsync(
+            context, "vercel-ai-gateway", ProviderModelListing.OptionalBearerHeaders(null));
+
+        var model = Assert.IsType<Model>(Assert.Single(models));
+        Assert.Equal("acme/chat-kept", model.Id);
+        Assert.Equal("Kept Chat", model.Name);
+    }
 }

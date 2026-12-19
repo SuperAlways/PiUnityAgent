@@ -317,7 +317,8 @@ internal static class ProviderModelListing
     /// OpenRouter <c>/models</c> 列表解析：<c>data[].id</c> 非空且非 <see cref="IsLikelyNonChat"/>；
     /// <c>architecture.output_modalities</c> 存在但不含 <c>text</c> 跳过；
     /// <c>context_length</c> / <c>top_provider.max_completion_tokens</c> 映射上下文与输出上限；
-    /// <c>pricing.prompt</c> / <c>pricing.completion</c>（每 token 美元）乘 1e6 作每百万 token 成本；
+    /// <c>pricing.prompt</c> / <c>pricing.completion</c>（每 token 美元）乘 1e6 作每百万 token 成本
+    /// （负值为 OpenRouter 无固定价哨兵，溢出值一并归 0）；
     /// <c>supported_parameters</c> 含 <c>reasoning</c> / <c>include_reasoning</c> 标推理；
     /// <c>architecture.input_modalities</c> 含 <c>image</c> 时为文本+图片输入。保持响应顺序。
     /// </summary>
@@ -357,8 +358,8 @@ internal static class ProviderModelListing
                     || ContainsString(supportedParameters, "include_reasoning"));
             var pricing = entry["pricing"] as JsonObject;
             var cost = new ModelCost(
-                Input: (GetNumber(pricing, "prompt") ?? 0) * 1_000_000,
-                Output: (GetNumber(pricing, "completion") ?? 0) * 1_000_000,
+                Input: ToCostPerMillion(GetNumber(pricing, "prompt")),
+                Output: ToCostPerMillion(GetNumber(pricing, "completion")),
                 CacheRead: 0,
                 CacheWrite: 0);
             IReadOnlyList<ModelInputModality> input =
@@ -495,6 +496,20 @@ internal static class ProviderModelListing
             return parsed;
         }
         return null;
+    }
+
+    /// <summary>
+    /// 每 token 美元 → 每百万 token 成本：负值（OpenRouter <c>"-1"</c> 无固定价哨兵）归 0；
+    /// 乘 1e6 后溢出为非有限值也归 0。
+    /// </summary>
+    private static double ToCostPerMillion(double? perToken)
+    {
+        if (perToken is not { } value || value <= 0 || double.IsNaN(value) || double.IsInfinity(value))
+        {
+            return 0;
+        }
+        var scaled = value * 1_000_000;
+        return double.IsNaN(scaled) || double.IsInfinity(scaled) ? 0 : scaled;
     }
 
     /// <summary>JsonArray 是否含指定字符串（精确匹配）。</summary>
