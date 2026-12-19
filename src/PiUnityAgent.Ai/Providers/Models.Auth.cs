@@ -155,14 +155,26 @@ public sealed partial class Models
     /// 阶段 B 解析有效凭据（resolveRefreshCredential，models.ts:627-654：stored OAuth 未过期原样、
     /// API key 走 provider Resolve 合成；解析不出即跳过网络）后联网拉取。
     /// AllowNetwork 缺省 true（对齐 pi）。只触达 IRefreshableProvider；
-    /// 单个 provider 失败收集进 Errors，其余照常；取消 → Aborted。
+    /// options.Fetch 原样透传到阶段 B 的 RefreshModelsContext.Fetch（阶段 A 传 null）；
+    /// 无有效凭据时：AllowsAnonymousRefresh 的 provider 仍进阶段 B（Credential 为 null），
+    /// 否则记入结果 Skipped 并跳过网络。Refreshed 只记录阶段 B 成功 Persist 的动态清单
+    /// （阶段 A 恢复不计入）。单个 provider 失败收集进 Errors，其余照常；
+    /// 取消在阶段 B 之后与循环末尾各查一处（另有循环顶部与 !allowNetwork 之后的既有检查）→ Aborted。
     /// </summary>
     public async Task<ModelsRefreshResult> RefreshAsync(ModelsRefreshOptions? options = null)
     {
         var ct = options?.CancellationToken ?? default;
         var allowNetwork = options?.AllowNetwork ?? true;
+        var fetch = options?.Fetch;
         var errors = new Dictionary<string, Exception>();
-        if (ct.IsCancellationRequested) return new ModelsRefreshResult(true, errors);
+        var refreshed = new Dictionary<string, IReadOnlyList<ProviderModel>>(StringComparer.Ordinal);
+        var skipped = new List<string>();
+        ModelsRefreshResult Finish(bool aborted) => new(aborted, errors)
+        {
+            Refreshed = refreshed,
+            Skipped = skipped,
+        };
+        if (ct.IsCancellationRequested) return Finish(true);
 
         var selected = options?.Providers is { } wanted
             ? new HashSet<string>(wanted, StringComparer.Ordinal)
@@ -171,6 +183,7 @@ public sealed partial class Models
         {
             if (entry is not IRefreshableProvider refreshable) continue;
             if (selected is not null && !selected.Contains(entry.Id)) continue;
+            if (ct.IsCancellationRequested) return Finish(true);
 
             try
             {
@@ -190,25 +203,31 @@ public sealed partial class Models
                     credentialError = error;
                 }
 
-                // 阶段 A：恢复存储目录（pi models.ts:590，先于 auth 解析与网络）。
+                // 阶段 A：恢复存储目录（pi models.ts:590，先于 auth 解析与网络）；返回的发布清单忽略。
                 await RunProviderRefreshPhaseAsync(
                     refreshable, entry.Id, entry.BaseUrl, storedCredential,
-                    allowNetwork: false, force: false, ct).ConfigureAwait(false);
+                    allowNetwork: false, force: false, ct, fetch: null).ConfigureAwait(false);
                 if (credentialError is not null) throw credentialError;
                 if (!allowNetwork) continue;
-                if (ct.IsCancellationRequested) return new ModelsRefreshResult(true, errors);
+                if (ct.IsCancellationRequested) return Finish(true);
 
-                // 阶段 B：解析有效凭据后联网拉取（pi models.ts:594-596）；无凭据即跳过。
+                // 阶段 B：解析有效凭据后联网拉取（pi models.ts:594-596）；无凭据时仅匿名 provider 放行。
                 var credential = await ResolveRefreshCredentialAsync(entry, storedCredential, ct)
                     .ConfigureAwait(false);
-                if (credential is null) continue;
-                await RunProviderRefreshPhaseAsync(
+                if (credential is null && !refreshable.AllowsAnonymousRefresh)
+                {
+                    skipped.Add(entry.Id);
+                    continue;
+                }
+                var published = await RunProviderRefreshPhaseAsync(
                     refreshable, entry.Id, entry.BaseUrl, credential,
-                    allowNetwork: true, force: options?.Force ?? false, ct).ConfigureAwait(false);
+                    allowNetwork: true, force: options?.Force ?? false, ct, fetch).ConfigureAwait(false);
+                if (published is not null) refreshed[entry.Id] = published;
+                if (ct.IsCancellationRequested) return Finish(true);
             }
             catch (OperationCanceledException)
             {
-                return new ModelsRefreshResult(true, errors);
+                return Finish(true);
             }
             catch (Exception error)
             {
@@ -216,25 +235,29 @@ public sealed partial class Models
             }
         }
 
-        return new ModelsRefreshResult(false, errors);
+        if (ct.IsCancellationRequested) return Finish(true);
+        return Finish(false);
     }
 
     /// <summary>
     /// pi runProviderRefreshPhase（models.ts:549-563）的顺序化等价：每阶段自读 models store，
-    /// 装配 RefreshModelsContext 后交给 provider；store 每阶段重读与 pi 一致（恢复可幂等重放）。
+    /// 装配 RefreshModelsContext（Fetch 透传；阶段 A 为 null）后交给 provider；store 每阶段重读
+    /// 与 pi 一致（恢复可幂等重放）。返回阶段 B 最后一次成功 Persist 的模型清单；阶段 A 返回 null。
     /// </summary>
-    private async Task RunProviderRefreshPhaseAsync(
+    private async Task<IReadOnlyList<ProviderModel>?> RunProviderRefreshPhaseAsync(
         IRefreshableProvider refreshable,
         string providerId,
         string? baseUrl,
         Credential? credential,
         bool allowNetwork,
         bool force,
-        CancellationToken ct)
+        CancellationToken ct,
+        FetchFunction? fetch)
     {
         var stored = await _modelsStore.ReadAsync(
             providerId,
             new ModelsStoreOperationOptions { CancellationToken = ct }).ConfigureAwait(false);
+        IReadOnlyList<ProviderModel>? published = null;
         var context = new RefreshModelsContext
         {
             Credential = credential,
@@ -244,9 +267,17 @@ public sealed partial class Models
             // pi：force: allowNetwork ? force : undefined——恢复阶段不带 force。
             Force = allowNetwork && force,
             CancellationToken = ct,
-            Publish = publication => PublishModelsAsync(providerId, publication, ct),
+            Fetch = fetch,
+            Publish = async publication =>
+            {
+                var ok = await PublishModelsAsync(providerId, publication, ct).ConfigureAwait(false);
+                if (ok && allowNetwork && publication.Persist is not null)
+                    published = publication.Persist.Models;
+                return ok;
+            },
         };
         await refreshable.RefreshModelsAsync(context).ConfigureAwait(false);
+        return published;
     }
 
     /// <summary>
@@ -373,7 +404,7 @@ public sealed partial class Models
     /// pi resolveRefreshCredential（models.ts:627-654）的 C# 等价：
     /// stored OAuth 且 provider 支持 OAuth → 未过期原样使用，过期则锁内刷新并持久化轮换凭据；
     /// 其余走 provider ApiKey.Resolve（带 stored ApiKeyCredential 或 null），解析出结果即合成
-    /// 仅含 key/env 的有效凭据；解析不出 → null（调用方跳过网络阶段）。错误原样上抛。
+    /// 仅含 key/env 的有效凭据；解析不出 → null（调用方按 AllowsAnonymousRefresh 决定跳过或匿名放行）。错误原样上抛。
     /// </summary>
     private async Task<Credential?> ResolveRefreshCredentialAsync(
         IProvider provider,

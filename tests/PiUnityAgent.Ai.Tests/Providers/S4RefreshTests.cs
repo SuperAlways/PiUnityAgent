@@ -383,6 +383,109 @@ public class S4RefreshTests
         Assert.Equal("resolved-env", seen.Env!["ENV_NAME"]);
     }
 
+    [Fact]
+    public async Task Refresh_Passes_Fetch_Into_Context_And_Reports_Refreshed()
+    {
+        var models = NewModels();
+        FetchFunction? seenFetch = null;
+        models.SetProvider(ProviderFactory.Create(Options("p1", fetchModels: context =>
+        {
+            seenFetch = context.Fetch;
+            return Task.FromResult<IReadOnlyList<ProviderModel>>(
+                new ProviderModel[] { Chat("fresh", "p1") });
+        })));
+        FetchFunction fetch = (_, _, _) => throw new InvalidOperationException("not called");
+
+        var result = await models.RefreshAsync(new ModelsRefreshOptions { Fetch = fetch });
+
+        Assert.Same(fetch, seenFetch);
+        Assert.True(result.Refreshed.TryGetValue("p1", out var refreshed));
+        Assert.Equal("fresh", Assert.Single(refreshed!).Id);
+    }
+
+    [Fact]
+    public async Task Refresh_Anonymous_Provider_Fetches_Without_Credential()
+    {
+        var fetchCalls = 0;
+        ApiKeyCredential? seen = null;
+        var models = NewModels();
+        models.SetProvider(ProviderFactory.Create(Options(
+            "p1",
+            fetchModels: context =>
+            {
+                fetchCalls++;
+                seen = context.Credential as ApiKeyCredential;
+                return Task.FromResult<IReadOnlyList<ProviderModel>>(
+                    new ProviderModel[] { Chat("fresh", "p1") });
+            },
+            auth: UnresolvableAuth(),
+            allowAnonymous: true)));
+
+        var result = await models.RefreshAsync(new ModelsRefreshOptions { AllowNetwork = true });
+
+        Assert.Equal(1, fetchCalls);
+        Assert.Null(seen);
+        Assert.True(result.Refreshed.ContainsKey("p1"));
+        Assert.Empty(result.Skipped);
+    }
+
+    [Fact]
+    public async Task Refresh_Keyed_Provider_Without_Credential_Is_Recorded_In_Skipped()
+    {
+        var fetchCalls = 0;
+        var models = NewModels();
+        models.SetProvider(ProviderFactory.Create(Options(
+            "p1",
+            fetchModels: _ => { fetchCalls++; return Task.FromResult(NoModels()); },
+            auth: UnresolvableAuth())));
+
+        var result = await models.RefreshAsync(new ModelsRefreshOptions { AllowNetwork = true });
+
+        Assert.Equal(0, fetchCalls);
+        Assert.Equal(new[] { "p1" }, result.Skipped);
+        Assert.False(result.Refreshed.ContainsKey("p1"));
+    }
+
+    [Fact]
+    public async Task Refresh_Phase_A_Restore_Is_Not_Reported_As_Refreshed()
+    {
+        var store = new InMemoryModelsStore();
+        await store.WriteAsync("p1", new ModelsStoreEntry
+        {
+            Models = new ProviderModel[] { Chat("cached", "p1") },
+            CheckedAt = 1,
+        });
+        var models = NewModels(store);
+        models.SetProvider(ProviderFactory.Create(Options("p1", fetchModels: _ => Task.FromResult(NoModels()))));
+
+        var result = await models.RefreshAsync(new ModelsRefreshOptions { AllowNetwork = true });
+
+        Assert.True(result.Refreshed.TryGetValue("p1", out var refreshed));
+        Assert.Empty(refreshed!);
+    }
+
+    [Fact]
+    public async Task Refresh_Cancelled_After_Fetch_Reports_Aborted()
+    {
+        using var cts = new CancellationTokenSource();
+        var models = NewModels();
+        models.SetProvider(ProviderFactory.Create(Options("p1", fetchModels: _ =>
+        {
+            cts.Cancel();
+            return Task.FromResult<IReadOnlyList<ProviderModel>>(
+                new ProviderModel[] { Chat("fresh", "p1") });
+        })));
+
+        var result = await models.RefreshAsync(new ModelsRefreshOptions
+        {
+            AllowNetwork = true,
+            CancellationToken = cts.Token,
+        });
+
+        Assert.True(result.Aborted);
+        Assert.False(result.Refreshed.ContainsKey("p1"));
+    }
+
     /// <summary>给既有 IProvider 补一个自定义 RefreshModelsAsync，用于验证 Models 侧发布路径（Delete）。</summary>
     private sealed class RefreshDecorator(
         IProvider inner,
