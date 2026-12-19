@@ -158,7 +158,10 @@ internal sealed class ModelRuntime : IModelPort, IVirtualModelPort, IModelCatalo
                         provider.Id,
                         provider.Name,
                         provider.BaseUrl,
-                        _customProviderIds.Contains(provider.Id)));
+                        _customProviderIds.Contains(provider.Id))
+                    {
+                        SupportsModelListing = provider is IRefreshableProvider,
+                    });
                 }
 
                 foreach (var custom in _customProviders.Values)
@@ -370,8 +373,9 @@ internal sealed class ModelRuntime : IModelPort, IVirtualModelPort, IModelCatalo
     }
 
     /// <inheritdoc />
-    /// <remarks>校验后记进 <see cref="_customProviders"/> / <see cref="_customProviderIds"/>，再按该家已有的
-    /// 自定义模型（初次为空）重建 provider；同名重复注册即覆盖配置。</remarks>
+    /// <remarks>校验（Name / BaseUrl 非空；<c>Api</c> 为 <see cref="CustomProviderApis"/> 之一；Google 协议仅
+    /// <see cref="AuthScheme.Bearer"/>）后记进 <see cref="_customProviders"/> / <see cref="_customProviderIds"/>，
+    /// 再按该家已有的自定义模型（初次为空）重建 provider；同名重复注册即覆盖配置。</remarks>
     public void UpsertCustomProvider(CustomProvider provider)
     {
         if (provider is null) throw new ArgumentNullException(nameof(provider));
@@ -379,6 +383,14 @@ internal sealed class ModelRuntime : IModelPort, IVirtualModelPort, IModelCatalo
             throw new ArgumentException("自定义 provider 的 Name 不能为空。", nameof(provider));
         if (string.IsNullOrWhiteSpace(provider.BaseUrl))
             throw new ArgumentException("自定义 provider 的 BaseUrl 不能为空。", nameof(provider));
+        if (!CustomProviderApis.IsSupported(provider.Api))
+            throw new ArgumentException(
+                $"自定义 provider 的 Api 不支持：\"{provider.Api}\"（可选：{CustomProviderApis.OpenAiCompletions} / "
+                + $"{CustomProviderApis.AnthropicMessages} / {CustomProviderApis.GoogleGenerativeAi}）。",
+                nameof(provider));
+        if (string.Equals(provider.Api, CustomProviderApis.GoogleGenerativeAi, StringComparison.Ordinal)
+            && provider.Scheme != AuthScheme.Bearer)
+            throw new ArgumentException("Google 协议的自定义 provider 仅支持 AuthScheme.Bearer。", nameof(provider));
 
         lock (_gate)
         {
@@ -538,10 +550,11 @@ internal sealed class ModelRuntime : IModelPort, IVirtualModelPort, IModelCatalo
     {
         if (!_customProviders.TryGetValue(providerId, out var custom)) return;
 
+        var api = custom.Api;
         var models = _customModels
             .Where(pair => string.Equals(pair.Key.Provider, providerId, StringComparison.Ordinal))
             .OrderBy(pair => pair.Key.ModelId, StringComparer.Ordinal)
-            .Select(pair => (ProviderModel)ModelMapping.ToAiModel(pair.Value, providerId, custom.BaseUrl))
+            .Select(pair => (ProviderModel)ModelMapping.ToAiModel(pair.Value, providerId, custom.BaseUrl, api))
             .ToArray();
 
         var provider = ProviderFactory.Create(new CreateProviderOptions
@@ -551,7 +564,12 @@ internal sealed class ModelRuntime : IModelPort, IVirtualModelPort, IModelCatalo
             BaseUrl = custom.BaseUrl,
             Auth = BuildAuth(custom),
             Models = models,
-            Api = OpenAiCompletions.Streams(),
+            Api = api switch
+            {
+                CustomProviderApis.AnthropicMessages => AnthropicMessages.Streams(),
+                CustomProviderApis.GoogleGenerativeAi => GoogleGenerativeAi.Streams(),
+                _ => OpenAiCompletions.Streams(),
+            },
         });
 
         _models.SetProvider(provider);

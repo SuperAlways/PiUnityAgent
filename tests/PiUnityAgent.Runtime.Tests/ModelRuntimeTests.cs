@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
+using PiUnityAgent.Ai.Api;
 using PiUnityAgent.Ai.Events;
 using PiUnityAgent.Ai.Providers;
 using PiUnityAgent.Ai.Providers.Auth;
@@ -73,7 +74,7 @@ public sealed class ModelMappingTests
         var info = new ModelInfo(new ModelRef("acme", "custom"), "Custom", 1000, 100, true,
             new[] { ThinkingLevel.Low, ThinkingLevel.High }, true, false, null);
 
-        var model = ModelMapping.ToAiModel(info, "acme", "https://acme.test/v1");
+        var model = ModelMapping.ToAiModel(info, "acme", "https://acme.test/v1", CustomProviderApis.OpenAiCompletions);
 
         Assert.Equal("custom", model.Id);
         Assert.Equal("Custom", model.Name);
@@ -256,6 +257,86 @@ public sealed class ModelRuntimeTests
         Assert.True(rt.RemoveCustom("acme", null));
         Assert.DoesNotContain(rt.Providers, p => p.Name == "acme");
         Assert.Throws<ArgumentNullException>(() => rt.UpsertCustomProvider(null!));
+    }
+
+    [Fact]
+    public void Custom_provider_protocol_maps_to_model_api_and_google_thinking_levels()
+    {
+        var rt = TestModelRuntime.Create();
+        var levels = new[]
+        {
+            ThinkingLevel.Low, ThinkingLevel.Medium, ThinkingLevel.High, ThinkingLevel.XHigh, ThinkingLevel.Max,
+        };
+        rt.UpsertCustomProvider(new CustomProvider("acme-g", "Acme G", "https://acme.test", AuthScheme.Bearer, null)
+        {
+            Api = CustomProviderApis.GoogleGenerativeAi,
+        });
+        var googleInfo = new ModelInfo(new ModelRef("acme-g", "gemini-x"), "Gemini X", 100000, 8192, true,
+            levels, true, false, null);
+        rt.UpsertCustomModel("acme-g", googleInfo);
+
+        var google = rt.Models.GetModel("acme-g", "gemini-x");
+        Assert.NotNull(google);
+        Assert.Equal(CustomProviderApis.GoogleGenerativeAi, google!.Api);
+        Assert.Equal("xhigh", google.ThinkingLevelMap![ModelThinkingLevel.XHigh]);
+        Assert.Equal("xhigh", google.ThinkingLevelMap[ModelThinkingLevel.Max]);
+        Assert.Equal(ModelThinkingLevel.Max, ModelOperations.ClampThinkingLevel(google, ModelThinkingLevel.Max));
+        Assert.Contains(ThinkingLevel.Max, ModelMapping.LevelsOf(google));
+        Assert.Equal(googleInfo, rt.Resolve(new ModelRef("acme-g", "gemini-x")));
+
+        rt.UpsertCustomProvider(new CustomProvider("acme-o", "Acme O", "https://acme.test/v1", AuthScheme.Bearer, null));
+        var openAiInfo = googleInfo with { Ref = new ModelRef("acme-o", "gemini-x") };
+        rt.UpsertCustomModel("acme-o", openAiInfo);
+        var openAi = rt.Models.GetModel("acme-o", "gemini-x");
+        Assert.Equal("openai-completions", openAi!.Api);
+        Assert.Equal("max", openAi.ThinkingLevelMap![ModelThinkingLevel.Max]);
+        Assert.Equal("xhigh", openAi.ThinkingLevelMap[ModelThinkingLevel.XHigh]);
+    }
+
+    [Fact]
+    public void Custom_provider_rejects_unknown_api_and_google_non_bearer_scheme()
+    {
+        var rt = TestModelRuntime.Create();
+        Assert.Throws<ArgumentException>(() => rt.UpsertCustomProvider(
+            new CustomProvider("acme", "Acme", "https://acme.test/v1", AuthScheme.Bearer, null) { Api = "grpc" }));
+        Assert.Throws<ArgumentException>(() => rt.UpsertCustomProvider(
+            new CustomProvider("acme-g", "Acme G", "https://acme.test", AuthScheme.ApiKeyHeader, "x-api-key")
+            {
+                Api = CustomProviderApis.GoogleGenerativeAi,
+            }));
+        Assert.Throws<ArgumentException>(() => rt.UpsertCustomProvider(
+            new CustomProvider("acme-g2", "Acme G2", "https://acme.test", AuthScheme.None, null)
+            {
+                Api = CustomProviderApis.GoogleGenerativeAi,
+            }));
+    }
+
+    [Fact]
+    public void Providers_report_model_listing_support()
+    {
+        var rt = TestModelRuntime.Create();
+        rt.Models.SetProvider(ProviderFactory.Create(new CreateProviderOptions
+        {
+            Id = "refreshable",
+            Auth = new ProviderAuth
+            {
+                ApiKey = new ApiKeyAuth { Name = "k", Resolve = (_, _) => Task.FromResult<AuthResult?>(null) },
+            },
+            Models = new ProviderModel[]
+            {
+                new Model
+                {
+                    Id = "m", Name = "m", Api = "openai-completions",
+                    Provider = "refreshable", BaseUrl = "https://r.test/v1",
+                },
+            },
+            FetchModels = _ => Task.FromResult<IReadOnlyList<ProviderModel>>(Array.Empty<ProviderModel>()),
+            Api = OpenAiCompletions.Streams(),
+        }));
+        rt.UpsertCustomProvider(new CustomProvider("acme", "Acme", "https://acme.test/v1", AuthScheme.Bearer, null));
+
+        Assert.True(rt.Providers.Single(p => p.Name == "refreshable").SupportsModelListing);
+        Assert.False(rt.Providers.Single(p => p.Name == "acme").SupportsModelListing);
     }
 
     [Fact]

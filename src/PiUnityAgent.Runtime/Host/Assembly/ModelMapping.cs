@@ -116,6 +116,13 @@ internal static class ModelMapping
             _ => throw new ArgumentOutOfRangeException(nameof(level), level, "未知的思考档位。"),
         };
 
+    /// <summary>按协议取档位的线上名：Google 没有独立的 <c>max</c>，<see cref="ThinkingLevel.Max"/> 落到 <c>xhigh</c>（多对一）。</summary>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="level"/> 不是六个合法值之一。</exception>
+    private static string WireForApi(string api, ThinkingLevel level)
+        => api == CustomProviderApis.GoogleGenerativeAi && level == ThinkingLevel.Max
+            ? "xhigh"
+            : WireOf(level);
+
     /// <summary>把请求档位降到模型支持的最近档位（spec §4.6⑥ / §7.4）。</summary>
     /// <param name="level">请求的档位。</param>
     /// <param name="model">目标模型；<c>null</c> = 还没有模型。</param>
@@ -138,26 +145,28 @@ internal static class ModelMapping
     /// <param name="info">自定义模型的元数据（<c>UpsertCustomModel</c> 保存下来的那份）。</param>
     /// <param name="providerId">挂靠的 provider id。</param>
     /// <param name="baseUrl">该 provider 的 BaseUrl；<c>null</c> → 空串。</param>
+    /// <param name="api">该 provider 的协议（<see cref="CustomProviderApis"/> 之一），原样写入 <see cref="ProviderModel.Api"/>。</param>
     /// <remarks>
-    /// <para><c>Api</c> 恒 <c>"openai-completions"</c>：自定义 provider 只支持 OpenAI 兼容端点（spec §4.5）。</para>
+    /// <para><c>Api</c> 取 <paramref name="api"/>（唯一调用点 <c>RebuildProvider</c> 传 <c>custom.Api</c>，
+    /// 与它选的 <c>Streams()</c> 一致）。</para>
     /// <para><b><see cref="Model.ThinkingLevelMap"/> 六个键全写</b>：<paramref name="info"/> 的 <c>ThinkingLevels</c> 里有 → 该档的
-    /// 线上名；没有 → <c>null</c>。<c>ModelOperations</c> 把「有键但值为 <c>null</c>」判为不支持，
-    /// 而 <c>XHigh</c> / <c>Max</c> 缺键也判不支持——六键全写让两种情形同一个口径。</para>
+    /// 线上名（Google 协议下 <see cref="ThinkingLevel.Max"/> 落 <c>xhigh</c>）；没有 → <c>null</c>。<c>ModelOperations</c> 把
+    /// 「有键但值为 <c>null</c>」判为不支持，而 <c>XHigh</c> / <c>Max</c> 缺键也判不支持——六键全写让两种情形同一个口径。</para>
     /// </remarks>
-    internal static Model ToAiModel(ModelInfo info, string providerId, string? baseUrl)
+    internal static Model ToAiModel(ModelInfo info, string providerId, string? baseUrl, string api)
     {
         var supported = new HashSet<ThinkingLevel>(info.ThinkingLevels);
         var map = new Dictionary<ModelThinkingLevel, string?>(Levels.Length);
         foreach (var level in Levels)
         {
-            map[ToModelThinkingLevel(level)] = supported.Contains(level) ? WireOf(level) : null;
+            map[ToModelThinkingLevel(level)] = supported.Contains(level) ? WireForApi(api, level) : null;
         }
 
         return new Model
         {
             Id = info.Ref.ModelId,
             Name = info.DisplayName,
-            Api = "openai-completions",
+            Api = api,
             Provider = providerId,
             BaseUrl = baseUrl ?? string.Empty,
             ContextWindow = info.ContextWindow,
