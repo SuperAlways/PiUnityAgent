@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -41,6 +42,13 @@ internal static class ProviderModelListing
         "grok-imagine",
         "imagen",
     };
+
+    /// <summary>
+    /// 静态目录 id→Model 缓存（每 provider 只构建一次）：避免列表逐条 <see cref="BuildModel"/>
+    /// 时重复解析嵌入资源（openrouter / vercel-ai-gateway 等目录数百条）。
+    /// </summary>
+    private static readonly ConcurrentDictionary<string, Lazy<IReadOnlyDictionary<string, Model>>> StaticCatalogCache =
+        new(StringComparer.Ordinal);
 
     /// <summary>从刷新上下文取 API key；非 <see cref="ApiKeyCredential"/> 或无 key 返回 null。</summary>
     public static string? ApiKeyOf(RefreshModelsContext context)
@@ -145,8 +153,9 @@ internal static class ProviderModelListing
     }
 
     /// <summary>
-    /// 构造列表条目：静态目录 <see cref="ModelCatalog.GetChatModels"/> 按 id 命中则原样复用
-    /// （保留完整元数据）；未命中按默认值（128000 / 16384 / 默认 api / 文本输入）新建。
+    /// 构造列表条目：静态目录 <see cref="ModelCatalog.GetChatModels"/>（按 provider 缓存的
+    /// id→Model 字典）命中则原样复用（保留完整元数据）；未命中按默认值
+    /// （128000 / 16384 / 默认 api / 文本输入）新建。
     /// </summary>
     public static Model BuildModel(
         RefreshModelsContext context,
@@ -160,10 +169,7 @@ internal static class ProviderModelListing
         ModelCost? cost = null,
         IReadOnlyList<ModelInputModality>? input = null)
     {
-        foreach (var staticModel in ModelCatalog.GetChatModels(providerId))
-        {
-            if (string.Equals(staticModel.Id, id, StringComparison.Ordinal)) return staticModel;
-        }
+        if (StaticCatalogOf(providerId).TryGetValue(id, out var staticModel)) return staticModel;
 
         return new Model
         {
@@ -221,6 +227,22 @@ internal static class ProviderModelListing
     }
 
     private static FetchHeaders JsonHeaders() => new() { ["accept"] = "application/json" };
+
+    /// <summary>每 provider 惰性构建一次静态 id→Model 字典（重复 id 保留首条，与顺序查找一致）。</summary>
+    private static IReadOnlyDictionary<string, Model> StaticCatalogOf(string providerId)
+        => StaticCatalogCache.GetOrAdd(
+            providerId,
+            id => new Lazy<IReadOnlyDictionary<string, Model>>(() => BuildStaticCatalog(id))).Value;
+
+    private static IReadOnlyDictionary<string, Model> BuildStaticCatalog(string providerId)
+    {
+        var index = new Dictionary<string, Model>(StringComparer.Ordinal);
+        foreach (var model in ModelCatalog.GetChatModels(providerId))
+        {
+            if (!index.ContainsKey(model.Id)) index[model.Id] = model;
+        }
+        return index;
+    }
 
     private static string RequireApiKey(string? apiKey, string providerId)
     {
