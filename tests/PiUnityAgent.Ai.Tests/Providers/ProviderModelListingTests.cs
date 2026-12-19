@@ -146,4 +146,93 @@ public class ProviderModelListingTests
 
         Assert.Empty(models);
     }
+
+    [Fact]
+    public async Task FetchAnthropic_paginates_and_maps_models()
+    {
+        var fetch = new MockFetch();
+        fetch.EnqueueText("""
+        {"data":[{"id":"claude-a","display_name":"Claude A"}],"has_more":true,"last_id":"claude-a"}
+        """);
+        fetch.EnqueueText("""
+        {"data":[{"id":"claude-b","display_name":"Claude B"}],"has_more":false}
+        """);
+        var context = Context(fetch.Fetch, "anthropic", "https://api.anthropic.com", new ApiKeyCredential("sk-ant"));
+        var headers = ProviderModelListing.AnthropicHeaders(ProviderModelListing.ApiKeyOf(context), "anthropic");
+
+        var models = await ProviderModelListing.FetchAnthropicAsync(context, "anthropic", headers);
+
+        Assert.Equal(2, models.Count);
+        var first = Assert.IsType<Model>(models[0]);
+        Assert.Equal("claude-a", first.Id);
+        Assert.Equal("Claude A", first.Name);
+        Assert.Equal("anthropic-messages", first.Api);
+        Assert.Equal(128000, first.ContextWindow);
+        Assert.Equal(16384, first.MaxTokens);
+        Assert.Equal("https://api.anthropic.com/v1/models?limit=1000", fetch.Requests[0].Url);
+        Assert.Equal("https://api.anthropic.com/v1/models?limit=1000&after_id=claude-a", fetch.Requests[1].Url);
+        Assert.Equal("sk-ant", fetch.Requests[0].Headers["x-api-key"]);
+        Assert.Equal("2023-06-01", fetch.Requests[0].Headers["anthropic-version"]);
+    }
+
+    [Fact]
+    public async Task FetchGoogle_paginates_and_filters_generate_content()
+    {
+        var fetch = new MockFetch();
+        fetch.EnqueueText("""
+        {"models":[
+          {"name":"models/gemini-3-pro","displayName":"Gemini 3 Pro","inputTokenLimit":1000000,
+           "outputTokenLimit":65536,"supportedGenerationMethods":["generateContent","countTokens"]},
+          {"name":"models/text-embedding-004","supportedGenerationMethods":["embedContent"]}
+        ],"nextPageToken":"p2"}
+        """);
+        fetch.EnqueueText("""
+        {"models":[
+          {"name":"models/gemini-2.5-flash","displayName":"Gemini 2.5 Flash","inputTokenLimit":1048576,
+           "outputTokenLimit":65536,"supportedGenerationMethods":["generateContent"]}
+        ]}
+        """);
+        var context = Context(fetch.Fetch, "google", "https://generativelanguage.googleapis.com/v1beta",
+            new ApiKeyCredential("sk-goog"));
+        var headers = ProviderModelListing.GoogleHeaders(ProviderModelListing.ApiKeyOf(context), "google");
+
+        var models = await ProviderModelListing.FetchGoogleAsync(context, "google", headers);
+
+        Assert.Equal(2, models.Count);
+        var first = Assert.IsType<Model>(models[0]);
+        Assert.Equal("gemini-3-pro", first.Id);
+        Assert.Equal("Gemini 3 Pro", first.Name);
+        Assert.Equal("google-generative-ai", first.Api);
+        Assert.Equal(1000000, first.ContextWindow);
+        Assert.Equal(65536, first.MaxTokens);
+        var second = Assert.IsType<Model>(models[1]);
+        Assert.Equal("gemini-2.5-flash", second.Id);
+        Assert.Equal(
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000",
+            fetch.Requests[0].Url);
+        Assert.Equal(
+            "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000&pageToken=p2",
+            fetch.Requests[1].Url);
+        Assert.Equal("sk-goog", fetch.Requests[0].Headers["x-goog-api-key"]);
+    }
+
+    [Fact]
+    public async Task FetchAnthropic_and_Google_missing_arrays_are_errors()
+    {
+        var antFetch = new MockFetch();
+        antFetch.EnqueueText("{}");
+        var antContext = Context(antFetch.Fetch, "anthropic", "https://api.anthropic.com");
+        var antEx = await Assert.ThrowsAsync<ModelsError>(() =>
+            ProviderModelListing.FetchAnthropicAsync(antContext, "anthropic",
+                ProviderModelListing.AnthropicHeaders("sk-ant", "anthropic")));
+        Assert.Equal(ModelsErrorCode.Provider, antEx.Code);
+
+        var googFetch = new MockFetch();
+        googFetch.EnqueueText("{}");
+        var googContext = Context(googFetch.Fetch, "google", "https://generativelanguage.googleapis.com/v1beta");
+        var googEx = await Assert.ThrowsAsync<ModelsError>(() =>
+            ProviderModelListing.FetchGoogleAsync(googContext, "google",
+                ProviderModelListing.GoogleHeaders("sk-goog", "google")));
+        Assert.Equal(ModelsErrorCode.Provider, googEx.Code);
+    }
 }

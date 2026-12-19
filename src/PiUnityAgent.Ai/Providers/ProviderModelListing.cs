@@ -23,6 +23,7 @@ internal static class ProviderModelListing
     private const int ErrorSnippetLength = 200;
     private const int DefaultContextWindow = 128000;
     private const int DefaultMaxTokens = 16384;
+    private const int MaxPages = 10;
 
     /// <summary>默认排除的非对话模型 id 关键词（不区分大小写）。</summary>
     private static readonly string[] NonChatKeywords =
@@ -226,6 +227,91 @@ internal static class ProviderModelListing
         return models;
     }
 
+    /// <summary>
+    /// Anthropic <c>/v1/models?limit=1000</c> 列表解析：<c>data[].id</c> + <c>display_name</c>；
+    /// <c>has_more == true</c> 且 <c>last_id</c> 非空时以 <c>&amp;after_id=</c> 续页（最多 10 页）；
+    /// 跳过空 id 与 <see cref="IsLikelyNonChat"/>；保持响应顺序。
+    /// </summary>
+    public static async Task<IReadOnlyList<ProviderModel>> FetchAnthropicAsync(
+        RefreshModelsContext context,
+        string providerId,
+        FetchHeaders headers)
+    {
+        var firstUrl = CombineUrl(context, providerId, "/v1/models?limit=1000");
+        var url = firstUrl;
+        var models = new List<ProviderModel>();
+        for (var page = 0; page < MaxPages; page++)
+        {
+            var root = await GetJsonAsync(context, providerId, url, headers).ConfigureAwait(false);
+            if (root is not JsonObject rootObject || rootObject["data"] is not JsonArray data)
+            {
+                throw new ModelsError(
+                    ModelsErrorCode.Provider, $"{providerId} models list: missing \"data\" array");
+            }
+
+            foreach (var node in data)
+            {
+                if (node is not JsonObject entry) continue;
+                var id = GetString(entry, "id");
+                if (string.IsNullOrEmpty(id) || IsLikelyNonChat(id!)) continue;
+
+                var displayName = GetString(entry, "display_name");
+                models.Add(BuildModel(
+                    context, providerId, id!, displayName, "anthropic-messages", 0, 0, reasoning: false));
+            }
+
+            var hasMore = GetBool(rootObject, "has_more") == true;
+            var lastId = GetString(rootObject, "last_id");
+            if (!hasMore || string.IsNullOrEmpty(lastId)) break;
+            url = firstUrl + "&after_id=" + Uri.EscapeDataString(lastId!);
+        }
+        return models;
+    }
+
+    /// <summary>
+    /// Google <c>/models?pageSize=1000</c> 列表解析：<c>models[].name</c> 去 <c>models/</c> 前缀作 id
+    /// （空则跳过）；仅保留 <c>supportedGenerationMethods</c> 含 <c>generateContent</c> 的条目
+    /// （字段缺失 = 不含）；<c>nextPageToken</c> 非空时以 <c>&amp;pageToken=</c> 续页（最多 10 页）；
+    /// 保持响应顺序。
+    /// </summary>
+    public static async Task<IReadOnlyList<ProviderModel>> FetchGoogleAsync(
+        RefreshModelsContext context,
+        string providerId,
+        FetchHeaders headers)
+    {
+        var firstUrl = CombineUrl(context, providerId, "/models?pageSize=1000");
+        var url = firstUrl;
+        var models = new List<ProviderModel>();
+        for (var page = 0; page < MaxPages; page++)
+        {
+            var root = await GetJsonAsync(context, providerId, url, headers).ConfigureAwait(false);
+            if (root is not JsonObject rootObject || rootObject["models"] is not JsonArray rows)
+            {
+                throw new ModelsError(
+                    ModelsErrorCode.Provider, $"{providerId} models list: missing \"models\" array");
+            }
+
+            foreach (var node in rows)
+            {
+                if (node is not JsonObject entry) continue;
+                var id = StripGoogleModelPrefix(GetString(entry, "name"));
+                if (string.IsNullOrEmpty(id) || !SupportsGenerateContent(entry)) continue;
+
+                var displayName = GetString(entry, "displayName");
+                var contextWindow = GetInt(entry, "inputTokenLimit") ?? 0;
+                var maxTokens = GetInt(entry, "outputTokenLimit") ?? 0;
+                models.Add(BuildModel(
+                    context, providerId, id!, displayName, "google-generative-ai",
+                    contextWindow, maxTokens, reasoning: false));
+            }
+
+            var nextPageToken = GetString(rootObject, "nextPageToken");
+            if (string.IsNullOrEmpty(nextPageToken)) break;
+            url = firstUrl + "&pageToken=" + Uri.EscapeDataString(nextPageToken!);
+        }
+        return models;
+    }
+
     private static FetchHeaders JsonHeaders() => new() { ["accept"] = "application/json" };
 
     /// <summary>每 provider 惰性构建一次静态 id→Model 字典（重复 id 保留首条，与顺序查找一致）。</summary>
@@ -259,6 +345,32 @@ internal static class ProviderModelListing
         var buffer = new char[ErrorSnippetLength];
         var read = await reader.ReadBlockAsync(buffer, 0, buffer.Length).ConfigureAwait(false);
         return new string(buffer, 0, read).Trim();
+    }
+
+    /// <summary>去 Google 资源名前缀 <c>models/</c>；null / 空 / 仅为前缀返回 null。</summary>
+    private static string? StripGoogleModelPrefix(string? name)
+    {
+        if (string.IsNullOrEmpty(name)) return null;
+        const string prefix = "models/";
+        var stripped = name!.StartsWith(prefix, StringComparison.Ordinal)
+            ? name.Substring(prefix.Length)
+            : name;
+        return stripped.Length == 0 ? null : stripped;
+    }
+
+    /// <summary><c>supportedGenerationMethods</c> 为 JsonArray 且含 <c>generateContent</c>；缺失为 false。</summary>
+    private static bool SupportsGenerateContent(JsonObject entry)
+    {
+        if (entry["supportedGenerationMethods"] is not JsonArray methods) return false;
+        foreach (var method in methods)
+        {
+            if (method is JsonValue value && value.TryGetValue<string>(out var text)
+                && string.Equals(text, "generateContent", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static string? GetString(JsonObject owner, string key)
