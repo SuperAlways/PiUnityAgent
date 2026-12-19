@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Text.Json;
@@ -312,6 +313,103 @@ internal static class ProviderModelListing
         return models;
     }
 
+    /// <summary>
+    /// OpenRouter <c>/models</c> 列表解析：<c>data[].id</c> 非空且非 <see cref="IsLikelyNonChat"/>；
+    /// <c>architecture.output_modalities</c> 存在但不含 <c>text</c> 跳过；
+    /// <c>context_length</c> / <c>top_provider.max_completion_tokens</c> 映射上下文与输出上限；
+    /// <c>pricing.prompt</c> / <c>pricing.completion</c>（每 token 美元）乘 1e6 作每百万 token 成本；
+    /// <c>supported_parameters</c> 含 <c>reasoning</c> / <c>include_reasoning</c> 标推理；
+    /// <c>architecture.input_modalities</c> 含 <c>image</c> 时为文本+图片输入。保持响应顺序。
+    /// </summary>
+    public static async Task<IReadOnlyList<ProviderModel>> FetchOpenRouterAsync(
+        RefreshModelsContext context,
+        string providerId,
+        FetchHeaders headers)
+    {
+        var url = CombineUrl(context, providerId, "/models");
+        var root = await GetJsonAsync(context, providerId, url, headers).ConfigureAwait(false);
+        if (root is not JsonObject rootObject || rootObject["data"] is not JsonArray data)
+        {
+            throw new ModelsError(
+                ModelsErrorCode.Provider, $"{providerId} models list: missing \"data\" array");
+        }
+
+        var models = new List<ProviderModel>();
+        foreach (var node in data)
+        {
+            if (node is not JsonObject entry) continue;
+            var id = GetString(entry, "id");
+            if (string.IsNullOrEmpty(id) || IsLikelyNonChat(id!)) continue;
+
+            var architecture = entry["architecture"] as JsonObject;
+            if (architecture?["output_modalities"] is JsonArray outputModalities
+                && !ContainsString(outputModalities, "text"))
+            {
+                continue;
+            }
+
+            var name = GetString(entry, "name") ?? id;
+            var contextWindow = GetInt(entry, "context_length") ?? 0;
+            var maxTokens = GetInt(entry["top_provider"] as JsonObject, "max_completion_tokens") ?? 0;
+            var supportedParameters = entry["supported_parameters"] as JsonArray;
+            var reasoning = supportedParameters is not null
+                && (ContainsString(supportedParameters, "reasoning")
+                    || ContainsString(supportedParameters, "include_reasoning"));
+            var pricing = entry["pricing"] as JsonObject;
+            var cost = new ModelCost(
+                Input: (GetNumber(pricing, "prompt") ?? 0) * 1_000_000,
+                Output: (GetNumber(pricing, "completion") ?? 0) * 1_000_000,
+                CacheRead: 0,
+                CacheWrite: 0);
+            IReadOnlyList<ModelInputModality> input =
+                architecture?["input_modalities"] is JsonArray inputModalities
+                && ContainsString(inputModalities, "image")
+                    ? new[] { ModelInputModality.Text, ModelInputModality.Image }
+                    : new[] { ModelInputModality.Text };
+
+            models.Add(BuildModel(
+                context, providerId, id!, name, "openai-completions",
+                contextWindow, maxTokens, reasoning, cost, input));
+        }
+        return models;
+    }
+
+    /// <summary>
+    /// Vercel AI Gateway <c>/v1/models</c> 列表解析：<c>data[].id</c> 非空且非
+    /// <see cref="IsLikelyNonChat"/>，仅保留 <c>type == "language"</c>；
+    /// <c>context_window</c> / <c>max_tokens</c> 映射上下文与输出上限；保持响应顺序。
+    /// </summary>
+    public static async Task<IReadOnlyList<ProviderModel>> FetchVercelAsync(
+        RefreshModelsContext context,
+        string providerId,
+        FetchHeaders headers)
+    {
+        var url = CombineUrl(context, providerId, "/v1/models");
+        var root = await GetJsonAsync(context, providerId, url, headers).ConfigureAwait(false);
+        if (root is not JsonObject rootObject || rootObject["data"] is not JsonArray data)
+        {
+            throw new ModelsError(
+                ModelsErrorCode.Provider, $"{providerId} models list: missing \"data\" array");
+        }
+
+        var models = new List<ProviderModel>();
+        foreach (var node in data)
+        {
+            if (node is not JsonObject entry) continue;
+            var id = GetString(entry, "id");
+            if (string.IsNullOrEmpty(id) || IsLikelyNonChat(id!)) continue;
+            if (!string.Equals(GetString(entry, "type"), "language", StringComparison.Ordinal)) continue;
+
+            var name = GetString(entry, "name") ?? id;
+            var contextWindow = GetInt(entry, "context_window") ?? 0;
+            var maxTokens = GetInt(entry, "max_tokens") ?? 0;
+            models.Add(BuildModel(
+                context, providerId, id!, name, "anthropic-messages",
+                contextWindow, maxTokens, reasoning: false));
+        }
+        return models;
+    }
+
     private static FetchHeaders JsonHeaders() => new() { ["accept"] = "application/json" };
 
     /// <summary>每 provider 惰性构建一次静态 id→Model 字典（重复 id 保留首条，与顺序查找一致）。</summary>
@@ -360,28 +458,18 @@ internal static class ProviderModelListing
 
     /// <summary><c>supportedGenerationMethods</c> 为 JsonArray 且含 <c>generateContent</c>；缺失为 false。</summary>
     private static bool SupportsGenerateContent(JsonObject entry)
+        => entry["supportedGenerationMethods"] is JsonArray methods
+            && ContainsString(methods, "generateContent");
+
+    private static string? GetString(JsonObject? owner, string key)
+        => owner?[key] is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
+
+    private static bool? GetBool(JsonObject? owner, string key)
+        => owner?[key] is JsonValue value && value.TryGetValue<bool>(out var parsed) ? parsed : null;
+
+    private static int? GetInt(JsonObject? owner, string key)
     {
-        if (entry["supportedGenerationMethods"] is not JsonArray methods) return false;
-        foreach (var method in methods)
-        {
-            if (method is JsonValue value && value.TryGetValue<string>(out var text)
-                && string.Equals(text, "generateContent", StringComparison.Ordinal))
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static string? GetString(JsonObject owner, string key)
-        => owner[key] is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
-
-    private static bool? GetBool(JsonObject owner, string key)
-        => owner[key] is JsonValue value && value.TryGetValue<bool>(out var parsed) ? parsed : null;
-
-    private static int? GetInt(JsonObject owner, string key)
-    {
-        if (owner[key] is not JsonValue value) return null;
+        if (owner?[key] is not JsonValue value) return null;
         if (value.TryGetValue<int>(out var parsed)) return parsed;
         if (value.TryGetValue<double>(out var number)
             && !double.IsNaN(number) && !double.IsInfinity(number)
@@ -390,5 +478,36 @@ internal static class ProviderModelListing
             return (int)number;
         }
         return null;
+    }
+
+    /// <summary>读取 JSON 数字或数字字符串（<see cref="CultureInfo.InvariantCulture"/>）；缺失/非法返回 null。</summary>
+    private static double? GetNumber(JsonObject? owner, string key)
+    {
+        if (owner?[key] is not JsonValue value) return null;
+        if (value.TryGetValue<double>(out var number))
+        {
+            return double.IsNaN(number) || double.IsInfinity(number) ? null : number;
+        }
+        if (value.TryGetValue<string>(out var text)
+            && double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed)
+            && !double.IsNaN(parsed) && !double.IsInfinity(parsed))
+        {
+            return parsed;
+        }
+        return null;
+    }
+
+    /// <summary>JsonArray 是否含指定字符串（精确匹配）。</summary>
+    private static bool ContainsString(JsonArray array, string expected)
+    {
+        foreach (var item in array)
+        {
+            if (item is JsonValue value && value.TryGetValue<string>(out var text)
+                && string.Equals(text, expected, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 }

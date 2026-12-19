@@ -235,4 +235,65 @@ public class ProviderModelListingTests
                 ProviderModelListing.GoogleHeaders("sk-goog", "google")));
         Assert.Equal(ModelsErrorCode.Provider, googEx.Code);
     }
+
+    [Fact]
+    public async Task FetchOpenRouter_maps_metadata_modalities_pricing_and_filter()
+    {
+        var fetch = new MockFetch();
+        fetch.EnqueueText("""
+        {"data":[
+          {"id":"anthropic/claude-x","name":"Claude X","context_length":200000,
+           "architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},
+           "top_provider":{"max_completion_tokens":8192},
+           "pricing":{"prompt":"0.000003","completion":"0.000015"},
+           "supported_parameters":["reasoning","tools"]},
+          {"id":"black-forest-labs/flux","name":"Flux",
+           "architecture":{"output_modalities":["image"]}}
+        ]}
+        """);
+        var context = Context(fetch.Fetch, "openrouter", "https://openrouter.ai/api/v1");
+
+        var models = await ProviderModelListing.FetchOpenRouterAsync(
+            context, "openrouter", ProviderModelListing.OptionalBearerHeaders(null));
+
+        var model = Assert.IsType<Model>(Assert.Single(models));
+        Assert.Equal("anthropic/claude-x", model.Id);
+        Assert.Equal("Claude X", model.Name);
+        Assert.Equal("openai-completions", model.Api);
+        Assert.Equal(200000, model.ContextWindow);
+        Assert.Equal(8192, model.MaxTokens);
+        Assert.True(model.Reasoning);
+        Assert.Equal(3.0, model.Cost.Input, 6);
+        Assert.Equal(15.0, model.Cost.Output, 6);
+        Assert.Contains(ModelInputModality.Image, model.Input);
+        Assert.Equal("https://openrouter.ai/api/v1/models", fetch.Requests[0].Url);
+        Assert.False(fetch.Requests[0].Headers.ContainsKey("authorization"));
+    }
+
+    [Fact]
+    public async Task FetchVercel_keeps_language_models_and_maps_tokens()
+    {
+        var fetch = new MockFetch();
+        fetch.EnqueueText("""
+        {"data":[
+          {"id":"openai/gpt-5","name":"GPT-5","type":"language","context_window":400000,"max_tokens":128000},
+          {"id":"openai/embedding-3","name":"Embedding","type":"embedding"},
+          {"id":"openai/gpt-5-mini","name":"GPT-5 Mini","type":"language","context_window":200000,"max_tokens":64000}
+        ]}
+        """);
+        var context = Context(fetch.Fetch, "vercel-ai-gateway", "https://ai-gateway.vercel.sh");
+
+        var models = await ProviderModelListing.FetchVercelAsync(
+            context, "vercel-ai-gateway", ProviderModelListing.OptionalBearerHeaders(null));
+
+        Assert.Equal(2, models.Count);
+        var first = Assert.IsType<Model>(models[0]);
+        Assert.Equal("openai/gpt-5", first.Id);
+        Assert.Equal("GPT-5", first.Name);
+        Assert.Equal("anthropic-messages", first.Api);
+        Assert.Equal(400000, first.ContextWindow);
+        Assert.Equal(128000, first.MaxTokens);
+        Assert.Equal("https://ai-gateway.vercel.sh/v1/models", fetch.Requests[0].Url);
+        Assert.False(fetch.Requests[0].Headers.ContainsKey("authorization"));
+    }
 }
