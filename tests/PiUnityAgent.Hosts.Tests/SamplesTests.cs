@@ -660,6 +660,95 @@ public class SamplesTests
         await client.DisposeAsync(); // 不得挂
     }
 
+    [Fact]
+    public async Task D1_ws_client_decodes_utf8_char_straddling_4kb_frame_boundary()
+    {
+        var pair = new FakeWebSocketPair();
+        var client = new ToolDebugClient(new Uri("ws://127.0.0.1:1/ws"), "t", connect: () => pair.Client);
+        using var cts = new CancellationTokenSource();
+        await client.StartAsync(cts.Token);
+        try
+        {
+            var hello = await pair.Server.ReceiveTextAsync(TimeSpan.FromSeconds(2));
+            Assert.Contains("\"hello\"", hello);
+
+            // 构造 >4KB 的 req：前缀 + ASCII 填充恰好 4095 字节，让 3 字节的「中」横跨第 1 片（4096 字节）与第 2 片的边界
+            var prefix = "{\"type\":\"req\",\"id\":\"r-big\",\"op\":\"tools\",\"pad\":\"";
+            var expectedPad = new string('a', 4095 - Encoding.UTF8.GetByteCount(prefix)) + "中文";
+            var payload = prefix + expectedPad + "\"}";
+            Assert.True(Encoding.UTF8.GetByteCount(payload) > 4096, "载荷应超过 4KB 才能跨接收缓冲区边界");
+
+            await pair.Server.SendFragmentedTextAsync(payload, chunkSize: 4096);
+
+            string? seenPad = null;
+            var handled = 0;
+            var deadline = DateTime.UtcNow.AddSeconds(2);
+            while (handled == 0 && DateTime.UtcNow < deadline)
+            {
+                handled += await client.PumpAsync((req, _) =>
+                {
+                    seenPad = req["pad"]?.GetValue<string>();
+                    return Task.FromResult(new JsonObject
+                    {
+                        ["id"] = req["id"]!.GetValue<string>(),
+                        ["ok"] = true,
+                    });
+                }, CancellationToken.None);
+                if (handled == 0) await Task.Delay(20);
+            }
+
+            Assert.Equal(1, handled);
+            Assert.Equal(expectedPad, seenPad); // 跨帧多字节字符不得被拆坏成 U+FFFD
+            Assert.False(seenPad!.Contains('\uFFFD'));
+
+            var res = JsonNode.Parse(await pair.Server.ReceiveTextAsync(TimeSpan.FromSeconds(2)))!.AsObject();
+            Assert.Equal("res", res["type"]!.GetValue<string>());
+            Assert.Equal("r-big", res["id"]!.GetValue<string>());
+            Assert.True(res["ok"]!.GetValue<bool>());
+        }
+        finally
+        {
+            await client.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task D1_ws_client_pump_reports_bridge_failed_when_handler_returns_null()
+    {
+        var pair = new FakeWebSocketPair();
+        var client = new ToolDebugClient(new Uri("ws://127.0.0.1:1/ws"), "t", connect: () => pair.Client);
+        using var cts = new CancellationTokenSource();
+        await client.StartAsync(cts.Token);
+        try
+        {
+            var hello = await pair.Server.ReceiveTextAsync(TimeSpan.FromSeconds(2));
+            Assert.Contains("\"hello\"", hello);
+
+            await pair.Server.SendTextAsync("{\"type\":\"req\",\"id\":\"r-null\",\"op\":\"tools\"}");
+
+            var handled = 0;
+            var deadline = DateTime.UtcNow.AddSeconds(2);
+            while (handled == 0 && DateTime.UtcNow < deadline)
+            {
+                handled += await client.PumpAsync((_, _) => Task.FromResult<JsonObject>(null!), CancellationToken.None);
+                if (handled == 0) await Task.Delay(20);
+            }
+
+            Assert.Equal(1, handled);
+
+            var res = JsonNode.Parse(await pair.Server.ReceiveTextAsync(TimeSpan.FromSeconds(2)))!.AsObject();
+            Assert.Equal("res", res["type"]!.GetValue<string>());
+            Assert.Equal("r-null", res["id"]!.GetValue<string>());
+            Assert.False(res["ok"]!.GetValue<bool>());
+            Assert.Equal("bridge_failed", res["error"]!["code"]!.GetValue<string>());
+            Assert.False(string.IsNullOrEmpty(res["error"]!["message"]!.GetValue<string>()));
+        }
+        finally
+        {
+            await client.DisposeAsync();
+        }
+    }
+
     // ═════════════════════════════ 夹具 ═════════════════════════════
 
     private static string TextOf(IReadOnlyList<ContentBlock> blocks)
@@ -668,7 +757,7 @@ public class SamplesTests
     /// <summary>测试用内存双工 WebSocket 端：<c>SendAsync</c> 把 UTF-8 文本帧写入对端收件队列并释放信号量，不走网络。</summary>
     private sealed class FakeWebSocket : WebSocket
     {
-        private readonly ConcurrentQueue<string> _incoming = new ConcurrentQueue<string>();
+        private readonly ConcurrentQueue<(byte[] Bytes, bool EndOfMessage)> _incoming = new ConcurrentQueue<(byte[] Bytes, bool EndOfMessage)>();
         private readonly SemaphoreSlim _signal = new SemaphoreSlim(0);
         private int _closed;
         private int _state = (int)WebSocketState.Open;
@@ -718,19 +807,18 @@ public class SamplesTests
                 throw new WebSocketException("FakeWebSocket 已关闭");
             }
 
-            if (!_incoming.TryDequeue(out var text))
+            if (!_incoming.TryDequeue(out var frame))
             {
                 throw new InvalidOperationException("FakeWebSocket 收件队列为空");
             }
 
-            var bytes = Encoding.UTF8.GetBytes(text);
-            if (bytes.Length > buffer.Count)
+            if (frame.Bytes.Length > buffer.Count)
             {
                 throw new InvalidOperationException("FakeWebSocket 测试帧超过接收缓冲区");
             }
 
-            Buffer.BlockCopy(bytes, 0, buffer.Array!, buffer.Offset, bytes.Length);
-            return new WebSocketReceiveResult(bytes.Length, WebSocketMessageType.Text, endOfMessage: true);
+            Buffer.BlockCopy(frame.Bytes, 0, buffer.Array!, buffer.Offset, frame.Bytes.Length);
+            return new WebSocketReceiveResult(frame.Bytes.Length, WebSocketMessageType.Text, endOfMessage: frame.EndOfMessage);
         }
 
         public override Task SendAsync(ArraySegment<byte> buffer, WebSocketMessageType messageType, bool endOfMessage, CancellationToken cancellationToken)
@@ -746,8 +834,9 @@ public class SamplesTests
             }
 
             var peer = Peer ?? throw new InvalidOperationException("FakeWebSocket 未连接对端");
-            var text = Encoding.UTF8.GetString(buffer.Array!, buffer.Offset, buffer.Count);
-            peer._incoming.Enqueue(text);
+            var bytes = new byte[buffer.Count];
+            Buffer.BlockCopy(buffer.Array!, buffer.Offset, bytes, 0, buffer.Count);
+            peer._incoming.Enqueue((bytes, true));
             peer._signal.Release();
             return Task.CompletedTask;
         }
@@ -755,6 +844,33 @@ public class SamplesTests
         /// <summary>对端视角的测试辅助：直接发一条文本帧给我（等价于对端调用 <c>SendAsync</c>）。</summary>
         public Task SendTextAsync(string text)
             => SendAsync(new ArraySegment<byte>(Encoding.UTF8.GetBytes(text)), WebSocketMessageType.Text, endOfMessage: true, CancellationToken.None);
+
+        /// <summary>测试辅助：按 UTF-8 字节把一条文本切成若干分片帧发给对端（仅最后一片 <c>endOfMessage</c> 为 true）。</summary>
+        public Task SendFragmentedTextAsync(string text, int chunkSize)
+        {
+            if (_closed != 0 || State != WebSocketState.Open)
+            {
+                throw new WebSocketException("FakeWebSocket 已关闭");
+            }
+
+            if (chunkSize <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(chunkSize));
+            }
+
+            var peer = Peer ?? throw new InvalidOperationException("FakeWebSocket 未连接对端");
+            var bytes = Encoding.UTF8.GetBytes(text);
+            for (var offset = 0; offset < bytes.Length; offset += chunkSize)
+            {
+                var count = Math.Min(chunkSize, bytes.Length - offset);
+                var chunk = new byte[count];
+                Buffer.BlockCopy(bytes, offset, chunk, 0, count);
+                peer._incoming.Enqueue((chunk, offset + count == bytes.Length));
+                peer._signal.Release();
+            }
+
+            return Task.CompletedTask;
+        }
 
         /// <summary>测试辅助：等我发出的下一条文本帧；超时抛 <see cref="OperationCanceledException"/>。</summary>
         public async Task<string> ReceiveTextAsync(TimeSpan timeout)

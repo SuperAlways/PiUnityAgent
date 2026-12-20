@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.IO;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -19,7 +20,8 @@ namespace PiUnityAgent.Samples.D1_ToolDebugBridge
     /// （<see cref="StartAsync"/> 立即返回）；<see cref="PumpAsync"/> 只做「出队 → 调 handler → 发响应」，应压在宿主主线程上调用
     /// （handler 里的工具可能碰 UnityEngine）；<see cref="DisposeAsync"/> 只取消 + 中止连接，不等待后台循环（避免自等死锁）。</para>
     /// <para>收帧容错：非 JSON、非对象、<c>type</c> 不是 <c>req</c> 的帧一律忽略，不中断接收循环；多帧消息（未置
-    /// <c>EndOfMessage</c>）用 4KB 缓冲区 + <see cref="StringBuilder"/> 拼成整条文本后再解析。断线 / 连接失败时清空未处理的队列，
+    /// <c>EndOfMessage</c>）用 4KB 缓冲区逐片收字节，先累计到整条消息结束再一次性按 UTF-8 解码（多字节字符即使跨 4KB
+    /// 分块边界也不会被拆坏）。断线 / 连接失败时清空未处理的队列，
     /// 按 1s → 2s → 5s 退避重连（取消令牌触发即退出）。</para>
     /// <para>连接建立后的第一帧固定为 hello：
     /// <c>{"type":"hello","role":"mod","client":"piunityagent-tool-probe","version":1}</c>；默认连接方式把 <c>token</c>
@@ -72,8 +74,8 @@ namespace PiUnityAgent.Samples.D1_ToolDebugBridge
         }
 
         /// <summary>在宿主线程上泵出至多 4 条排队请求：逐条调用 <paramref name="handler"/>，把响应标成 <c>type = "res"</c> 后写回对端。</summary>
-        /// <param name="handler">请求处理器（如 <see cref="ToolDebugDispatcher.HandleAsync"/>）；抛出的普通异常被包成
-        /// <c>{ type:"res", id, ok:false, error:{ code:"bridge_failed", message } }</c> 发回，<see cref="OperationCanceledException"/> 原样上抛。</param>
+        /// <param name="handler">请求处理器（如 <see cref="ToolDebugDispatcher.HandleAsync"/>）；抛出的普通异常或返回 <c>null</c>
+        /// 都包成 <c>{ type:"res", id, ok:false, error:{ code:"bridge_failed", message } }</c> 发回，<see cref="OperationCanceledException"/> 原样上抛。</param>
         /// <param name="ct">取消令牌（传给 handler 与发送）。</param>
         /// <returns>本次实际处理的请求条数（0..4）；未连接时直接返回 0（队列留给重连成功之后的调用）。</returns>
         /// <exception cref="ArgumentNullException"><paramref name="handler"/> 为 <c>null</c>。</exception>
@@ -92,10 +94,11 @@ namespace PiUnityAgent.Samples.D1_ToolDebugBridge
             var processed = 0;
             while (processed < 4 && _queue.TryDequeue(out var req))
             {
-                JsonObject resp;
+                JsonObject? resp;
                 try
                 {
-                    resp = await handler(req, ct).ConfigureAwait(false);
+                    // 刻意不 ConfigureAwait(false)：同一次泵的第 2–4 条请求 handler 必须回到调用方（宿主主线程）的上下文执行。
+                    resp = await handler(req, ct);
                 }
                 catch (OperationCanceledException)
                 {
@@ -103,21 +106,16 @@ namespace PiUnityAgent.Samples.D1_ToolDebugBridge
                 }
                 catch (Exception e)
                 {
-                    resp = new JsonObject
-                    {
-                        ["type"] = "res",
-                        ["id"] = ReadString(req, "id"),
-                        ["ok"] = false,
-                        ["error"] = new JsonObject
-                        {
-                            ["code"] = "bridge_failed",
-                            ["message"] = e.Message,
-                        },
-                    };
+                    resp = BuildBridgeFailed(req, e.Message);
+                }
+
+                if (resp is null)
+                {
+                    resp = BuildBridgeFailed(req, "handler 返回了 null。");
                 }
 
                 resp["type"] = "res";
-                await SendTextAsync(resp.ToJsonString(), ct).ConfigureAwait(false);
+                await SendTextAsync(resp.ToJsonString(), ct);
                 processed++;
             }
 
@@ -244,7 +242,7 @@ namespace PiUnityAgent.Samples.D1_ToolDebugBridge
         private async Task ReceiveLoopAsync(WebSocket ws, CancellationToken ct)
         {
             var buffer = new byte[4096];
-            var builder = new StringBuilder();
+            using var pending = new MemoryStream();
             while (!ct.IsCancellationRequested && ws.State == WebSocketState.Open)
             {
                 var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct).ConfigureAwait(false);
@@ -255,13 +253,13 @@ namespace PiUnityAgent.Samples.D1_ToolDebugBridge
 
                 if (result.MessageType != WebSocketMessageType.Text)
                 {
-                    builder.Length = 0;
+                    pending.SetLength(0);
                     continue;
                 }
 
                 if (result.Count > 0)
                 {
-                    builder.Append(Encoding.UTF8.GetString(buffer, 0, result.Count));
+                    pending.Write(buffer, 0, result.Count);
                 }
 
                 if (!result.EndOfMessage)
@@ -269,8 +267,9 @@ namespace PiUnityAgent.Samples.D1_ToolDebugBridge
                     continue;
                 }
 
-                var text = builder.ToString();
-                builder.Length = 0;
+                // 整条消息的原始字节收齐后只解码一次：多字节 UTF-8 字符即使跨 4KB 分块边界也不会被拆成两半。
+                var text = Encoding.UTF8.GetString(pending.GetBuffer(), 0, (int)pending.Length);
+                pending.SetLength(0);
                 DispatchFrame(text);
             }
         }
@@ -320,7 +319,8 @@ namespace PiUnityAgent.Samples.D1_ToolDebugBridge
 
         // ───────────────────────── 发送 ─────────────────────────
 
-        /// <summary>向当前连接发一条文本帧；未连接 / 非 Open 状态直接返回（不抛）。</summary>
+        /// <summary>向当前连接发一条文本帧；未连接 / 非 Open 状态直接返回（不抛），发送期断线异常
+        /// （<see cref="WebSocketException"/> / <see cref="ObjectDisposedException"/>）同样吞掉不抛。</summary>
         private async Task SendTextAsync(string text, CancellationToken ct)
         {
             var ws = _socket;
@@ -329,7 +329,17 @@ namespace PiUnityAgent.Samples.D1_ToolDebugBridge
                 return;
             }
 
-            await SendTextAsync(ws, text, ct).ConfigureAwait(false);
+            try
+            {
+                await SendTextAsync(ws, text, ct).ConfigureAwait(false);
+            }
+            catch (WebSocketException)
+            {
+                // 检查与发送之间连接断了：宿主循环不应被这种发送期竞争异常打断。
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
 
         /// <summary>向指定连接发一条文本帧（串行化于 <see cref="_sendLock"/>；hello 用）。</summary>
@@ -349,6 +359,22 @@ namespace PiUnityAgent.Samples.D1_ToolDebugBridge
             {
                 _sendLock.Release();
             }
+        }
+
+        /// <summary>合成一条 <c>bridge_failed</c> 响应（handler 抛普通异常 / 返回 null 时共用同一形状）。</summary>
+        private static JsonObject BuildBridgeFailed(JsonObject request, string message)
+        {
+            return new JsonObject
+            {
+                ["type"] = "res",
+                ["id"] = ReadString(request, "id"),
+                ["ok"] = false,
+                ["error"] = new JsonObject
+                {
+                    ["code"] = "bridge_failed",
+                    ["message"] = message,
+                },
+            };
         }
 
         private static string ReadString(JsonObject request, string key)
