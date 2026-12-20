@@ -17,6 +17,7 @@ using PiUnityAgent.Hosts.Tests.Testing;
 using PiUnityAgent.Runtime.Contracts;
 using PiUnityAgent.Runtime.Entries;
 using PiUnityAgent.Runtime.Types;
+using PiUnityAgent.Samples.D1_ToolDebugBridge;
 using PiUnityAgent.Samples.L1_Encyclopedia;
 using PiUnityAgent.Samples.L2_ToolPolicy;
 using PiUnityAgent.Samples.L3_UiProjector;
@@ -63,8 +64,8 @@ public class SamplesTests
         Assert.DoesNotContain("PiUnityAgent.Ai", only, StringComparison.Ordinal);
         Assert.DoesNotContain("PiUnityAgent.Core", only, StringComparison.Ordinal);
 
-        // 三个样例目录 + README 都在（T56：三个样例目录存在）
-        foreach (var dir in new[] { "L1_Encyclopedia", "L2_ToolPolicy", "L3_UiProjector" })
+        // 样例目录（L1–L3 + D1）与 README 都在（T56：样例目录存在）
+        foreach (var dir in new[] { "L1_Encyclopedia", "L2_ToolPolicy", "L3_UiProjector", "D1_ToolDebugBridge" })
         {
             var full = Path.Combine(repoRoot, "samples", dir);
             Assert.True(Directory.Exists(full), "缺少样例目录：" + full);
@@ -127,11 +128,12 @@ public class SamplesTests
             .Where(t => !t.IsDefined(typeof(CompilerGeneratedAttribute), inherit: false))
             .ToList();
 
-        // 四个样例类型都在，且扫描不是空集
+        // 样例类型都在（L1–L3 + D1），且扫描不是空集
         Assert.Contains(typeof(EncyclopediaTool), sampleTypes);
         Assert.Contains(typeof(ToolPolicyExtension), sampleTypes);
         Assert.Contains(typeof(UiProjector), sampleTypes);
         Assert.Contains(typeof(ChatItem), sampleTypes);
+        Assert.Contains(typeof(ToolDebugDispatcher), sampleTypes);
 
         foreach (var type in sampleTypes)
         {
@@ -433,6 +435,111 @@ public class SamplesTests
         }
 
         Assert.Throws<ArgumentNullException>(() => new UiProjector(null!));
+    }
+
+    // ═════════════════════════════ D1 调试桥（dispatcher） ═════════════════════════════
+
+    [Fact]
+    public async Task D1_dispatcher_lists_tools_and_calls_with_allowlist_before_model()
+    {
+        using var temp = E2ETestKit.NewTempRoot();
+        var transport = new ScriptedTransport();
+        var (host, _) = E2ETestKit.NewHost(temp.Root, transport.Transport);
+        try
+        {
+            var stub = new StubTool("second_tool");
+            var session = await E2ETestKit.NewSessionAsync(host, "yaolao/chat", E2ETestKit.DefaultProviderId, E2ETestKit.DefaultModelId,
+                tools: new ITool[]
+                {
+                    new EncyclopediaTool(new Dictionary<string, string>(StringComparer.Ordinal) { ["药老"] = "药老，本名药尘，八品炼药师。" }),
+                    stub,
+                },
+                systemPrompt: "调试桥测试人设");
+            var dispatcher = new ToolDebugDispatcher(session, new ToolDebugOptions { AllowedTools = new[] { "query_encyclopedia" } });
+
+            var tools = await dispatcher.HandleAsync(new JsonObject { ["id"] = "t-1", ["op"] = "tools" }, Ct);
+            Assert.True(tools["ok"]!.GetValue<bool>());
+            Assert.Equal("t-1", tools["id"]!.GetValue<string>());
+            Assert.Equal("tools", tools["op"]!.GetValue<string>());
+            var list = tools["result"]!["tools"]!.AsArray();
+            var enc = Assert.Single(list.OfType<JsonObject>(), t => t["name"]!.GetValue<string>() == "query_encyclopedia");
+            Assert.True(enc["allowed"]!.GetValue<bool>());
+            Assert.NotNull(enc["parameterSchema"]);
+            var other = Assert.Single(list.OfType<JsonObject>(), t => t["name"]!.GetValue<string>() == "second_tool");
+            Assert.False(other["allowed"]!.GetValue<bool>());
+
+            var call = await dispatcher.HandleAsync(new JsonObject
+            {
+                ["id"] = "t-2", ["op"] = "call", ["tool"] = "query_encyclopedia",
+                ["args"] = new JsonObject { ["name"] = "药老" },
+            }, Ct);
+            Assert.True(call["ok"]!.GetValue<bool>());
+            Assert.False(call["result"]!["isError"]!.GetValue<bool>());
+            Assert.Contains("八品炼药师", call["result"]!["text"]!.GetValue<string>());
+            Assert.True(call["elapsedMs"]!.GetValue<long>() >= 0);
+            Assert.False(string.IsNullOrEmpty(call["session"]!["phase"]!.GetValue<string>()));
+            Assert.Empty(transport.Requests);
+
+            var denied = await dispatcher.HandleAsync(new JsonObject { ["op"] = "call", ["tool"] = "second_tool" }, Ct);
+            Assert.False(denied["ok"]!.GetValue<bool>());
+            Assert.Equal("tool_not_allowed", denied["error"]!["code"]!.GetValue<string>());
+            Assert.Equal(0, stub.CallCount);
+
+            var d2 = new ToolDebugDispatcher(session, new ToolDebugOptions { AllowedTools = new[] { "no_such_tool" } });
+            var unknown = await d2.HandleAsync(new JsonObject { ["op"] = "call", ["tool"] = "no_such_tool" }, Ct);
+            Assert.Equal("unknown_tool", unknown["error"]!["code"]!.GetValue<string>());
+
+            foreach (var bad in new[]
+            {
+                new JsonObject { ["op"] = "call", ["args"] = new JsonObject() },
+                new JsonObject { ["op"] = "call", ["tool"] = "query_encyclopedia", ["args"] = new JsonArray() },
+                new JsonObject { ["op"] = "call", ["tool"] = 123 },
+                new JsonObject { ["op"] = "nope" },
+                new JsonObject(),
+            })
+            {
+                var r = await dispatcher.HandleAsync(bad, Ct);
+                Assert.False(r["ok"]!.GetValue<bool>(), "应 bad_request: " + bad.ToJsonString());
+                Assert.Equal("bad_request", r["error"]!["code"]!.GetValue<string>());
+            }
+            Assert.Equal(0, stub.CallCount);
+        }
+        finally
+        {
+            await host.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task D1_dispatcher_truncates_text_and_bridges_disposed_session()
+    {
+        using var temp = E2ETestKit.NewTempRoot();
+        var transport = new ScriptedTransport();
+        var (host, _) = E2ETestKit.NewHost(temp.Root, transport.Transport);
+        var session = await E2ETestKit.NewSessionAsync(host, "yaolao/chat", E2ETestKit.DefaultProviderId, E2ETestKit.DefaultModelId,
+            tools: new ITool[]
+            {
+                new EncyclopediaTool(new Dictionary<string, string>(StringComparer.Ordinal) { ["长"] = new string('甲', 30) }),
+            });
+        var dispatcher = new ToolDebugDispatcher(session, new ToolDebugOptions
+        {
+            AllowedTools = new[] { "query_encyclopedia" },
+            MaxTextChars = 5,
+        });
+
+        var call = await dispatcher.HandleAsync(new JsonObject
+        {
+            ["op"] = "call", ["tool"] = "query_encyclopedia", ["args"] = new JsonObject { ["name"] = "长" },
+        }, Ct);
+        var text = call["result"]!["text"]!.GetValue<string>();
+        Assert.StartsWith("甲甲甲甲甲", text);
+        Assert.Contains("已截断", text);
+
+        await host.DisposeAsync();
+        var after = await dispatcher.HandleAsync(new JsonObject { ["op"] = "tools" }, Ct);
+        Assert.False(after["ok"]!.GetValue<bool>());
+        Assert.Equal("bridge_failed", after["error"]!["code"]!.GetValue<string>());
+        Assert.IsType<JsonObject>(after["session"]);
     }
 
     // ═════════════════════════════ 夹具 ═════════════════════════════
