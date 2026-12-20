@@ -117,7 +117,7 @@ dotnet build -v q --nologo
 dotnet test --nologo
 ```
 
-- **示例**：[`samples/`](samples/README.md) 有 L1–L3 三件可复制成品（只实现 `ITool` 的查询工具 / `IExtension` 工具策略拦截 / 流式 UI 投影 starter）——复制子目录即可，只依赖 `PiUnityAgent.Runtime`。
+- **示例**：[`samples/`](samples/README.md) 有 L1–L3 三件可复制成品（只实现 `ITool` 的查询工具 / `IExtension` 工具策略拦截 / 流式 UI 投影 starter）——复制子目录即可，只依赖 `PiUnityAgent.Runtime`。另有开发期样例 D1 ToolDebugBridge（外部脚本经本地 hub 的出站 WS 直调会话工具 / 看上下文预览与 trace，不经过模型、不进 src/）。
 - **Unity 接入**：把 `src/PiUnityAgent.{Ai,Core,Runtime,Hosts}/bin/Release/netstandard2.1/*.dll`、`third_party/UnityLlmTransport` 的两个 DLL、NuGet 依赖与 `PiUnityHostBehaviour.cs` + UWR 源码放进 Unity 工程（步骤见 [`src/PiUnityAgent.Hosts.Unity/README.md`](src/PiUnityAgent.Hosts.Unity/README.md)）。
 - **文档入口**：[`docs/PROGRESS.md`](docs/PROGRESS.md)（先看：现在在哪 / 已定死什么 / 下一步 / 风险）· [`docs/README.md`](docs/README.md)（全索引）· [`docs/00-项目定位与边界.md`](docs/00-项目定位与边界.md) · [`docs/28-工作区与文件工具.md`](docs/28-工作区与文件工具.md) · [`docs/39-P5实施拆分.md`](docs/39-P5实施拆分.md) · [`docs/DECISIONS.md`](docs/DECISIONS.md)（402 条）· [`docs/TODO-设计待办.md`](docs/TODO-设计待办.md)。
 
@@ -139,7 +139,7 @@ PiUnityAgent/
 │  ├─ PiUnityAgent.Hosts.Net8/    # .NET 8 宿主：Net8Host（HttpClient + DPAPI）
 │  ├─ PiUnityAgent.Hosts.Unity/   # Unity 胶水源码 PiUnityHostBehaviour.cs + README（不进 slnx）
 │  └─ PiUnityAgent.Runtime.Probe/ # 薄切片探针（形状参考，非实现基线）
-├─ samples/                       # L1_Encyclopedia / L2_ToolPolicy / L3_UiProjector（可编译的最小示例）
+├─ samples/                       # L1_Encyclopedia / L2_ToolPolicy / L3_UiProjector（可编译的最小示例）/ D1_ToolDebugBridge（开发期调试桥）
 ├─ tests/
 │  ├─ PiUnityAgent.Ai.Tests/         # 1234
 │  ├─ PiUnityAgent.Core.Tests/       # 98

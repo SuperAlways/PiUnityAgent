@@ -198,6 +198,8 @@ public sealed class RelationshipGuard : IExtension
 
 `samples/` 下的每个目录都是**一件成品**，不是一个库。**P5.9 交付（2026-12-16）**：`samples/` 在**仓库根**（不是 `src/PiUnityAgent.Samples/`——`39`/`26` 判，`25` 已回改）；实际样例三个：`L1_Encyclopedia/`（`EncyclopediaTool : ITool`）、`L2_ToolPolicy/`（`ToolPolicyExtension : IExtension`：`OnBeforeToolCall` 拦截 + `On(ToolEnded)` 订阅 + `AppendEntry("sample.tool_policy_audit", …)`）、`L3_UiProjector/`（`ChatItem` + `UiProjector`：读 `Messages` + `GetCurrentPartialAsync` 合并 streaming；目录含自包含 `IsExternalInit.cs` 垫片——整目录复制即自包含，工程已有同名垫片就删掉那份）；索引与规则见 `samples/README.md`；`L4` 不提供示例代码（只写 README）。
 
+> **D1 不属于 L0–L4 阶梯**（D = 开发期工具）——`samples/D1_ToolDebugBridge/` + `tools/dev-hub/` 让外部脚本实机直调工具/看上下文与 trace，白名单默认空，只放只读工具，详见 `samples/README.md`。
+
 ```bash
 cp -r samples/L1_Encyclopedia MyMod/Extensions/L1_Encyclopedia
 ```
