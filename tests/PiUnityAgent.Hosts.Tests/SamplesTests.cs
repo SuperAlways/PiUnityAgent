@@ -542,6 +542,77 @@ public class SamplesTests
         Assert.IsType<JsonObject>(after["session"]);
     }
 
+    [Fact]
+    public async Task D1_dispatcher_context_and_trace()
+    {
+        using var temp = E2ETestKit.NewTempRoot();
+        var transport = new ScriptedTransport(
+            E2ETestKit.ToolCallScript("query_encyclopedia", "{\"name\":\"药老\"}"),
+            E2ETestKit.TextScript("查到了"));
+        var (host, _) = E2ETestKit.NewHost(temp.Root, transport.Transport);
+        try
+        {
+            var session = await E2ETestKit.NewSessionAsync(host, "yaolao/chat", E2ETestKit.DefaultProviderId, E2ETestKit.DefaultModelId,
+                tools: new ITool[]
+                {
+                    new EncyclopediaTool(new Dictionary<string, string>(StringComparer.Ordinal) { ["药老"] = "药老，本名药尘，八品炼药师。" }),
+                },
+                systemPrompt: "调试桥测试人设");
+            var dispatcher = new ToolDebugDispatcher(session);
+            var run = await session.RunAsync(new UserTrigger("hi"), Ct);
+            Assert.Equal(RunStatus.Completed, run.Status);
+
+            var ctx = await dispatcher.HandleAsync(new JsonObject { ["op"] = "context", ["limit"] = 3 }, Ct);
+            Assert.True(ctx["ok"]!.GetValue<bool>());
+            Assert.Contains("调试桥测试人设", ctx["result"]!["systemPrompt"]!.GetValue<string>());
+            var ctxTools = ctx["result"]!["tools"]!.AsArray().Select(n => n!.GetValue<string>()).ToList();
+            Assert.Contains("query_encyclopedia", ctxTools);
+            Assert.True(ctx["result"]!["messageCount"]!.GetValue<int>() >= 3);
+            Assert.True(ctx["result"]!["messages"]!.AsArray().Count <= 3);
+
+            var trace = await dispatcher.HandleAsync(new JsonObject { ["op"] = "trace", ["limit"] = 10 }, Ct);
+            Assert.True(trace["ok"]!.GetValue<bool>());
+            var messages = trace["result"]!["messages"]!.AsArray().OfType<JsonObject>().ToList();
+            var toolResult = Assert.Single(messages, m => m["role"]!.GetValue<string>() == "toolResult");
+            Assert.Equal("query_encyclopedia", toolResult["toolName"]!.GetValue<string>());
+            Assert.False(toolResult["isError"]!.GetValue<bool>());
+            Assert.Contains("八品炼药师", toolResult["text"]!.GetValue<string>());
+            var assistantWithCall = Assert.Single(
+                messages, m => m["toolCalls"] is JsonArray arr && arr.Any(n => n!.GetValue<string>() == "query_encyclopedia"));
+            Assert.Equal("assistant", assistantWithCall["role"]!.GetValue<string>());
+            if (session.SessionFile is not null)
+                Assert.Equal(session.SessionFile, trace["result"]!["sessionFile"]!.GetValue<string>());
+        }
+        finally
+        {
+            await host.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    public async Task D1_dispatcher_clamps_limits()
+    {
+        using var temp = E2ETestKit.NewTempRoot();
+        var transport = new ScriptedTransport();
+        var (host, _) = E2ETestKit.NewHost(temp.Root, transport.Transport);
+        try
+        {
+            var session = await E2ETestKit.NewSessionAsync(host, "yaolao/chat", E2ETestKit.DefaultProviderId, E2ETestKit.DefaultModelId);
+            var dispatcher = new ToolDebugDispatcher(session);
+            var neg = await dispatcher.HandleAsync(new JsonObject { ["op"] = "trace", ["limit"] = -1 }, Ct);
+            Assert.True(neg["ok"]!.GetValue<bool>());
+            Assert.Empty(neg["result"]!["messages"]!.AsArray());
+            var str = await dispatcher.HandleAsync(new JsonObject { ["op"] = "trace", ["limit"] = "x" }, Ct);
+            Assert.True(str["ok"]!.GetValue<bool>());               // 非数字 → 默认 30，不抛
+            var huge = await dispatcher.HandleAsync(new JsonObject { ["op"] = "context", ["limit"] = 9999 }, Ct);
+            Assert.True(huge["ok"]!.GetValue<bool>());              // 超大 → clamp 200，不抛
+        }
+        finally
+        {
+            await host.DisposeAsync();
+        }
+    }
+
     // ═════════════════════════════ 夹具 ═════════════════════════════
 
     private static string TextOf(IReadOnlyList<ContentBlock> blocks)
