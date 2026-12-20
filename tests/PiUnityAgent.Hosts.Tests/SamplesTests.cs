@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net.WebSockets;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -134,6 +136,7 @@ public class SamplesTests
         Assert.Contains(typeof(UiProjector), sampleTypes);
         Assert.Contains(typeof(ChatItem), sampleTypes);
         Assert.Contains(typeof(ToolDebugDispatcher), sampleTypes);
+        Assert.Contains(typeof(ToolDebugClient), sampleTypes);
 
         foreach (var type in sampleTypes)
         {
@@ -613,10 +616,169 @@ public class SamplesTests
         }
     }
 
+    // ═════════════════════════════ D1 调试桥（ws client） ═════════════════════════════
+
+    [Fact]
+    public async Task D1_ws_client_roundtrip_ignores_garbage_and_unknown_frames()
+    {
+        var pair = new FakeWebSocketPair();
+        var client = new ToolDebugClient(new Uri("ws://127.0.0.1:1/ws"), "t", connect: () => pair.Client);
+        using var cts = new CancellationTokenSource();
+        await client.StartAsync(cts.Token);
+
+        // 客户端连上后先发 hello
+        var hello = await pair.Server.ReceiveTextAsync(TimeSpan.FromSeconds(2));
+        Assert.Contains("\"hello\"", hello);
+        Assert.Contains("\"role\":\"mod\"", hello);
+
+        // 垃圾帧 / 未知 type 帧都不得中断连接
+        await pair.Server.SendTextAsync("not json");
+        await pair.Server.SendTextAsync("{\"type\":\"hello_ack\"}");
+        await pair.Server.SendTextAsync("{\"type\":\"req\",\"id\":\"r-1\",\"op\":\"tools\"}");
+
+        var handled = 0;
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        while (handled == 0 && DateTime.UtcNow < deadline)
+        {
+            handled += await client.PumpAsync((req, _) => Task.FromResult(new JsonObject
+            {
+                ["id"] = req["id"]!.GetValue<string>(),
+                ["op"] = req["op"]!.GetValue<string>(),
+                ["ok"] = true,
+                ["result"] = new JsonObject { ["tools"] = new JsonArray() },
+            }), CancellationToken.None);
+            if (handled == 0) await Task.Delay(20);
+        }
+        Assert.Equal(1, handled);
+
+        var res = JsonNode.Parse(await pair.Server.ReceiveTextAsync(TimeSpan.FromSeconds(2)))!.AsObject();
+        Assert.Equal("res", res["type"]!.GetValue<string>());
+        Assert.Equal("r-1", res["id"]!.GetValue<string>());
+        Assert.True(res["ok"]!.GetValue<bool>());
+        Assert.NotNull(res["result"]!["tools"]);
+
+        await client.DisposeAsync(); // 不得挂
+    }
+
     // ═════════════════════════════ 夹具 ═════════════════════════════
 
     private static string TextOf(IReadOnlyList<ContentBlock> blocks)
         => string.Concat(blocks.OfType<TextContent>().Select(block => block.Text));
+
+    /// <summary>测试用内存双工 WebSocket 端：<c>SendAsync</c> 把 UTF-8 文本帧写入对端收件队列并释放信号量，不走网络。</summary>
+    private sealed class FakeWebSocket : WebSocket
+    {
+        private readonly ConcurrentQueue<string> _incoming = new ConcurrentQueue<string>();
+        private readonly SemaphoreSlim _signal = new SemaphoreSlim(0);
+        private int _closed;
+        private int _state = (int)WebSocketState.Open;
+
+        public FakeWebSocket? Peer { get; set; }
+
+        public override WebSocketCloseStatus? CloseStatus => null;
+
+        public override string? CloseStatusDescription => null;
+
+        public override WebSocketState State => (WebSocketState)Volatile.Read(ref _state);
+
+        public override string? SubProtocol => null;
+
+        public override void Abort()
+        {
+            _closed = 1;
+            Volatile.Write(ref _state, (int)WebSocketState.Aborted);
+            _signal.Release();
+        }
+
+        public override Task CloseAsync(WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken)
+        {
+            _closed = 1;
+            Volatile.Write(ref _state, (int)WebSocketState.Closed);
+            return Task.CompletedTask;
+        }
+
+        public override Task CloseOutputAsync(WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken cancellationToken)
+        {
+            _closed = 1;
+            Volatile.Write(ref _state, (int)WebSocketState.Closed);
+            return Task.CompletedTask;
+        }
+
+        public override void Dispose()
+        {
+            _closed = 1;
+            Volatile.Write(ref _state, (int)WebSocketState.Closed);
+        }
+
+        public override async Task<WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken cancellationToken)
+        {
+            await _signal.WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (_closed != 0)
+            {
+                throw new WebSocketException("FakeWebSocket 已关闭");
+            }
+
+            if (!_incoming.TryDequeue(out var text))
+            {
+                throw new InvalidOperationException("FakeWebSocket 收件队列为空");
+            }
+
+            var bytes = Encoding.UTF8.GetBytes(text);
+            if (bytes.Length > buffer.Count)
+            {
+                throw new InvalidOperationException("FakeWebSocket 测试帧超过接收缓冲区");
+            }
+
+            Buffer.BlockCopy(bytes, 0, buffer.Array!, buffer.Offset, bytes.Length);
+            return new WebSocketReceiveResult(bytes.Length, WebSocketMessageType.Text, endOfMessage: true);
+        }
+
+        public override Task SendAsync(ArraySegment<byte> buffer, WebSocketMessageType messageType, bool endOfMessage, CancellationToken cancellationToken)
+        {
+            if (_closed != 0 || State != WebSocketState.Open)
+            {
+                throw new WebSocketException("FakeWebSocket 已关闭");
+            }
+
+            if (messageType != WebSocketMessageType.Text || !endOfMessage)
+            {
+                throw new NotSupportedException("FakeWebSocket 只支持整帧文本");
+            }
+
+            var peer = Peer ?? throw new InvalidOperationException("FakeWebSocket 未连接对端");
+            var text = Encoding.UTF8.GetString(buffer.Array!, buffer.Offset, buffer.Count);
+            peer._incoming.Enqueue(text);
+            peer._signal.Release();
+            return Task.CompletedTask;
+        }
+
+        /// <summary>对端视角的测试辅助：直接发一条文本帧给我（等价于对端调用 <c>SendAsync</c>）。</summary>
+        public Task SendTextAsync(string text)
+            => SendAsync(new ArraySegment<byte>(Encoding.UTF8.GetBytes(text)), WebSocketMessageType.Text, endOfMessage: true, CancellationToken.None);
+
+        /// <summary>测试辅助：等我发出的下一条文本帧；超时抛 <see cref="OperationCanceledException"/>。</summary>
+        public async Task<string> ReceiveTextAsync(TimeSpan timeout)
+        {
+            using var timeoutCts = new CancellationTokenSource(timeout);
+            var buffer = new byte[64 * 1024];
+            var result = await ReceiveAsync(new ArraySegment<byte>(buffer), timeoutCts.Token);
+            return Encoding.UTF8.GetString(buffer, 0, result.Count);
+        }
+    }
+
+    private sealed class FakeWebSocketPair
+    {
+        public FakeWebSocketPair()
+        {
+            Client = new FakeWebSocket();
+            Server = new FakeWebSocket { Peer = Client };
+            Client.Peer = Server;
+        }
+
+        public FakeWebSocket Client { get; }
+
+        public FakeWebSocket Server { get; }
+    }
 
     /// <summary>测试用桩工具：记录被执行次数；被扩展拦截时 <see cref="CallCount"/> 必须为 0。</summary>
     private sealed class StubTool : ITool
